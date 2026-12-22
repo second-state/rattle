@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: Apache-2.0
+
+load("//bazel:rules.bzl", "rattle_binary")
+
+# Neither this nor the modules that it writes are proved.
+rattle_binary(
+    name = "wasm_compiler",
+    const_eval = True,
+    proved = False,
+    deps = [
+        "//compiler/backend/bodies:mir_library",
+        "//compiler/backend/codegen",
+        "//compiler/backend/runtime",
+        "//compiler/backend/wasm",
+        "//compiler/base",
+        "//compiler/cli",
+        "//compiler/pool",
+        "//library/std",
+    ],
+)

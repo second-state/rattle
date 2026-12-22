@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The compiler that makes WebAssembly modules. It has the steps of the bootstrap compiler and one more:
+//! `wasm MIR...` takes the options of `link`, and writes a module that runs the crate's `main`.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use base::ItemId;
+use cli::arguments::Arguments;
+use cli::header::Kind;
+use cli::{disk, messages, steps};
+use codegen::Unit;
+use mir_library::Foreign;
+use pool::Pool;
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let mut words: Vec<String> = std::env::args().skip(1).collect();
+    let makes_module = words.first().is_some_and(|word| word == "wasm");
+    if makes_module {
+        words[0] = String::from("link");
+    }
+    cli::finish(run(&words, makes_module))
+}
+
+fn run(words: &[String], makes_module: bool) -> Result<(), String> {
+    let arguments = Arguments::parse(words)?;
+    disk::remove_old_output(arguments.output)?;
+    if makes_module {
+        write_module(&arguments)
+    } else {
+        cli::compile(&arguments, &Pool::new(arguments.threads.unwrap_or(1)))
+    }
+}
+
+fn write_module(arguments: &Arguments<'_>) -> Result<(), String> {
+    let mut units = Vec::new();
+    for path in &arguments.inputs {
+        let (_, (unit, _)) = disk::read_with_limits::<(Unit, Foreign)>(
+            path,
+            Kind::Mir,
+            arguments.limits,
+        )?;
+        units.push(unit);
+    }
+    steps::check_ids(&units, arguments.crate_name)?;
+
+    let main = ItemId::root(arguments.crate_name).child("main");
+    if !units.iter().any(|unit| has_main(unit, main)) {
+        let reason = messages::no_main(&format!("{}::main", arguments.crate_name));
+        return Err(format!("error: {reason}"));
+    }
+    let options = wasm::Options {
+        stack_size: arguments.runtime().stack_size(),
+        limits: arguments.limits,
+    };
+    let module = wasm::compile(&units, main, &options).map_err(
+        |message| format!("error: {message}"),
+    )?;
+    disk::write(arguments.output, &module)
+}
+
+/// Whether a crate defines this function, and with no parameters.
+fn has_main(unit: &Unit, main: ItemId) -> bool {
+    unit.functions().iter().any(|it| {
+        let function = it.item().get();
+        it.id() == main && function.generics.parameter_count == 0 && function.parameters.len() == 0
+    })
+}
