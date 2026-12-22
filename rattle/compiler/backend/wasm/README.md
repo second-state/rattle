@@ -47,12 +47,14 @@ Memory has nothing below 1024, then the stack, the statics and tables, and then 
 ## What is missing
 
 - **Threads that take turns.** A thread that waits for one that waits for it, such as over a full channel, ends the program with a message. If it waits in a loop of its own, it never ends.
+- **Stack sizes.** A thread runs on the stack of the one that waits for it, so the size that it asks for is ignored, even one that Linux would refuse. `wasm.sh` doesn't read a target's `stack_size` either, so pass `--stack-size` where that matters.
 - **What WASI's first preview has no calls for**: opening sockets, pipes, copying descriptors, signals and other processes. Files have no owners, and always seem to have the usual permissions.
 - **Many `dyn`s opened inside each other.** The innermost code is compiled for each combination of the types that they can have, and more than 4096 copies are refused.
 - The vector operations for SHA-256, `ShuffleBy`, and masked operations on 128-bit lanes.
 - Pointers to a generic method of a `dyn`, and an `await` inside code that opens a `dyn`.
+- Statics that don't fit into 4 GiB together with the stack.
 
-The last three are errors of the compiler, which name the function.
+The last four are errors of the compiler, which name the function.
 
 ## Testing
 
@@ -61,3 +63,5 @@ tests/wasm/run.sh tests/first_programs/*/ tests/programs/*/
 ```
 
 This runs each `program_test` of those folders on WasmEdge, and expects the output and the status that it has on x86-64. It skips those with foreign code, signals or sockets, and [a list](../../../tests/wasm/unsupported.txt) has the ones that can't pass, with the reasons.
+
+It can't run a test whose name the `BUILD.bazel` computes, as a loop does, and reports each call that makes such tests as `unseen`. The repository has 31 of those calls, for 191 tests. We ran them once with their names written out: 142 passed, 29 were skipped, and 18 failed, which the list has too. The other two have 80,000 functions each, and we stopped compiling them after 45 minutes.
