@@ -1,0 +1,59 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.web_paths.specs use accepts, safe, scan, step
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (auto)
+
+-- What the specification means. The code is proved to compute `safe`, and these show that `safe`
+-- refuses every path with a part that is `..`: inside it, at its start, at its end, or alone.
+
+-- A refused scan stays refused.
+pub refused-stays : (rest : List ℕ) → scan 4 rest ≡ 4
+refused-stays [] = refl
+refused-stays (byte ∷ rest) = refused-stays rest
+
+pub scan-append : (state : ℕ) (xs ys : List ℕ) → scan state (xs ++ ys) ≡ scan (scan state xs) ys
+scan-append state [] ys = refl
+scan-append state (x ∷ xs) ys = scan-append (step state x) xs ys
+
+-- `/../` refuses a scan, wherever it was.
+pub part-refuses : (state : ℕ) → scan state [ 47, 46, 46, 47 ] ≡ 4
+part-refuses state = grind
+
+-- Nor is a scan accepted that ends with `/..`.
+pub end-refuses : (state : ℕ) → accepts (scan state [ 47, 46, 46 ]) ≡ false
+end-refuses state = grind
+
+pub dots-inside : (before after : List ℕ) → safe (before ++ ([ 47, 46, 46, 47 ] ++ after)) ≡ false
+dots-inside before after =
+  let whole : scan 0 (before ++ ([ 47, 46, 46, 47 ] ++ after)) ≡ 4 =
+    scan-append 0 before ([ 47, 46, 46, 47 ] ++ after)
+    ∙ scan-append (scan 0 before) [ 47, 46, 46, 47 ] after
+    ∙ ap (λ state. scan state after) (part-refuses (scan 0 before))
+    ∙ refused-stays after
+  in ap accepts whole
+
+pub dots-at-start : (after : List ℕ) → safe ([ 46, 46, 47 ] ++ after) ≡ false
+dots-at-start after = ap accepts (refused-stays after)
+
+pub dots-at-end : (before : List ℕ) → safe (before ++ [ 47, 46, 46 ]) ≡ false
+dots-at-end before = ap accepts (scan-append 0 before [ 47, 46, 46 ]) ∙ end-refuses (scan 0 before)
+
+pub dots-alone : safe [ 46, 46 ] ≡ false
+dots-alone = refl
+
+-- A null byte or a backslash refuses a scan too.
+pub byte-refuses : (state byte : ℕ) → (byte ≡ 0) ⊎ (byte ≡ 92) → step state byte ≡ 4
+byte-refuses state byte which = grind

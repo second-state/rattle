@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Which paths a server may open below a folder. This is plain Rattle, and it is proved: the
+//! contracts below hold for every input, and `specs/Lib.antt` says what they mean.
+
+#![targets("x86_64-linux")]
+
+/// Where a scan of a path is, after some of its bytes.
+const START: u8 = 0;
+const ONE_DOT: u8 = 1;
+const TWO_DOTS: u8 = 2;
+const NAME: u8 = 3;
+const REFUSED: u8 = 4;
+
+/// The state after one more byte. `START` is the start of a part, `ONE_DOT` and `TWO_DOTS` are a
+/// part that is `.` or `..` so far, and `NAME` is any other part. `REFUSED` never ends.
+#[total]
+fn step(state: u8, byte: u8) -> u8
+    ensures { result ≡ specs.step state byte }
+{
+    if state == REFUSED || byte == 0 || byte == b'\\' {
+        REFUSED
+    } else if byte == b'/' {
+        if state == TWO_DOTS { REFUSED } else { START }
+    } else if byte == b'.' {
+        if state == START {
+            ONE_DOT
+        } else if state == ONE_DOT {
+            TWO_DOTS
+        } else {
+            NAME
+        }
+    } else {
+        NAME
+    }
+}
+
+/// Whether a path stays below the folder that it is joined to: none of its parts is `..`, and it
+/// has no null byte and no backslash.
+#[total]
+pub fn is_safe(path: &[u8]) -> bool
+    ensures { result ≡ specs.safe path.now }
+{
+    let mut state = START;
+    for &byte in path {
+        state = step(state, byte);
+    }
+    state != TWO_DOTS && state != REFUSED
+}
