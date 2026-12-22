@@ -22,7 +22,7 @@ The final `rattle` executable is not verified, since it statically links AnTT an
 
 ## Limitations
 
-Rattle only supports x86-64 Linux. The language and standard library are [incomplete](docs/GUIDE.md#what-is-missing).
+Rattle only supports x86-64 Linux, apart from [an unverified WebAssembly backend](#webassembly). The language and standard library are [incomplete](docs/GUIDE.md#what-is-missing).
 
 A verified program can still abort by running out of stack or heap, and the backend's theorem allows a stack overflow at any call. [The threat model](docs/THREAT_MODEL.md) enumerates the trusted base and lists known holes.
 
@@ -48,6 +48,16 @@ build/rattle build --unproved --crate-name bank --output build/bank \
     $(for c in core os access heap global alloc std; do echo $c=bazel-bin/library/$c/$c.rti; done) \
     bank=tests/first_programs/bank/src/main.rt,core,std
 build/bank
+```
+
+## WebAssembly
+
+`wasm.sh` compiles programs to WebAssembly modules, which [WasmEdge](https://wasmedge.org) can run. No theorem covers them. [The backend's README](compiler/backend/wasm/README.md) says what is missing.
+
+```sh
+./wasm.sh setup build/rattle    # once
+./wasm.sh tests/programs/hello/src/main.rt build/hello.wasm
+wasmedge build/hello.wasm
 ```
 
 ## Building from source

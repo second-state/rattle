@@ -23,6 +23,7 @@ Each preset has its own specializer, since one for both is slower. A dev build's
 | `bodies/` | Holds a crate's MIR, and picks the bodies that other crates may see. |
 | `fallback/` | Names a function that a pass gave up on, with the pass and its reason. |
 | `hooks/` | Empty functions, by which O3 shows each version of a function to [a profiling tool](../../tools/frames/README.md). |
+| `wasm/` | [Turns MIR into WebAssembly](wasm/README.md), with no theorem. The command doesn't depend on it. |
 
 ## Choosing a preset
 
