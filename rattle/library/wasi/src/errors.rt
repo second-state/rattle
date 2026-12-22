@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The numbers of errors.
+
+pub const NOT_FOUND: isize = -2;
+pub const BAD_FILE: isize = -9;
+pub const EXISTS: isize = -17;
+pub const NOT_A_DIRECTORY: isize = -20;
+pub const INVALID: isize = -22;
+pub const TOO_MANY_FILES: isize = -24;
+pub const NOT_A_TERMINAL: isize = -25;
+pub const OUT_OF_RANGE: isize = -34;
+pub const NAME_TOO_LONG: isize = -36;
+pub const NOT_SUPPORTED: isize = -95;
+
+/// Linux's number for each of the host's. A file that no directory gives a right to isn't permitted.
+static NUMBERS: [u8; 77] = [
+    0, 7, 13, 98, 99, 97, 11, 114, 9, 74, 16, 125, 10, 103, 111, 104, 35, 89, 33, 122, 17, 14, 27,
+    113, 43, 84, 115, 4, 22, 5, 106, 21, 40, 24, 31, 90, 72, 36, 100, 102, 101, 23, 105, 19, 2, 8,
+    37, 67, 12, 42, 92, 28, 38, 107, 20, 39, 131, 88, 95, 25, 6, 75, 130, 1, 32, 71, 93, 91, 34,
+    30, 29, 3, 116, 110, 26, 18, 1,
+];
+
+/// What a call gives: this result, or the negated number of its error.
+pub fn answer(error: u32, result: usize) -> isize {
+    if error == 0 {
+        result as isize
+    } else if error < 77 {
+        0 - NUMBERS[error as usize] as isize
+    } else {
+        INVALID
+    }
+}

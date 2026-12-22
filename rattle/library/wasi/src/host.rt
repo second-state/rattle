@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The host's functions, and what else the WebAssembly backend puts in place of a call. It knows these by
+//! their paths.
+//!
+//! An address has 32 bits here. A host's function that gives a number gives an error's, or 0 if there is none.
+
+unsafe extern "Rattle" {
+    /// How many pages of 64 KiB there are.
+    pub safe fn memory_size() -> u32;
+    /// Adds pages of zeros, and gives how many there were before. It gives `!0` if there is no room.
+    pub safe fn memory_grow(pages: u32) -> u32;
+
+    /// Where the thread locals of the whole program are, and how many bytes they take.
+    pub safe fn thread_locals() -> usize;
+    pub safe fn thread_locals_size() -> usize;
+
+    pub safe fn args_get(pointers: u32, strings: u32) -> u32;
+    pub safe fn args_sizes_get(count: u32, size: u32) -> u32;
+    pub safe fn environ_get(pointers: u32, strings: u32) -> u32;
+    pub safe fn environ_sizes_get(count: u32, size: u32) -> u32;
+
+    pub safe fn clock_res_get(clock: u32, nanoseconds: u32) -> u32;
+    pub safe fn clock_time_get(clock: u32, precision: u64, nanoseconds: u32) -> u32;
+    pub safe fn poll_oneoff(subscriptions: u32, events: u32, count: u32, happened: u32) -> u32;
+    pub safe fn random_get(bytes: u32, size: u32) -> u32;
+    pub safe fn sched_yield() -> u32;
+    /// It doesn't return.
+    pub safe fn proc_exit(status: u32);
+
+    pub safe fn fd_allocate(file: u32, offset: u64, size: u64) -> u32;
+    pub safe fn fd_close(file: u32) -> u32;
+    pub safe fn fd_datasync(file: u32) -> u32;
+    pub safe fn fd_fdstat_get(file: u32, status: u32) -> u32;
+    pub safe fn fd_fdstat_set_flags(file: u32, flags: u32) -> u32;
+    pub safe fn fd_filestat_get(file: u32, status: u32) -> u32;
+    pub safe fn fd_filestat_set_size(file: u32, size: u64) -> u32;
+    pub safe fn fd_filestat_set_times(file: u32, accessed: u64, modified: u64, flags: u32) -> u32;
+    pub safe fn fd_pread(file: u32, vectors: u32, count: u32, offset: u64, moved: u32) -> u32;
+    pub safe fn fd_prestat_get(file: u32, status: u32) -> u32;
+    pub safe fn fd_prestat_dir_name(file: u32, name: u32, size: u32) -> u32;
+    pub safe fn fd_pwrite(file: u32, vectors: u32, count: u32, offset: u64, moved: u32) -> u32;
+    pub safe fn fd_read(file: u32, vectors: u32, count: u32, moved: u32) -> u32;
+    pub safe fn fd_readdir(file: u32, buffer: u32, size: u32, position: u64, used: u32) -> u32;
+    pub safe fn fd_renumber(file: u32, to: u32) -> u32;
+    pub safe fn fd_seek(file: u32, offset: u64, origin: u32, position: u32) -> u32;
+    pub safe fn fd_sync(file: u32) -> u32;
+    pub safe fn fd_write(file: u32, vectors: u32, count: u32, moved: u32) -> u32;
+
+    pub safe fn path_create_directory(directory: u32, path: u32, size: u32) -> u32;
+    pub safe fn path_filestat_get(
+        directory: u32,
+        lookup: u32,
+        path: u32,
+        size: u32,
+        status: u32,
+    ) -> u32;
+    pub safe fn path_filestat_set_times(
+        directory: u32,
+        lookup: u32,
+        path: u32,
+        size: u32,
+        accessed: u64,
+        modified: u64,
+        flags: u32,
+    ) -> u32;
+    pub safe fn path_link(
+        directory: u32,
+        lookup: u32,
+        path: u32,
+        size: u32,
+        new_directory: u32,
+        new_path: u32,
+        new_size: u32,
+    ) -> u32;
+    pub safe fn path_open(
+        directory: u32,
+        lookup: u32,
+        path: u32,
+        size: u32,
+        creation: u32,
+        rights: u64,
+        inherited_rights: u64,
+        flags: u32,
+        file: u32,
+    ) -> u32;
+    pub safe fn path_readlink(
+        directory: u32,
+        path: u32,
+        size: u32,
+        buffer: u32,
+        room: u32,
+        used: u32,
+    ) -> u32;
+    pub safe fn path_remove_directory(directory: u32, path: u32, size: u32) -> u32;
+    pub safe fn path_rename(
+        directory: u32,
+        path: u32,
+        size: u32,
+        new_directory: u32,
+        new_path: u32,
+        new_size: u32,
+    ) -> u32;
+    pub safe fn path_symlink(
+        target: u32,
+        target_size: u32,
+        directory: u32,
+        path: u32,
+        size: u32,
+    ) -> u32;
+    pub safe fn path_unlink_file(directory: u32, path: u32, size: u32) -> u32;
+}

@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Comparing bytes.
+
+use crate::memory::read;
+
+/// Compares two runs of bytes in the order of the first one that differs. It gives -1, 0 or 1.
+pub fn compare(left: usize, right: usize, size: usize) -> i8 {
+    let mut done = 0;
+    while size - done >= 8 {
+        let (one, other): (u64, u64) = (read(left + done), read(right + done));
+        if one != other {
+            return if one.swap_bytes() < other.swap_bytes() {
+                -1
+            } else {
+                1
+            };
+        }
+        done += 8;
+    }
+    while done < size {
+        let (one, other): (u8, u8) = (read(left + done), read(right + done));
+        if one != other {
+            return if one < other { -1 } else { 1 };
+        }
+        done += 1;
+    }
+    0
+}

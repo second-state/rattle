@@ -1,0 +1,466 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! What no instruction does with integers. A signed number of 128 bits is given by its bits.
+
+use core::operations::transmute;
+
+const LOW: u64 = 0xffff_ffff;
+
+/// The halves of a number of 128 bits, as they are in memory.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(crate) struct Halves {
+    pub(crate) low: u64,
+    pub(crate) high: u64,
+}
+
+pub(crate) fn halves(number: u128) -> Halves {
+    unsafe { transmute(number) }
+}
+
+pub(crate) fn join(low: u64, high: u64) -> u128 {
+    unsafe { transmute(Halves { low, high }) }
+}
+
+pub(crate) fn is_negative(number: u128) -> bool {
+    halves(number).high >> 63 == 1
+}
+
+fn negate(number: u128) -> u128 {
+    0u128.wrapping_sub(number)
+}
+
+pub(crate) fn magnitude(number: u128) -> u128 {
+    if is_negative(number) {
+        negate(number)
+    } else {
+        number
+    }
+}
+
+/// The ends of the signed range.
+pub(crate) const LEAST: u128 = 0x8000_0000_0000_0000_0000_0000_0000_0000;
+pub(crate) const MOST: u128 = 0x7fff_ffff_ffff_ffff_ffff_ffff_ffff_ffff;
+
+const ALL: u128 = 0xffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff;
+
+// ---- Bits
+
+pub fn reverse_bits(number: u64) -> u64 {
+    let pairs = (number >> 1) & 0x5555_5555_5555_5555 | (number & 0x5555_5555_5555_5555) << 1;
+    let nibbles = (pairs >> 2) & 0x3333_3333_3333_3333 | (pairs & 0x3333_3333_3333_3333) << 2;
+    let bytes = (nibbles >> 4) & 0x0f0f_0f0f_0f0f_0f0f | (nibbles & 0x0f0f_0f0f_0f0f_0f0f) << 4;
+    bytes.swap_bytes()
+}
+
+/// Puts the low bits of a number where the mask has ones.
+pub fn deposit_bits(number: u64, mask: u64) -> u64 {
+    let (mut left, mut places, mut result) = (number, mask, 0u64);
+    while places != 0 {
+        let place = places & 0u64.wrapping_sub(places);
+        if left & 1 == 1 {
+            result |= place;
+        }
+        left >>= 1;
+        places ^= place;
+    }
+    result
+}
+
+/// Collects the bits where the mask has ones.
+pub fn extract_bits(number: u64, mask: u64) -> u64 {
+    let (mut places, mut next, mut result) = (mask, 1u64, 0u64);
+    while places != 0 {
+        let place = places & 0u64.wrapping_sub(places);
+        if number & place != 0 {
+            result |= next;
+        }
+        next = next.wrapping_add(next);
+        places ^= place;
+    }
+    result
+}
+
+/// Multiplies without carries.
+pub fn carryless_multiply(a: u64, b: u64) -> u128 {
+    let (mut low, mut high, mut place) = (0u64, 0u64, 0u32);
+    while place < 64 {
+        if (b >> place) & 1 == 1 {
+            low ^= a << place;
+            if place > 0 {
+                high ^= a >> (64 - place);
+            }
+        }
+        place += 1;
+    }
+    join(low, high)
+}
+
+// ---- Shifts, by an amount modulo the width
+
+pub fn shift_left(number: u128, amount: u32) -> u128 {
+    let (it, by) = (halves(number), amount & 127);
+    if by == 0 {
+        number
+    } else if by < 64 {
+        join(it.low << by, it.high << by | it.low >> (64 - by))
+    } else {
+        join(0, it.low << (by - 64))
+    }
+}
+
+pub fn shift_right(number: u128, amount: u32) -> u128 {
+    let (it, by) = (halves(number), amount & 127);
+    if by == 0 {
+        number
+    } else if by < 64 {
+        join(it.low >> by | it.high << (64 - by), it.high >> by)
+    } else {
+        join(it.high >> (by - 64), 0)
+    }
+}
+
+pub fn shift_right_signed(number: u128, amount: u32) -> u128 {
+    let by = amount & 127;
+    let shifted = shift_right(number, by);
+    if by > 0 && is_negative(number) {
+        shifted | shift_left(ALL, 128 - by)
+    } else {
+        shifted
+    }
+}
+
+pub fn rotate_left(number: u128, amount: u32) -> u128 {
+    let by = amount & 127;
+    if by == 0 {
+        number
+    } else {
+        shift_left(number, by) | shift_right(number, 128 - by)
+    }
+}
+
+pub fn rotate_right(number: u128, amount: u32) -> u128 {
+    rotate_left(number, 128 - (amount & 127))
+}
+
+// ---- Products
+
+pub fn widening_multiply(a: u64, b: u64) -> u128 {
+    let (a_low, a_high) = (a & LOW, a >> 32);
+    let (b_low, b_high) = (b & LOW, b >> 32);
+    // A product of two halves leaves room for two more of them.
+    let first = a_low * b_low;
+    let second = a_high * b_low + (first >> 32);
+    let third = a_low * b_high + (second & LOW);
+    let high = a_high * b_high + (second >> 32) + (third >> 32);
+    join(third << 32 | first & LOW, high)
+}
+
+pub fn widening_multiply_signed(a: u64, b: u64) -> u128 {
+    let product = halves(widening_multiply(a, b));
+    let mut high = product.high;
+    if a >> 63 == 1 {
+        high = high.wrapping_sub(b);
+    }
+    if b >> 63 == 1 {
+        high = high.wrapping_sub(a);
+    }
+    join(product.low, high)
+}
+
+pub fn multiply(a: u128, b: u128) -> u128 {
+    let (one, other) = (halves(a), halves(b));
+    let product = halves(widening_multiply(one.low, other.low));
+    let more = one
+        .low
+        .wrapping_mul(other.high)
+        .wrapping_add(one.high.wrapping_mul(other.low));
+    join(product.low, product.high.wrapping_add(more))
+}
+
+/// A number of 256 bits.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Wide {
+    low: u128,
+    high: u128,
+}
+
+fn high_of(number: u128) -> u128 {
+    join(halves(number).high, 0)
+}
+
+/// `a * b + c + d`, which fits.
+pub fn widening_multiply_u128(a: u128, b: u128, c: u128, d: u128) -> Wide {
+    let (one, other) = (halves(a), halves(b));
+    let first = widening_multiply(one.low, other.low);
+    let second = widening_multiply(one.high, other.low) + high_of(first);
+    let third = widening_multiply(one.low, other.high) + join(halves(second).low, 0);
+    let high = widening_multiply(one.high, other.high) + high_of(second) + high_of(third);
+    let low = join(halves(first).low, halves(third).low);
+    plus(plus(Wide { low, high }, c), d)
+}
+
+fn plus(number: Wide, more: u128) -> Wide {
+    let low = number.low.wrapping_add(more);
+    let high = if low < more {
+        number.high.wrapping_add(1)
+    } else {
+        number.high
+    };
+    Wide { low, high }
+}
+
+/// The same for signed numbers.
+pub fn widening_multiply_i128(a: u128, b: u128, c: u128, d: u128) -> Wide {
+    let product = widening_multiply_u128(a, b, c, d);
+    // Each number that is negative was taken for one that is `1 << 128` more.
+    let mut high = product.high;
+    if is_negative(a) {
+        high = high.wrapping_sub(b);
+    }
+    if is_negative(b) {
+        high = high.wrapping_sub(a);
+    }
+    if is_negative(c) {
+        high = high.wrapping_sub(1);
+    }
+    if is_negative(d) {
+        high = high.wrapping_sub(1);
+    }
+    Wide {
+        low: product.low,
+        high,
+    }
+}
+
+// ---- Quotients. No divisor is 0.
+
+#[derive(Clone, Copy)]
+struct Division {
+    quotient: u128,
+    remainder: u128,
+}
+
+#[derive(Clone, Copy)]
+struct Step {
+    digit: u64,
+    left: u64,
+}
+
+/// Finds the next digit of 32 bits. The divisor has its top bit, and is above what is left.
+fn next_digit(left: u64, next: u64, divisor: u64) -> Step {
+    let (first, second) = (divisor >> 32, divisor & LOW);
+    let (mut digit, mut rest) = (left / first, left % first);
+    while rest <= LOW && (digit > LOW || digit * second > (rest << 32 | next)) {
+        digit -= 1;
+        rest += first;
+    }
+    Step {
+        digit,
+        left: (left << 32 | next).wrapping_sub(digit.wrapping_mul(divisor)),
+    }
+}
+
+/// Divides a number of two words by one that is above the high word, so that the quotient has one word.
+fn divide_words(high: u64, low: u64, divisor: u64) -> Division {
+    let by = divisor.leading_zeros();
+    let whole = halves(shift_left(join(low, high), by));
+    let first = next_digit(whole.high, whole.low >> 32, divisor << by);
+    let second = next_digit(first.left, whole.low & LOW, divisor << by);
+    Division {
+        quotient: join(first.digit << 32 | second.digit, 0),
+        remainder: join(second.left >> by, 0),
+    }
+}
+
+fn divide_both(a: u128, b: u128) -> Division {
+    let (dividend, divisor) = (halves(a), halves(b));
+    if dividend.high == 0 && divisor.high == 0 {
+        return Division {
+            quotient: join(dividend.low / divisor.low, 0),
+            remainder: join(dividend.low % divisor.low, 0),
+        };
+    }
+    if divisor.high == 0 {
+        let rest = divide_words(dividend.high % divisor.low, dividend.low, divisor.low);
+        let quotient = join(halves(rest.quotient).low, dividend.high / divisor.low);
+        return Division {
+            quotient,
+            remainder: rest.remainder,
+        };
+    }
+    if a < b {
+        return Division {
+            quotient: 0,
+            remainder: a,
+        };
+    }
+
+    // The quotient has one bit for each place that the divisor can move up, and one more.
+    let mut steps = divisor.high.leading_zeros() - dividend.high.leading_zeros();
+    let (mut remainder, mut quotient, mut shifted) = (a, 0u64, shift_left(b, steps));
+    loop {
+        quotient <<= 1;
+        if shifted <= remainder {
+            remainder = remainder.wrapping_sub(shifted);
+            quotient |= 1;
+        }
+        if steps == 0 {
+            return Division {
+                quotient: join(quotient, 0),
+                remainder,
+            };
+        }
+        steps -= 1;
+        shifted = shift_right(shifted, 1);
+    }
+}
+
+pub fn divide(a: u128, b: u128) -> u128 {
+    divide_both(a, b).quotient
+}
+
+pub fn remainder(a: u128, b: u128) -> u128 {
+    divide_both(a, b).remainder
+}
+
+pub fn divide_signed(a: u128, b: u128) -> u128 {
+    let quotient = divide(magnitude(a), magnitude(b));
+    if is_negative(a) == is_negative(b) {
+        quotient
+    } else {
+        negate(quotient)
+    }
+}
+
+/// It has the sign of the dividend.
+pub fn remainder_signed(a: u128, b: u128) -> u128 {
+    let rest = remainder(magnitude(a), magnitude(b));
+    if is_negative(a) { negate(rest) } else { rest }
+}
+
+// ---- Overflow
+
+/// A result that has wrapped, and whether it has.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Checked {
+    low: u64,
+    high: u64,
+    overflows: u64,
+}
+
+fn checked(number: u128, overflows: bool) -> Checked {
+    let it = halves(number);
+    Checked {
+        low: it.low,
+        high: it.high,
+        overflows: if overflows { 1 } else { 0 },
+    }
+}
+
+fn as_number(is_one: bool) -> u128 {
+    if is_one { 1 } else { 0 }
+}
+
+pub fn add_carrying(a: u128, b: u128, carry: bool) -> Checked {
+    let partial = a.wrapping_add(b);
+    let sum = partial.wrapping_add(as_number(carry));
+    checked(sum, partial < a || sum < partial)
+}
+
+pub fn add_carrying_signed(a: u128, b: u128, carry: bool) -> Checked {
+    let sum = a.wrapping_add(b).wrapping_add(as_number(carry));
+    checked(
+        sum,
+        is_negative(a) == is_negative(b) && is_negative(sum) != is_negative(a),
+    )
+}
+
+pub fn subtract_borrowing(a: u128, b: u128, borrow: bool) -> Checked {
+    let partial = a.wrapping_sub(b);
+    let difference = partial.wrapping_sub(as_number(borrow));
+    checked(difference, a < b || partial < difference)
+}
+
+pub fn subtract_borrowing_signed(a: u128, b: u128, borrow: bool) -> Checked {
+    let difference = a.wrapping_sub(b).wrapping_sub(as_number(borrow));
+    checked(
+        difference,
+        is_negative(a) != is_negative(b) && is_negative(difference) != is_negative(a),
+    )
+}
+
+pub fn overflowing_multiply(a: u128, b: u128) -> Checked {
+    let product = widening_multiply_u128(a, b, 0, 0);
+    checked(product.low, product.high != 0)
+}
+
+pub fn overflowing_multiply_signed(a: u128, b: u128) -> Checked {
+    let product = widening_multiply_i128(a, b, 0, 0);
+    let extended = if is_negative(product.low) { ALL } else { 0 };
+    checked(product.low, product.high != extended)
+}
+
+// ---- Saturation
+
+fn or_end(result: Checked, end: u128) -> u128 {
+    if result.overflows == 0 {
+        join(result.low, result.high)
+    } else {
+        end
+    }
+}
+
+fn end(is_least: bool) -> u128 {
+    if is_least { LEAST } else { MOST }
+}
+
+pub fn saturating_add_unsigned(a: u128, b: u128) -> u128 {
+    or_end(add_carrying(a, b, false), ALL)
+}
+
+pub fn saturating_add_signed(a: u128, b: u128) -> u128 {
+    or_end(add_carrying_signed(a, b, false), end(is_negative(a)))
+}
+
+pub fn saturating_subtract_unsigned(a: u128, b: u128) -> u128 {
+    or_end(subtract_borrowing(a, b, false), 0)
+}
+
+pub fn saturating_subtract_signed(a: u128, b: u128) -> u128 {
+    or_end(subtract_borrowing_signed(a, b, false), end(is_negative(a)))
+}
+
+pub fn saturating_multiply_unsigned(a: u128, b: u128) -> u128 {
+    or_end(overflowing_multiply(a, b), ALL)
+}
+
+pub fn saturating_multiply_signed(a: u128, b: u128) -> u128 {
+    or_end(
+        overflowing_multiply_signed(a, b),
+        end(is_negative(a) != is_negative(b)),
+    )
+}
+
+/// Only the least number divided by -1 is out of range.
+pub fn saturating_divide(a: i64, b: i64) -> i64 {
+    if b == -1 && a == i64::MIN {
+        i64::MAX
+    } else {
+        a / b
+    }
+}
+
+pub fn wrapping_absolute(number: u128) -> u128 {
+    magnitude(number)
+}
+
+pub fn saturating_absolute(number: u128) -> u128 {
+    if number == LEAST {
+        MOST
+    } else {
+        magnitude(number)
+    }
+}

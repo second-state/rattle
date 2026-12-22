@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Threads, on a host that runs one.
+//!
+//! A thread that is started is only noted. When another has to wait, the first one that was noted runs to its
+//! end, on the stack of the one that waits. This is one of the orders that a program allows. But a thread that
+//! waits for one below it on the stack would wait forever, and that ends the program.
+//!
+//! A thread may also wait in a loop that no call tells of, for what another one stores. So enough atomic
+//! operations of the kind that such a loop makes count as waiting.
+
+use core::operations::transmute;
+use crate::clocks::{self, pause};
+use crate::files::{Transfer, transfer};
+use crate::host;
+use crate::memory::{address_of, copy, read, write};
+use crate::pages;
+
+/// The threads that haven't run, each with its function and its argument. The first `TAKEN` have.
+static WAITING: usize = 0;
+static TAKEN: usize = 0;
+static NOTED: usize = 0;
+static ROOM: usize = 0;
+
+/// How many atomic operations in a row changed nothing, and how many in all left a 0. Both start again when
+/// a thread is started or one has run.
+static IDLE: usize = 0;
+static RELEASES: usize = 0;
+
+/// How many of either make a wait.
+const MANY: usize = 1 << 22;
+
+const THREAD_BYTES: usize = 16;
+
+fn get(word: *const usize) -> usize {
+    read(address_of(word))
+}
+
+fn set(word: *const usize, value: usize) {
+    write(address_of(word), value);
+}
+
+/// Gives whether there is room for one more.
+pub fn spawn(entry: usize, argument: usize, _: u64) -> bool {
+    let noted = get(&raw const NOTED);
+    if THREAD_BYTES * noted == get(&raw const ROOM) {
+        let room = get(&raw const ROOM);
+        let (start, more) = (
+            get(&raw const WAITING),
+            if room == 0 { 4096 } else { 2 * room },
+        );
+        let start = if room == 0 {
+            pages::map(more)
+        } else {
+            pages::remap(start, room, more)
+        };
+        if start == 0 {
+            return false;
+        }
+        set(&raw const WAITING, start);
+        set(&raw const ROOM, more);
+    }
+    write(
+        get(&raw const WAITING) + THREAD_BYTES * noted,
+        [entry, argument],
+    );
+    set(&raw const NOTED, noted + 1);
+    forget_operations();
+    true
+}
+
+fn forget_operations() {
+    set(&raw const IDLE, 0);
+    set(&raw const RELEASES, 0);
+}
+
+/// Follows an atomic operation, which found one number and left another.
+///
+/// A loop that waits finds the same each time, or takes a lock and releases it again. A lock that nobody
+/// holds is 0 as a rule. So whenever another thread runs because of this, it likely finds that lock free.
+pub fn count_operation(found: u64, left: u64) {
+    if get(&raw const NOTED) == 0 {
+        return;
+    }
+    let counter = if found == left {
+        &raw const IDLE
+    } else {
+        set(&raw const IDLE, 0);
+        if left != 0 {
+            return;
+        }
+        &raw const RELEASES
+    };
+    let count = get(counter) + 1;
+    set(counter, count);
+    if count == MANY {
+        give_way();
+    }
+}
+
+/// Runs a thread that hasn't run yet, if there is one.
+pub fn give_way() -> bool {
+    let taken = get(&raw const TAKEN);
+    if taken == get(&raw const NOTED) {
+        return false;
+    }
+    let [entry, argument]: [usize; 2] = read(get(&raw const WAITING) + THREAD_BYTES * taken);
+    set(&raw const TAKEN, taken + 1);
+    if taken + 1 == get(&raw const NOTED) {
+        set(&raw const TAKEN, 0);
+        set(&raw const NOTED, 0);
+    }
+
+    // It has its own thread locals, which start as zeros.
+    let (own, size) = (host::thread_locals(), host::thread_locals_size());
+    let kept = if size == 0 { 0 } else { pages::map(size) };
+    if kept == 0 && size != 0 {
+        stop("error: there is no memory for a thread\n");
+    }
+    copy(kept, own, size);
+    pages::clear(own, size);
+    forget_operations();
+    let run: unsafe fn(usize) = unsafe { transmute(entry) };
+    unsafe { run(argument) };
+    copy(own, kept, size);
+    pages::unmap(kept, size);
+    forget_operations();
+    true
+}
+
+/// Waits for a wake-up unless the word has changed. It may also return with no reason, as Linux's does.
+pub fn wait(word: usize, expected: u32) {
+    if read::<u32>(word) == expected && !give_way() {
+        stop("error: this thread waits for one that can't run before it ends\n");
+    }
+}
+
+pub fn wait_for(word: usize, expected: u32, nanoseconds: u64) {
+    if read::<u32>(word) == expected && !give_way() {
+        pause(clocks::STEADY as u32, false, nanoseconds);
+    }
+}
+
+fn stop(message: &str) -> ! {
+    transfer(
+        Transfer::Write,
+        2,
+        address_of(message.as_ptr()),
+        message.len(),
+    );
+    core::process::abort()
+}

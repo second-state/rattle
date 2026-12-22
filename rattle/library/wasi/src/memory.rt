@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Memory by its address.
+
+use core::operations;
+
+/// The low half, which is all of an address here.
+pub fn low(number: usize) -> u32 {
+    (number & 0xffff_ffff) as u32
+}
+
+fn at<T>(address: usize) -> *mut T {
+    unsafe { operations::with_addr(0 as *const T, address) }
+}
+
+pub fn read<T>(address: usize) -> T {
+    unsafe { operations::load_unaligned(at(address)) }
+}
+
+pub fn write<T>(address: usize, value: T) {
+    unsafe { operations::store_unaligned(at(address), value) }
+}
+
+pub fn copy(target: usize, source: usize, size: usize) {
+    unsafe { operations::copy_bytes(at::<u8>(target), at::<u8>(source), size) }
+}
+
+pub fn address_of<T>(value: *const T) -> usize {
+    unsafe { operations::addr(value) }
+}
+
+/// Where a value is, for the host to read or write.
+pub fn place_of<T>(value: *const T) -> u32 {
+    low(address_of(value))
+}

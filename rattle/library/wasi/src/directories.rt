@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Reading directories. Linux keeps how far each open one was read, and the host wants to be told.
+
+use crate::errors::{INVALID, TOO_MANY_FILES, answer};
+use crate::host;
+use crate::memory::{address_of, copy, low, place_of, read, write};
+use crate::pages;
+
+/// The files that were read as directories, or 0 if there was none yet. Each is a pair of the file and the
+/// position in it, and `COUNT` says how many there are. The host's numbers for files can be large.
+static READ: usize = 0;
+static COUNT: usize = 0;
+
+const PAIR: usize = 16;
+const MOST: usize = 4096;
+
+/// Where a file's pair is, or else where the next one goes.
+fn pair_of(file: usize) -> usize {
+    let (mut pair, count): (usize, usize) = (
+        read(address_of(&raw const READ)),
+        read(address_of(&raw const COUNT)),
+    );
+    let end = pair + PAIR * count;
+    while pair < end && read::<usize>(pair) != file {
+        pair += PAIR;
+    }
+    pair
+}
+
+/// Forgets how far a file was read, since it was closed or goes back to its start.
+pub fn rewind(file: usize) {
+    let (start, count): (usize, usize) = (
+        read(address_of(&raw const READ)),
+        read(address_of(&raw const COUNT)),
+    );
+    let pair = pair_of(file);
+    if pair < start + PAIR * count {
+        // The last pair takes its place.
+        copy(pair, start + PAIR * (count - 1), PAIR);
+        write(address_of(&raw const COUNT), count - 1);
+    }
+}
+
+/// Where the position of a file is, or 0 if there are too many.
+fn position_of(file: usize) -> usize {
+    let mut start: usize = read(address_of(&raw const READ));
+    if start == 0 {
+        start = pages::map(PAIR * MOST);
+        if start == 0 {
+            return 0;
+        }
+        write(address_of(&raw const READ), start);
+    }
+    let (pair, count): (usize, usize) = (pair_of(file), read(address_of(&raw const COUNT)));
+    if pair == start + PAIR * count {
+        if count == MOST {
+            return 0;
+        }
+        write(pair, [file, 0]);
+        write(address_of(&raw const COUNT), count + 1);
+    }
+    pair + 8
+}
+
+/// The size of what comes before a name: the host's entry has the position after it, the file's number, the
+/// name's size and the kind of file. Linux's has the number, the position, its own size and the kind.
+const HOST_HEADER: usize = 24;
+const HEADER: usize = 19;
+
+const BUFFER_BYTES: usize = 4096;
+
+/// Writes as many entries as fit, each as a `struct linux_dirent64`.
+pub fn read_entries(file: usize, target: usize, size: usize) -> isize {
+    let place = position_of(file);
+    if place == 0 {
+        return TOO_MANY_FILES;
+    }
+
+    let (buffer, mut written) = ([0u8; BUFFER_BYTES], 0);
+    let start = address_of(&raw const buffer);
+    loop {
+        let (position, used): (u64, u32) = (read(place), 0);
+        let error = host::fd_readdir(
+            low(file),
+            low(start),
+            low(BUFFER_BYTES),
+            position,
+            place_of(&raw const used),
+        );
+        if error != 0 {
+            return answer(error, 0);
+        }
+        let used = read::<u32>(address_of(&raw const used)) as usize;
+
+        let mut from = 0;
+        while from + HOST_HEADER <= used {
+            let [next, number]: [u64; 2] = read(start + from);
+            let [name_size, kind]: [u32; 2] = read(start + from + 16);
+            let name_size = name_size as usize;
+            let end = from + HOST_HEADER + name_size;
+            if end > used {
+                break;
+            }
+            // Its zero comes after the name, and the next entry is at a multiple of 8.
+            let length = (HEADER + name_size + 8) & !7;
+            if written + length > size {
+                return if written == 0 {
+                    INVALID
+                } else {
+                    written as isize
+                };
+            }
+            let entry = target + written;
+            write(entry, [number, next]);
+            write(entry + 16, length as u16);
+            write(entry + 18, kind_of((kind & 0xff) as u8));
+            copy(entry + HEADER, start + from + HOST_HEADER, name_size);
+            write(entry + HEADER + name_size, 0u8);
+            written += length;
+            write(place, next);
+            from = end;
+        }
+        // The host fills the buffer if there are more, even with a part of an entry.
+        if used < BUFFER_BYTES || from == 0 {
+            return written as isize;
+        }
+    }
+}
+
+/// Linux's number for the kind of file.
+fn kind_of(kind: u8) -> u8 {
+    match kind {
+        1 => 6,
+        2 => 2,
+        3 => 4,
+        4 => 8,
+        5 | 6 => 12,
+        7 => 10,
+        _ => 0,
+    }
+}

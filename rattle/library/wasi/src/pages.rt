@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pages for the heap, and for what else asks Linux for them.
+//!
+//! The host only adds memory at the end, and takes none back. So pages that are given up stay here, in runs
+//! that are in the order of their addresses, and no two of them touch. A run starts with its size and with the
+//! address of the next one.
+
+use core::{operations, ptr};
+use crate::host;
+use crate::memory::{address_of, copy, low, read, write};
+
+const PAGE: usize = 4096;
+const HOST_PAGE: usize = 65536;
+
+/// The heap wants its segments to be aligned to their size, so it need not ask twice.
+const SEGMENT: usize = 0x20_0000;
+
+/// The host's last page isn't used, so no address past the end is 0.
+const MOST: usize = 0xffff_0000;
+
+/// The first run, or 0.
+static FIRST: usize = 0;
+
+/// Nobody has written to a run past here, but for how it starts.
+static USED: usize = 0;
+
+/// Takes pages of zeros, or gives 0 if there is no room.
+pub fn map(size: usize) -> usize {
+    if size == 0 || size > MOST {
+        return 0;
+    }
+    let size = rounded(size, PAGE);
+    let align = if size >= SEGMENT / 2 { SEGMENT } else { PAGE };
+    let mut start = take(size, align);
+    if start == 0 {
+        if !grow(size, align) {
+            return 0;
+        }
+        start = take(size, align);
+    }
+    hand_out(start, size);
+    start
+}
+
+/// Clears what an earlier owner has written.
+fn hand_out(start: usize, size: usize) {
+    let (end, used) = (start + size, read(address_of(&raw const USED)));
+    if start < used {
+        clear(start, if end < used { end } else { used } - start);
+    }
+    if end > used {
+        write(address_of(&raw const USED), end);
+    }
+}
+
+pub fn unmap(start: usize, size: usize) {
+    give_back(start, rounded(size, PAGE));
+}
+
+/// Changes the size of a mapping, and moves it if need be. It gives 0 if there is no room.
+pub fn remap(start: usize, size: usize, new_size: usize) -> usize {
+    let (size, wanted) = (rounded(size, PAGE), rounded(new_size, PAGE));
+    if wanted <= size {
+        give_back(start + wanted, size - wanted);
+        return start;
+    }
+    if new_size > MOST {
+        return 0;
+    }
+    if extend(start + size, wanted - size) {
+        return start;
+    }
+    let moved = map(wanted);
+    if moved != 0 {
+        copy(moved, start, size);
+        give_back(start, size);
+    }
+    moved
+}
+
+/// Takes the pages that follow a mapping, if they are free or can be added.
+fn extend(end: usize, more: usize) -> bool {
+    let memory_end = end_of_memory();
+    let mut link = address_of(&raw const FIRST);
+    let mut run: usize = read(link);
+    while run != 0 && run < end {
+        link = run + 8;
+        run = read(link);
+    }
+    let length = if run == end { read(run) } else { 0 };
+    if length < more {
+        if end + length != memory_end || !add_memory(more - length) {
+            return false;
+        }
+        return extend(end, more);
+    }
+    let next: usize = read(run + 8);
+    write(run, [0usize; 2]);
+    if length > more {
+        write(end + more, [length - more, next]);
+        write(link, end + more);
+    } else {
+        write(link, next);
+    }
+    hand_out(end, more);
+    true
+}
+
+// ---- Runs
+
+fn rounded(number: usize, align: usize) -> usize {
+    (number + (align - 1)) & !(align - 1)
+}
+
+/// Takes pages from the first run that has enough. It gives 0 if none has.
+fn take(size: usize, align: usize) -> usize {
+    let mut link = address_of(&raw const FIRST);
+    loop {
+        let run: usize = read(link);
+        if run == 0 {
+            return 0;
+        }
+        let [length, next]: [usize; 2] = read(run);
+        let (start, end) = (rounded(run, align), run + length);
+        if start + size <= end {
+            // What is left on either side stays.
+            let mut following = next;
+            if start + size < end {
+                following = start + size;
+                write(following, [end - following, next]);
+            }
+            if run < start {
+                write(run, [start - run, following]);
+            } else {
+                write(run, [0usize; 2]);
+                write(link, following);
+            }
+            return start;
+        }
+        link = run + 8;
+    }
+}
+
+fn give_back(start: usize, size: usize) {
+    if size == 0 {
+        return;
+    }
+    let (mut link, mut before) = (address_of(&raw const FIRST), 0);
+    let mut next: usize = read(link);
+    while next != 0 && next < start {
+        before = next;
+        link = next + 8;
+        next = read(link);
+    }
+
+    // It joins the runs that it touches.
+    let mut end = start + size;
+    if next == end {
+        let [length, after]: [usize; 2] = read(next);
+        write(next, [0usize; 2]);
+        end += length;
+        next = after;
+    }
+    if before != 0 && before + read::<usize>(before) == start {
+        write(before, [end - before, next]);
+    } else {
+        write(start, [end - start, next]);
+        write(link, start);
+    }
+}
+
+// ---- Memory
+
+fn end_of_memory() -> usize {
+    host::memory_size() as usize * HOST_PAGE
+}
+
+/// Adds at least this much at the end.
+fn add_memory(size: usize) -> bool {
+    let (end, size) = (end_of_memory(), rounded(size, HOST_PAGE));
+    if end + size > MOST || host::memory_grow(low(size / HOST_PAGE)) == 0xffff_ffff {
+        return false;
+    }
+    give_back(end, size);
+    true
+}
+
+/// Adds enough for such a mapping, counting what is free at the end.
+fn grow(size: usize, align: usize) -> bool {
+    let end = end_of_memory();
+    let (mut run, mut from): (usize, usize) = (read(address_of(&raw const FIRST)), end);
+    while run != 0 {
+        let [length, next]: [usize; 2] = read(run);
+        if run + length == end {
+            from = run;
+        }
+        run = next;
+    }
+    add_memory(rounded(from, align) + size - end)
+}
+
+/// Writes zeros.
+pub fn clear(start: usize, size: usize) {
+    unsafe { ptr::write_bytes(operations::with_addr(0 as *const u8, start), 0, size) }
+}

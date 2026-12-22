@@ -1,0 +1,610 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Linux's system calls, by their names.
+//!
+//! Each takes and gives numbers of 64 bits. It may leave out the last ones that it is given. The library gives
+//! the size of a string or a path after all the others. A call that isn't here fails as one that Linux lacks.
+
+use crate::clocks::{self, REAL, STEADY};
+use crate::directories;
+use crate::errors::{EXISTS, INVALID, NOT_SUPPORTED, answer};
+use crate::files::{
+    Status, Transfer, keep_mode, seek, status_of, terminal_settings, transfer, transfer_each,
+    transfer_with_flags,
+};
+use crate::files::{write_extended, write_status};
+use crate::host;
+use crate::memory::{address_of, low, place_of, read as load, write as store};
+use crate::paths::{self, HERE, find, status_at};
+use crate::threads;
+
+const NO_FOLLOW: usize = 0x100;
+const REMOVES_DIRECTORY: usize = 0x200;
+const FOLLOWS: usize = 0x400;
+const TAKES_FILE: usize = 0x1000;
+
+// ---- Open files
+
+pub fn read(file: usize, start: usize, size: usize) -> isize {
+    transfer(Transfer::Read, file, start, size)
+}
+
+pub fn write(file: usize, start: usize, size: usize) -> isize {
+    transfer(Transfer::Write, file, start, size)
+}
+
+pub fn pread64(file: usize, start: usize, size: usize, offset: usize) -> isize {
+    transfer(Transfer::ReadAt(offset as u64), file, start, size)
+}
+
+pub fn pwrite64(file: usize, start: usize, size: usize, offset: usize) -> isize {
+    transfer(Transfer::WriteAt(offset as u64), file, start, size)
+}
+
+pub fn readv(file: usize, buffers: usize, count: usize) -> isize {
+    transfer_each(Transfer::Read, file, buffers, count)
+}
+
+pub fn writev(file: usize, buffers: usize, count: usize) -> isize {
+    transfer_each(Transfer::Write, file, buffers, count)
+}
+
+pub fn preadv(file: usize, buffers: usize, count: usize, offset: usize) -> isize {
+    transfer_each(Transfer::ReadAt(offset as u64), file, buffers, count)
+}
+
+pub fn pwritev(file: usize, buffers: usize, count: usize, offset: usize) -> isize {
+    transfer_each(Transfer::WriteAt(offset as u64), file, buffers, count)
+}
+
+pub fn preadv2(
+    file: usize,
+    buffers: usize,
+    count: usize,
+    offset: usize,
+    _: usize,
+    flags: usize,
+) -> isize {
+    transfer_with_flags(true, file, buffers, count, offset, flags)
+}
+
+pub fn pwritev2(
+    file: usize,
+    buffers: usize,
+    count: usize,
+    offset: usize,
+    _: usize,
+    flags: usize,
+) -> isize {
+    transfer_with_flags(false, file, buffers, count, offset, flags)
+}
+
+/// How a panic prints its message.
+pub fn report(start: usize, size: usize) -> isize {
+    transfer(Transfer::Write, 2, start, size)
+}
+
+pub fn lseek(file: usize, offset: usize, origin: usize) -> isize {
+    if offset == 0 && origin == 0 {
+        directories::rewind(file);
+    }
+    seek(file, offset, origin)
+}
+
+pub fn close(file: usize) -> isize {
+    directories::rewind(file);
+    answer(host::fd_close(low(file)), 0)
+}
+
+pub fn fsync(file: usize) -> isize {
+    answer(host::fd_sync(low(file)), 0)
+}
+
+pub fn fdatasync(file: usize) -> isize {
+    answer(host::fd_datasync(low(file)), 0)
+}
+
+pub fn ftruncate(file: usize, size: usize) -> isize {
+    answer(host::fd_filestat_set_size(low(file), size as u64), 0)
+}
+
+pub fn fallocate(file: usize, mode: usize, offset: usize, size: usize) -> isize {
+    if mode != 0 {
+        NOT_SUPPORTED
+    } else {
+        answer(host::fd_allocate(low(file), offset as u64, size as u64), 0)
+    }
+}
+
+/// Advice may be ignored.
+pub fn fadvise64() -> isize {
+    0
+}
+
+pub fn getdents64(file: usize, target: usize, size: usize) -> isize {
+    directories::read_entries(file, target, size)
+}
+
+pub fn ioctl_tcgets(file: usize, _: usize, target: usize) -> isize {
+    terminal_settings(file, target)
+}
+
+// ---- Opening
+
+const ACCESS: usize = 3;
+const WRITES: usize = 1;
+const READS_AND_WRITES: usize = 2;
+const CREATES: usize = 0x40;
+const IS_NEW: usize = 0x80;
+const TRUNCATES: usize = 0x200;
+const APPENDS: usize = 0x400;
+const NEVER_BLOCKS: usize = 0x800;
+const SYNCS_DATA: usize = 0x1000;
+const IS_DIRECTORY: usize = 0x1_0000;
+const FOLLOWS_NO_LINK: usize = 0x2_0000;
+const SYNCS_ALL: usize = 0x10_0000;
+const HAS_NO_NAME: usize = 0x40_0000;
+
+/// The host's rights to read a file or a directory, and to write a file.
+const READING: u64 = 0x4002;
+const WRITING: u64 = 0x40_0141;
+
+/// The host's number for flags that Linux has at another place.
+fn bits(flags: usize, rows: &[(usize, u32); 4]) -> u32 {
+    let (mut result, mut index) = (0, 0);
+    while index < 4 {
+        let (flag, bit) = rows[index];
+        if flags & flag != 0 {
+            result |= bit;
+        }
+        index += 1;
+    }
+    result
+}
+
+pub fn openat(directory: usize, path: usize, flags: usize, _: usize, size: usize) -> isize {
+    let place = match find(directory, path, size, 0) {
+        Ok(place) => place,
+        Err(error) => return error,
+    };
+    if flags & HAS_NO_NAME != 0 {
+        return NOT_SUPPORTED;
+    }
+
+    // It gets every right that the directory can give, but for the ones that the flags leave out.
+    let state = [0u64; 3];
+    let error = host::fd_fdstat_get(place.directory, place_of(&raw const state));
+    if error != 0 {
+        return answer(error, 0);
+    }
+    let [_, _, inherited]: [u64; 3] = load(address_of(&raw const state));
+    let rights = match flags & ACCESS {
+        WRITES => inherited & !READING,
+        READS_AND_WRITES => inherited,
+        _ => inherited & !WRITING,
+    };
+
+    let file = 0u32;
+    let error = host::path_open(
+        place.directory,
+        if flags & FOLLOWS_NO_LINK != 0 { 0 } else { 1 },
+        place.start,
+        place.size,
+        bits(
+            flags,
+            &[(CREATES, 1), (IS_DIRECTORY, 2), (IS_NEW, 4), (TRUNCATES, 8)],
+        ),
+        rights,
+        inherited,
+        bits(
+            flags,
+            &[
+                (APPENDS, 1),
+                (SYNCS_DATA, 2),
+                (NEVER_BLOCKS, 4),
+                (SYNCS_ALL, 16),
+            ],
+        ),
+        place_of(&raw const file),
+    );
+    let file = load::<u32>(address_of(&raw const file)) as usize;
+    if error == 0 {
+        directories::rewind(file);
+    }
+    answer(error, file)
+}
+
+pub fn open(path: usize, flags: usize, mode: usize, size: usize) -> isize {
+    openat(HERE, path, flags, mode, size)
+}
+
+// ---- What is known of a file
+
+/// A call that takes a path may take the file itself instead.
+fn status_by(
+    directory: usize,
+    path: usize,
+    size: usize,
+    flags: usize,
+    status: *const Status,
+) -> isize {
+    let is_empty = path == 0 || load::<u8>(path) == 0;
+    if is_empty && flags & TAKES_FILE != 0 && directory != HERE {
+        return status_of(directory, status);
+    }
+    match find(directory, path, size, 0) {
+        Ok(place) => status_at(place, flags & NO_FOLLOW == 0, status),
+        Err(error) => error,
+    }
+}
+
+pub fn fstat(file: usize, target: usize) -> isize {
+    let status: Status = [0; 8];
+    let error = status_of(file, &raw const status);
+    if error == 0 {
+        write_status(load(address_of(&raw const status)), target);
+    }
+    error
+}
+
+pub fn newfstatat(
+    directory: usize,
+    path: usize,
+    target: usize,
+    flags: usize,
+    size: usize,
+) -> isize {
+    let status: Status = [0; 8];
+    let error = status_by(directory, path, size, flags, &raw const status);
+    if error == 0 {
+        write_status(load(address_of(&raw const status)), target);
+    }
+    error
+}
+
+pub fn stat(path: usize, target: usize, size: usize) -> isize {
+    newfstatat(HERE, path, target, 0, size)
+}
+
+pub fn lstat(path: usize, target: usize, size: usize) -> isize {
+    newfstatat(HERE, path, target, NO_FOLLOW, size)
+}
+
+pub fn statx(
+    directory: usize,
+    path: usize,
+    flags: usize,
+    _: usize,
+    target: usize,
+    size: usize,
+) -> isize {
+    let status: Status = [0; 8];
+    let error = status_by(directory, path, size, flags, &raw const status);
+    if error == 0 {
+        write_extended(load(address_of(&raw const status)), target);
+    }
+    error
+}
+
+/// The host doesn't tell who may do what, so a file that is there may be used.
+pub fn faccessat(directory: usize, path: usize, _: usize, size: usize) -> isize {
+    let status: Status = [0; 8];
+    status_by(directory, path, size, 0, &raw const status)
+}
+
+pub fn access(path: usize, mode: usize, size: usize) -> isize {
+    faccessat(HERE, path, mode, size)
+}
+
+pub fn fchmod(file: usize, mode: usize) -> isize {
+    let status: Status = [0; 8];
+    let error = status_of(file, &raw const status);
+    if error == 0 {
+        keep_mode(load(address_of(&raw const status)), mode)
+    } else {
+        error
+    }
+}
+
+pub fn fchmodat(directory: usize, path: usize, mode: usize, size: usize) -> isize {
+    let status: Status = [0; 8];
+    let error = status_by(directory, path, size, 0, &raw const status);
+    if error == 0 {
+        keep_mode(load(address_of(&raw const status)), mode)
+    } else {
+        error
+    }
+}
+
+pub fn chmod(path: usize, mode: usize, size: usize) -> isize {
+    fchmodat(HERE, path, mode, size)
+}
+
+/// Sets when a file was last read and written. No times stand for now.
+pub fn utimensat(directory: usize, path: usize, times: usize, flags: usize, size: usize) -> isize {
+    const NOW: u64 = 0x3fff_ffff;
+    const KEPT: u64 = 0x3fff_fffe;
+
+    let [accessed, accessed_part, modified, modified_part]: [u64; 4] = if times == 0 {
+        [0, NOW, 0, NOW]
+    } else {
+        load(times)
+    };
+    // The host has one bit for a time that is given, and the next one for now.
+    let is_set = |part: u64| if part == KEPT {
+        0
+    } else if part == NOW {
+        2
+    } else {
+        1
+    };
+    let chosen = is_set(accessed_part) | is_set(modified_part) << 2;
+    // The host counts from 1970, so it has no time before that.
+    if accessed >> 63 == 1 || modified >> 63 == 1 {
+        return INVALID;
+    }
+    let first = accessed
+        .wrapping_mul(1_000_000_000)
+        .wrapping_add(accessed_part);
+    let second = modified
+        .wrapping_mul(1_000_000_000)
+        .wrapping_add(modified_part);
+
+    if directory != HERE && (path == 0 || load::<u8>(path) == 0) {
+        return answer(
+            host::fd_filestat_set_times(low(directory), first, second, chosen),
+            0,
+        );
+    }
+    let place = match find(directory, path, size, 0) {
+        Ok(place) => place,
+        Err(error) => return error,
+    };
+    let lookup = if flags & NO_FOLLOW != 0 { 0 } else { 1 };
+    let error = host::path_filestat_set_times(
+        place.directory,
+        lookup,
+        place.start,
+        place.size,
+        first,
+        second,
+        chosen,
+    );
+    answer(error, 0)
+}
+
+// ---- Names
+
+pub fn mkdirat(directory: usize, path: usize, _: usize, size: usize) -> isize {
+    match find(directory, path, size, 0) {
+        Ok(it) => answer(
+            host::path_create_directory(it.directory, it.start, it.size),
+            0,
+        ),
+        Err(error) => error,
+    }
+}
+
+pub fn mkdir(path: usize, mode: usize, size: usize) -> isize {
+    mkdirat(HERE, path, mode, size)
+}
+
+pub fn unlinkat(directory: usize, path: usize, flags: usize, size: usize) -> isize {
+    match find(directory, path, size, 0) {
+        Ok(it) if flags & REMOVES_DIRECTORY != 0 => {
+            answer(
+                host::path_remove_directory(it.directory, it.start, it.size),
+                0,
+            )
+        }
+        Ok(it) => answer(host::path_unlink_file(it.directory, it.start, it.size), 0),
+        Err(error) => error,
+    }
+}
+
+pub fn unlink(path: usize, size: usize) -> isize {
+    unlinkat(HERE, path, 0, size)
+}
+
+pub fn rmdir(path: usize, size: usize) -> isize {
+    unlinkat(HERE, path, REMOVES_DIRECTORY, size)
+}
+
+/// The host can't rename and check in one step whether the new name is free, so this isn't safe from other
+/// processes. It can't exchange two files.
+pub fn renameat2(
+    directory: usize,
+    path: usize,
+    new_directory: usize,
+    new_path: usize,
+    flags: usize,
+    size: usize,
+    new_size: usize,
+) -> isize {
+    const REPLACES_NOTHING: usize = 1;
+
+    let (from, to) = match (
+        find(directory, path, size, 0),
+        find(new_directory, new_path, new_size, 1),
+    ) {
+        (Ok(from), Ok(to)) => (from, to),
+        (Err(error), _) | (_, Err(error)) => return error,
+    };
+    if flags & !REPLACES_NOTHING != 0 {
+        return INVALID;
+    }
+    if flags == REPLACES_NOTHING {
+        let status: Status = [0; 8];
+        if status_at(to, false, &raw const status) == 0 {
+            return EXISTS;
+        }
+    }
+    let error = host::path_rename(
+        from.directory,
+        from.start,
+        from.size,
+        to.directory,
+        to.start,
+        to.size,
+    );
+    answer(error, 0)
+}
+
+pub fn renameat(
+    directory: usize,
+    path: usize,
+    new_directory: usize,
+    new_path: usize,
+    size: usize,
+    new_size: usize,
+) -> isize {
+    renameat2(directory, path, new_directory, new_path, 0, size, new_size)
+}
+
+pub fn rename(path: usize, new_path: usize, size: usize, new_size: usize) -> isize {
+    renameat2(HERE, path, HERE, new_path, 0, size, new_size)
+}
+
+pub fn linkat(
+    directory: usize,
+    path: usize,
+    new_directory: usize,
+    new_path: usize,
+    flags: usize,
+    size: usize,
+    new_size: usize,
+) -> isize {
+    let (from, to) = match (
+        find(directory, path, size, 0),
+        find(new_directory, new_path, new_size, 1),
+    ) {
+        (Ok(from), Ok(to)) => (from, to),
+        (Err(error), _) | (_, Err(error)) => return error,
+    };
+    let lookup = if flags & FOLLOWS != 0 { 1 } else { 0 };
+    let error = host::path_link(
+        from.directory,
+        lookup,
+        from.start,
+        from.size,
+        to.directory,
+        to.start,
+        to.size,
+    );
+    answer(error, 0)
+}
+
+pub fn link(path: usize, new_path: usize, size: usize, new_size: usize) -> isize {
+    linkat(HERE, path, HERE, new_path, 0, size, new_size)
+}
+
+/// The link holds the text as it is.
+pub fn symlinkat(
+    text: usize,
+    directory: usize,
+    path: usize,
+    text_size: usize,
+    size: usize,
+) -> isize {
+    match find(directory, path, size, 0) {
+        Ok(it) => {
+            let text_size = text_size - 1;
+            answer(
+                host::path_symlink(low(text), low(text_size), it.directory, it.start, it.size),
+                0,
+            )
+        }
+        Err(error) => error,
+    }
+}
+
+pub fn symlink(text: usize, path: usize, text_size: usize, size: usize) -> isize {
+    symlinkat(text, HERE, path, text_size, size)
+}
+
+pub fn readlinkat(directory: usize, path: usize, target: usize, room: usize, size: usize) -> isize {
+    let it = match find(directory, path, size, 0) {
+        Ok(it) => it,
+        Err(error) => return error,
+    };
+    let used = 0u32;
+    let error = host::path_readlink(
+        it.directory,
+        it.start,
+        it.size,
+        low(target),
+        low(room),
+        place_of(&raw const used),
+    );
+    answer(error, load::<u32>(address_of(&raw const used)) as usize)
+}
+
+pub fn readlink(path: usize, target: usize, room: usize, size: usize) -> isize {
+    readlinkat(HERE, path, target, room, size)
+}
+
+pub fn getcwd(target: usize, size: usize) -> isize {
+    paths::tell_here(target, size)
+}
+
+pub fn chdir(path: usize, size: usize) -> isize {
+    paths::go_to(path, size)
+}
+
+// ---- Time
+
+pub fn clock_gettime(clock: usize, target: usize) -> isize {
+    clocks::tell(clock, target)
+}
+
+pub fn clock_getres(clock: usize, target: usize) -> isize {
+    clocks::resolution(clock, target)
+}
+
+/// While a thread sleeps, others may run.
+pub fn nanosleep(time: usize, left: usize) -> isize {
+    clock_nanosleep(STEADY, 0, time, left)
+}
+
+pub fn clock_nanosleep(clock: usize, flags: usize, time: usize, left: usize) -> isize {
+    while threads::give_way() {}
+    clocks::sleep(clock, flags & 1 == 1, time, left)
+}
+
+/// It gives microseconds.
+pub fn gettimeofday(target: usize) -> isize {
+    let error = clocks::tell(REAL, target);
+    let nanoseconds: u64 = load(target + 8);
+    store(target + 8, nanoseconds / 1000);
+    error
+}
+
+// ---- The process
+
+pub fn exit_group(status: usize) -> isize {
+    host::proc_exit(low(status & 0xff));
+    core::process::abort()
+}
+
+pub fn getrandom(target: usize, size: usize) -> isize {
+    answer(host::random_get(low(target), low(size)), size)
+}
+
+/// The host doesn't number processes.
+pub fn getpid() -> isize {
+    1
+}
+
+pub fn sched_yield() -> isize {
+    threads::give_way();
+    0
+}
+
+/// It runs on one processor.
+pub fn sched_getaffinity(_: usize, size: usize, target: usize) -> isize {
+    if size < 8 {
+        return INVALID;
+    }
+    store(target, 1u64);
+    8
+}

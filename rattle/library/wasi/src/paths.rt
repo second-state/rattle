@@ -1,0 +1,327 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Paths.
+//!
+//! The host only looks up what is below a directory that is open. It opens some for the program at the start,
+//! which are the *roots* here, and each has a name. So a path belongs to the root whose name it starts with.
+//! The program starts in `/`, and a root that the host calls `.` is there too.
+
+use crate::errors::{NAME_TOO_LONG, NOT_A_DIRECTORY, NOT_FOUND, OUT_OF_RANGE, answer};
+use crate::files::{DIRECTORY, Status};
+use crate::host;
+use crate::memory::{address_of, copy, low, place_of, read, write};
+use crate::pages;
+
+/// Linux's number for the directory that the program is in.
+pub const HERE: usize = 0xffff_ff9c;
+
+const MOST_BYTES: usize = 4096;
+const SLASH: u8 = 0x2f;
+const DOT: u8 = 0x2e;
+
+/// Some text in memory.
+#[derive(Clone, Copy)]
+pub struct Text {
+    pub start: usize,
+    pub size: usize,
+}
+
+/// What the host looks up: a path below an open directory.
+#[derive(Clone, Copy)]
+pub struct Place {
+    pub directory: u32,
+    pub start: u32,
+    pub size: u32,
+}
+
+/// Memory for the paths, which is mapped when the first one is looked up. It has two whole paths, since a call
+/// may take two, then the directory that the program is in, and then the roots.
+static MEMORY: usize = 0;
+
+const WHERE: usize = 2 * MOST_BYTES;
+const WHERE_SIZE: usize = 3 * MOST_BYTES;
+const ROOT_COUNT: usize = WHERE_SIZE + 8;
+const ROOTS: usize = WHERE_SIZE + 16;
+
+/// A root is its file, and its name's start and size.
+const ROOT_BYTES: usize = 24;
+const MOST_ROOTS: usize = 128;
+const NAMES: usize = 4 * MOST_BYTES;
+const NAMES_SIZE: usize = 16 * MOST_BYTES;
+
+fn memory() -> usize {
+    let mut start: usize = read(address_of(&raw const MEMORY));
+    if start == 0 {
+        start = pages::map(NAMES + NAMES_SIZE);
+        if start == 0 {
+            core::process::abort();
+        }
+        write(address_of(&raw const MEMORY), start);
+        find_roots(start);
+    }
+    start
+}
+
+/// The first files after the standard ones are the roots.
+fn find_roots(memory: usize) {
+    let (mut file, mut count, mut used) = (3u32, 0, 0);
+    while count < MOST_ROOTS {
+        // The kind, which is always 0, and the name's size.
+        let found = [0u32; 2];
+        if host::fd_prestat_get(file, place_of(&raw const found)) != 0 {
+            break;
+        }
+        let [_, size]: [u32; 2] = read(address_of(&raw const found));
+        let start = memory + NAMES + used;
+        if used + size as usize > NAMES_SIZE
+            || host::fd_prestat_dir_name(file, low(start), size) != 0
+        {
+            break;
+        }
+        let name = trimmed(until_zero(Text {
+            start,
+            size: size as usize,
+        }));
+        write(
+            memory + ROOTS + ROOT_BYTES * count,
+            [file as usize, name.start, name.size],
+        );
+        count += 1;
+        used += size as usize;
+        file += 1;
+    }
+    write(memory + ROOT_COUNT, count);
+}
+
+// ---- Text
+
+fn byte(text: Text, index: usize) -> u8 {
+    if index < text.size {
+        read(text.start + index)
+    } else {
+        0
+    }
+}
+
+fn after(text: Text, count: usize) -> Text {
+    Text {
+        start: text.start + count,
+        size: text.size - count,
+    }
+}
+
+/// What comes before the first zero.
+fn until_zero(text: Text) -> Text {
+    let mut size = 0;
+    while size < text.size && byte(text, size) != 0 {
+        size += 1;
+    }
+    Text {
+        start: text.start,
+        size,
+    }
+}
+
+/// Drops what stands for `/` or `.` at the start, and slashes at the end.
+fn trimmed(text: Text) -> Text {
+    let mut rest = text;
+    loop {
+        if byte(rest, 0) == SLASH
+            || byte(rest, 0) == DOT && (rest.size == 1 || byte(rest, 1) == SLASH)
+        {
+            rest = after(rest, 1);
+        } else if rest.size > 0 && byte(rest, rest.size - 1) == SLASH {
+            rest = Text {
+                start: rest.start,
+                size: rest.size - 1,
+            };
+        } else {
+            return rest;
+        }
+    }
+}
+
+/// Whether a path is a directory's or is below it. Both are trimmed.
+fn is_below(path: Text, directory: Text) -> bool {
+    if directory.size == 0 {
+        return true;
+    }
+    if path.size < directory.size
+        || path.size > directory.size && byte(path, directory.size) != SLASH
+    {
+        return false;
+    }
+    let mut index = 0;
+    while index < directory.size {
+        if byte(path, index) != byte(directory, index) {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+// ---- Places
+
+/// Finds a path that a call was given. Its size counts the zero at its end. A call with two paths takes each into
+/// a slot of its own.
+pub fn find(directory: usize, start: usize, size: usize, slot: usize) -> Result<Place, isize> {
+    let given = until_zero(Text { start, size });
+    if given.size == 0 {
+        return Err(NOT_FOUND);
+    }
+    if given.size >= MOST_BYTES {
+        return Err(NAME_TOO_LONG);
+    }
+    let is_absolute = byte(given, 0) == SLASH;
+    if !is_absolute && directory != HERE {
+        return Ok(Place {
+            directory: low(directory),
+            start: low(given.start),
+            size: low(given.size),
+        });
+    }
+
+    let memory = memory();
+    let mut path = trimmed(given);
+    let here: usize = read(memory + WHERE_SIZE);
+    if !is_absolute && here > 0 {
+        if here + 1 + given.size > MOST_BYTES {
+            return Err(NAME_TOO_LONG);
+        }
+        let whole = memory + MOST_BYTES * slot;
+        copy(whole, memory + WHERE, here);
+        write(whole + here, SLASH);
+        copy(whole + here + 1, given.start, given.size);
+        path = trimmed(Text {
+            start: whole,
+            size: here + 1 + given.size,
+        });
+    }
+
+    // The longest name wins, and then the last.
+    let (mut best, mut index): (Option<[usize; 3]>, usize) = (None, 0);
+    while index < read::<usize>(memory + ROOT_COUNT) {
+        let root: [usize; 3] = read(memory + ROOTS + ROOT_BYTES * index);
+        let [_, name, size] = root;
+        let is_longest = match best {
+            Some([_, _, longest]) => size >= longest,
+            None => true,
+        };
+        if is_longest && is_below(path, Text { start: name, size }) {
+            best = Some(root);
+        }
+        index += 1;
+    }
+    let Some([file, _, size]) = best else {
+        return Err(NOT_FOUND);
+    };
+    let rest = trimmed(after(path, size));
+    if rest.size == 0 {
+        return Ok(Place {
+            directory: low(file),
+            start: place_of(&raw const ROOT_ITSELF),
+            size: 1,
+        });
+    }
+
+    // A slash at the end says that it has to be a directory.
+    let has_slash = byte(given, given.size - 1) == SLASH;
+    Ok(Place {
+        directory: low(file),
+        start: low(rest.start),
+        size: low(if has_slash { rest.size + 1 } else { rest.size }),
+    })
+}
+
+static ROOT_ITSELF: [u8; 1] = [DOT];
+
+pub fn status_at(place: Place, follows: bool, status: *const Status) -> isize {
+    let lookup = if follows { 1 } else { 0 };
+    answer(
+        host::path_filestat_get(
+            place.directory,
+            lookup,
+            place.start,
+            place.size,
+            place_of(status),
+        ),
+        0,
+    )
+}
+
+// ---- The directory that the program is in
+
+pub fn tell_here(target: usize, size: usize) -> isize {
+    let memory = memory();
+    let here: usize = read(memory + WHERE_SIZE);
+    if here + 2 > size {
+        return OUT_OF_RANGE;
+    }
+    write(target, SLASH);
+    copy(target + 1, memory + WHERE, here);
+    write(target + 1 + here, 0u8);
+    (here + 2) as isize
+}
+
+pub fn go_to(start: usize, size: usize) -> isize {
+    let place = match find(HERE, start, size, 0) {
+        Ok(place) => place,
+        Err(error) => return error,
+    };
+    let status: Status = [0; 8];
+    let error = status_at(place, true, &raw const status);
+    if error != 0 {
+        return error;
+    }
+    let [_, _, kind, ..]: Status = read(address_of(&raw const status));
+    if kind & 0xff != DIRECTORY {
+        return NOT_A_DIRECTORY;
+    }
+
+    let memory = memory();
+    let given = until_zero(Text { start, size });
+    if byte(given, 0) == SLASH {
+        write(memory + WHERE_SIZE, 0usize);
+    }
+    let mut from = 0;
+    while from < given.size {
+        let mut end = from;
+        while end < given.size && byte(given, end) != SLASH {
+            end += 1;
+        }
+        step(
+            memory,
+            Text {
+                start: given.start + from,
+                size: end - from,
+            },
+        );
+        from = end + 1;
+    }
+    0
+}
+
+/// Goes to a directory's parent, or to one that is in it. There is room, since the whole path was looked up.
+fn step(memory: usize, name: Text) {
+    let here: usize = read(memory + WHERE_SIZE);
+    let is_dot = name.size == 1 && byte(name, 0) == DOT;
+    if name.size == 0 || is_dot {
+        return;
+    }
+    if name.size == 2 && byte(name, 0) == DOT && byte(name, 1) == DOT {
+        let mut size = here;
+        while size > 0 && read::<u8>(memory + WHERE + size - 1) != SLASH {
+            size -= 1;
+        }
+        write(memory + WHERE_SIZE, if size > 0 { size - 1 } else { 0 });
+        return;
+    }
+    let mut end = memory + WHERE + here;
+    if here > 0 {
+        write(end, SLASH);
+        end += 1;
+    }
+    copy(end, name.start, name.size);
+    write(memory + WHERE_SIZE, end + name.size - (memory + WHERE));
+}

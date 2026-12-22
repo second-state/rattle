@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Moving bytes, and what is known of a file.
+
+use crate::errors::{BAD_FILE, INVALID, NOT_A_TERMINAL, NOT_SUPPORTED, answer};
+use crate::host;
+use crate::memory::{address_of, low, place_of, read, write};
+
+/// How many buffers one call passes on, as on Linux. It may move fewer bytes than it is asked to.
+const MOST_BUFFERS: usize = 1024;
+
+/// A buffer's address and size, as the host wants them.
+type Buffer = [u32; 2];
+
+#[derive(Clone, Copy)]
+pub enum Transfer {
+    Read,
+    Write,
+    /// At an offset, which leaves the cursor alone.
+    ReadAt(u64),
+    WriteAt(u64),
+}
+
+pub fn transfer(way: Transfer, file: usize, start: usize, size: usize) -> isize {
+    let buffer: Buffer = [low(start), low(size)];
+    pass_on(way, file, place_of(&raw const buffer), 1)
+}
+
+/// The same for buffers whose addresses and sizes have 64 bits.
+pub fn transfer_each(way: Transfer, file: usize, buffers: usize, count: usize) -> isize {
+    let passed = [[0u32; 2]; MOST_BUFFERS];
+    let (used, mut done) = (
+        if count < MOST_BUFFERS {
+            count
+        } else {
+            MOST_BUFFERS
+        },
+        0,
+    );
+    while done < used {
+        let [start, size]: [usize; 2] = read(buffers + 16 * done);
+        let buffer: Buffer = [low(start), low(size)];
+        write(address_of(&raw const passed) + 8 * done, buffer);
+        done += 1;
+    }
+    pass_on(way, file, place_of(&raw const passed), low(used))
+}
+
+fn pass_on(way: Transfer, file: usize, buffers: u32, count: u32) -> isize {
+    let moved = 0u32;
+    let (file, result) = (low(file), place_of(&raw const moved));
+    let error = match way {
+        Transfer::Read => host::fd_read(file, buffers, count, result),
+        Transfer::Write => host::fd_write(file, buffers, count, result),
+        Transfer::ReadAt(offset) => host::fd_pread(file, buffers, count, offset, result),
+        Transfer::WriteAt(offset) => host::fd_pwrite(file, buffers, count, offset, result),
+    };
+    // A file that is open for the other way only isn't one to read or write.
+    if error == LACKS_RIGHTS {
+        return BAD_FILE;
+    }
+    answer(error, read::<u32>(address_of(&raw const moved)) as usize)
+}
+
+/// The host's error for what the rights of a file leave out.
+const LACKS_RIGHTS: u32 = 76;
+
+/// The calls that take flags take an offset of -1 for the cursor. No flag is supported.
+pub fn transfer_with_flags(
+    is_read: bool,
+    file: usize,
+    buffers: usize,
+    count: usize,
+    offset: usize,
+    flags: usize,
+) -> isize {
+    if flags != 0 {
+        return NOT_SUPPORTED;
+    }
+    let way = match (is_read, offset == !0) {
+        (true, true) => Transfer::Read,
+        (true, false) => Transfer::ReadAt(offset as u64),
+        (false, true) => Transfer::Write,
+        (false, false) => Transfer::WriteAt(offset as u64),
+    };
+    transfer_each(way, file, buffers, count)
+}
+
+pub fn seek(file: usize, offset: usize, origin: usize) -> isize {
+    if origin > 2 {
+        return INVALID;
+    }
+    let position = 0u64;
+    let error = host::fd_seek(
+        low(file),
+        offset as u64,
+        low(origin),
+        place_of(&raw const position),
+    );
+    answer(error, read(address_of(&raw const position)))
+}
+
+// ---- What is known of a file
+
+/// What the host says: the device, the file's number, its kind, its links, its size, and when it was last read,
+/// written and changed. Each is a word.
+pub type Status = [u64; 8];
+
+pub const DIRECTORY: u64 = 3;
+
+pub fn status_of(file: usize, status: *const Status) -> isize {
+    answer(host::fd_filestat_get(low(file), place_of(status)), 0)
+}
+
+/// The host keeps no permissions. So a file can only be given those that it seems to have.
+pub fn keep_mode(status: Status, mode: usize) -> isize {
+    let [_, _, kind, ..] = status;
+    if mode & 0o7777 == mode_of(kind) as usize & 0o7777 {
+        0
+    } else {
+        NOT_SUPPORTED
+    }
+}
+
+/// The kind's bits, and usual permissions.
+fn mode_of(kind: u64) -> u32 {
+    match kind & 0xff {
+        1 => 0o060660,
+        2 => 0o020620,
+        3 => 0o040755,
+        4 => 0o100644,
+        5 | 6 => 0o140777,
+        7 => 0o120777,
+        _ => 0o010600,
+    }
+}
+
+const BLOCK: u64 = 4096;
+
+fn small_blocks(size: u64) -> u64 {
+    size / 512 + if size % 512 == 0 { 0 } else { 1 }
+}
+
+/// Seconds and nanoseconds.
+fn split(time: u64) -> [u64; 2] {
+    [time / 1_000_000_000, time % 1_000_000_000]
+}
+
+/// Writes a status as a `struct stat`.
+pub fn write_status(status: Status, target: usize) {
+    let [
+        device,
+        number,
+        kind,
+        links,
+        size,
+        accessed,
+        modified,
+        changed,
+    ] = status;
+    write(
+        target,
+        [
+            device,
+            number,
+            links,
+            mode_of(kind) as u64,
+            0,
+            0,
+            size,
+            BLOCK,
+            small_blocks(size),
+        ],
+    );
+    write(
+        target + 72,
+        [split(accessed), split(modified), split(changed)],
+    );
+    write(target + 120, [0u64; 3]);
+}
+
+/// Writes one as a `struct statx`, which says that it lacks the time of creation.
+pub fn write_extended(status: Status, target: usize) {
+    const BASIC: u32 = 0x7ff;
+
+    let [
+        device,
+        number,
+        kind,
+        links,
+        size,
+        accessed,
+        modified,
+        changed,
+    ] = status;
+    write(target, [0u64; 32]);
+    write(target, [BASIC, BLOCK as u32]);
+    write(target + 16, (links & 0xffff_ffff) as u32);
+    write(target + 28, (mode_of(kind) & 0xffff) as u16);
+    write(target + 32, [number, size, small_blocks(size)]);
+    write(target + 64, split(accessed));
+    write(target + 96, [split(changed), split(modified)]);
+    write(
+        target + 136,
+        [((device >> 8) & 0xfff) as u32, (device & 0xff) as u32],
+    );
+}
+
+/// Whether a file is a terminal: a device for characters, without a cursor to move.
+pub fn terminal_settings(file: usize, target: usize) -> isize {
+    const SEEK: u64 = 4;
+    const DEVICE: u64 = 2;
+
+    let state = [0u64; 3];
+    let error = host::fd_fdstat_get(low(file), place_of(&raw const state));
+    if error != 0 {
+        return answer(error, 0);
+    }
+    let [kind, rights, _]: [u64; 3] = read(address_of(&raw const state));
+    if kind & 0xff != DEVICE || rights & SEEK != 0 {
+        return NOT_A_TERMINAL;
+    }
+    write(target, [0u8; 36]);
+    0
+}

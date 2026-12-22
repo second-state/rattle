@@ -1,0 +1,371 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! What no instruction does with floats. Each result is computed exactly, and is then rounded once.
+
+use core::num::MaybeNan;
+use core::num::casts::FloatCast;
+use core::operations::transmute;
+use crate::arithmetic::{
+    LEAST, MOST, halves, is_negative, join, magnitude, shift_left, shift_right, widening_multiply,
+};
+
+const ALL: u128 = 0xffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff;
+
+/// Where a format has its parts.
+#[derive(Clone, Copy)]
+struct Format {
+    /// The place of the sign, and how many bits the fraction has.
+    sign: u32,
+    fraction: u32,
+
+    /// The exponent of infinities and NaNs.
+    special: u64,
+
+    /// What the last bit of the smallest numbers counts, as a power of 2.
+    least: i64,
+}
+
+const SINGLE: Format = Format {
+    sign: 31,
+    fraction: 23,
+    special: 255,
+    least: -149,
+};
+const DOUBLE: Format = Format {
+    sign: 63,
+    fraction: 52,
+    special: 2047,
+    least: -1074,
+};
+
+/// A magnitude, which is `number * 2^exponent`.
+#[derive(Clone, Copy)]
+struct Scaled {
+    number: u128,
+    exponent: i64,
+}
+
+fn exponent_bits(bits: u64, format: Format) -> u64 {
+    bits >> format.fraction & format.special
+}
+
+fn is_finite(bits: u64, format: Format) -> bool {
+    exponent_bits(bits, format) != format.special
+}
+
+fn is_zero(bits: u64, format: Format) -> bool {
+    bits & ((1 << format.sign) - 1) == 0
+}
+
+/// The sign bit of a product or a quotient, or of one number if the other is 0.
+fn sign_of(bits: u64, format: Format) -> bool {
+    bits >> format.sign & 1 == 1
+}
+
+/// A finite float has these parts. Two of one format that are normal have the hidden bit at the same place.
+fn mantissa_of(bits: u64, format: Format) -> u64 {
+    let fraction = bits & ((1 << format.fraction) - 1);
+    if exponent_bits(bits, format) == 0 {
+        fraction
+    } else {
+        fraction | 1 << format.fraction
+    }
+}
+
+fn exponent_of(bits: u64, format: Format) -> i64 {
+    let stored = exponent_bits(bits, format) as i64;
+    if stored == 0 {
+        format.least
+    } else {
+        format.least + stored - 1
+    }
+}
+
+/// The bits of the float that is nearest to a number, or of the even one if two are.
+fn round(is_below_zero: bool, it: Scaled, format: Format) -> u64 {
+    let sign = if is_below_zero {
+        1u64 << format.sign
+    } else {
+        0
+    };
+    if it.number == 0 {
+        return sign;
+    }
+
+    // As many bits go as a mantissa has no room for, or more if the last one would count too little.
+    let bits = 128 - it.number.leading_zeros() as i64;
+    let mut dropped = bits - (format.fraction as i64 + 1);
+    if it.exponent + dropped < format.least {
+        dropped = format.least - it.exponent;
+    }
+    if dropped > 128 {
+        return sign;
+    }
+    let exponent = it.exponent + dropped - format.least;
+    if exponent + 1 >= format.special as i64 {
+        return sign | format.special << format.fraction;
+    }
+
+    let mut mantissa = 0;
+    if dropped <= 0 {
+        mantissa = halves(shift_left(it.number, (0 - dropped) as u32)).low;
+    } else {
+        if dropped < 128 {
+            mantissa = halves(shift_right(it.number, dropped as u32)).low;
+        }
+        // What is dropped, with its first bit at the top.
+        let rest = shift_left(it.number, (128 - dropped) as u32);
+        if rest > LEAST || rest == LEAST && mantissa & 1 == 1 {
+            mantissa += 1;
+        }
+    }
+    // The hidden bit adds 1 to the exponent, and so does a mantissa that was rounded up to the next power.
+    sign | ((exponent as u64) << format.fraction) + mantissa
+}
+
+// ---- A product and a sum
+
+/// Moves a number that isn't 0 up, so that two bits above it are left.
+fn raised(number: u128, exponent: i64) -> Scaled {
+    let by = number.leading_zeros() - 2;
+    Scaled {
+        number: shift_left(number, by),
+        exponent: exponent - by as i64,
+    }
+}
+
+/// Drops the last bits. If any was 1, the last one that is left becomes 1, which rounds alike.
+fn lowered(number: u128, by: i64) -> u128 {
+    if by >= 128 {
+        return 1;
+    }
+    let shifted = shift_right(number, by as u32);
+    if shift_left(shifted, by as u32) == number {
+        shifted
+    } else {
+        shifted | 1
+    }
+}
+
+/// `a * b + c`. The three are finite, and none is 0.
+fn multiply_add(a: u64, b: u64, c: u64, format: Format) -> u64 {
+    let product = widening_multiply(mantissa_of(a, format), mantissa_of(b, format));
+    let product = raised(product, exponent_of(a, format) + exponent_of(b, format));
+    let term = raised(join(mantissa_of(c, format), 0), exponent_of(c, format));
+    let product_sign = sign_of(a, format) != sign_of(b, format);
+    let term_sign = sign_of(c, format);
+
+    // The first bits of both are at the same place, so the exponents tell which is larger, unless they are equal.
+    let is_first = product.exponent > term.exponent
+        || product.exponent == term.exponent && product.number >= term.number;
+    let (large, small) = if is_first {
+        (product, term)
+    } else {
+        (term, product)
+    };
+    let small = lowered(small.number, large.exponent - small.exponent);
+    if product_sign == term_sign {
+        return round(
+            product_sign,
+            Scaled {
+                number: large.number + small,
+                exponent: large.exponent,
+            },
+            format,
+        );
+    }
+    let difference = large.number - small;
+    if difference == 0 {
+        return 0;
+    }
+    let sign = if is_first { product_sign } else { term_sign };
+    round(
+        sign,
+        Scaled {
+            number: difference,
+            exponent: large.exponent,
+        },
+        format,
+    )
+}
+
+pub fn multiply_add_f64(a: MaybeNan<f64>, b: MaybeNan<f64>, c: MaybeNan<f64>) -> MaybeNan<f64> {
+    let (x, y, z) = (bits_of(a), bits_of(b), bits_of(c));
+    if is_finite(x, DOUBLE) && is_finite(y, DOUBLE) && !is_zero(x, DOUBLE) && !is_zero(y, DOUBLE) {
+        if !is_finite(z, DOUBLE) {
+            return c;
+        }
+        // One operation rounds once.
+        return if is_zero(z, DOUBLE) {
+            a * b
+        } else {
+            of_bits(multiply_add(x, y, z, DOUBLE))
+        };
+    }
+    a * b + c
+}
+
+pub fn multiply_add_f32(a: MaybeNan<f32>, b: MaybeNan<f32>, c: MaybeNan<f32>) -> MaybeNan<f32> {
+    let (x, y, z) = (short_bits_of(a), short_bits_of(b), short_bits_of(c));
+    if is_finite(x, SINGLE) && is_finite(y, SINGLE) && !is_zero(x, SINGLE) && !is_zero(y, SINGLE) {
+        if !is_finite(z, SINGLE) {
+            return c;
+        }
+        return if is_zero(z, SINGLE) {
+            a * b
+        } else {
+            of_short_bits(multiply_add(x, y, z, SINGLE))
+        };
+    }
+    a * b + c
+}
+
+fn bits_of(number: MaybeNan<f64>) -> u64 {
+    unsafe { transmute(number) }
+}
+
+fn of_bits(bits: u64) -> MaybeNan<f64> {
+    unsafe { transmute(bits) }
+}
+
+fn short_bits_of(number: MaybeNan<f32>) -> u64 {
+    let bits: u32 = unsafe { transmute(number) };
+    bits as u64
+}
+
+fn of_short_bits(bits: u64) -> MaybeNan<f32> {
+    unsafe { transmute((bits & 0xffff_ffff) as u32) }
+}
+
+// ---- Remainders
+
+/// What is left of `a` once `b` is taken from it as often as it can be. It has the sign of `a`.
+pub fn remainder_f64(a: MaybeNan<f64>, b: MaybeNan<f64>) -> MaybeNan<f64> {
+    let (x, y) = (bits_of(a), bits_of(b));
+    if !is_finite(x, DOUBLE) || is_zero(y, DOUBLE) || b != b {
+        let product = a * b;
+        return product / product;
+    }
+    if !is_finite(y, DOUBLE) {
+        return a;
+    }
+    let mut steps = exponent_of(x, DOUBLE) - exponent_of(y, DOUBLE);
+    if steps < 0 {
+        return a;
+    }
+
+    let divisor = mantissa_of(y, DOUBLE);
+    let mut left = mantissa_of(x, DOUBLE) % divisor;
+    while steps > 0 && left != 0 {
+        // This many bits are free above a mantissa.
+        let by = if steps < 11 { steps } else { 11 };
+        left = (left << by as u32) % divisor;
+        steps -= by;
+    }
+    let left = Scaled {
+        number: join(left, 0),
+        exponent: exponent_of(y, DOUBLE),
+    };
+    of_bits(round(sign_of(x, DOUBLE), left, DOUBLE))
+}
+
+/// The longer format has room for the exact remainder, which the shorter one has too.
+pub fn remainder_f32(a: MaybeNan<f32>, b: MaybeNan<f32>) -> MaybeNan<f32> {
+    let (a, b): (MaybeNan<f64>, MaybeNan<f64>) = (a.cast(), b.cast());
+    remainder_f64(a, b).cast()
+}
+
+// ---- Integers of 128 bits
+
+pub fn u128_to_f64(number: u128) -> MaybeNan<f64> {
+    of_bits(round(
+        false,
+        Scaled {
+            number,
+            exponent: 0,
+        },
+        DOUBLE,
+    ))
+}
+
+pub fn i128_to_f64(number: u128) -> MaybeNan<f64> {
+    of_bits(round(
+        is_negative(number),
+        Scaled {
+            number: magnitude(number),
+            exponent: 0,
+        },
+        DOUBLE,
+    ))
+}
+
+pub fn u128_to_f32(number: u128) -> MaybeNan<f32> {
+    of_short_bits(round(
+        false,
+        Scaled {
+            number,
+            exponent: 0,
+        },
+        SINGLE,
+    ))
+}
+
+pub fn i128_to_f32(number: u128) -> MaybeNan<f32> {
+    of_short_bits(round(
+        is_negative(number),
+        Scaled {
+            number: magnitude(number),
+            exponent: 0,
+        },
+        SINGLE,
+    ))
+}
+
+/// The magnitude without its fraction. The exponent is at most 75.
+fn whole(bits: u64) -> u128 {
+    let (mantissa, exponent) = (
+        join(mantissa_of(bits, DOUBLE), 0),
+        exponent_of(bits, DOUBLE),
+    );
+    if exponent >= 0 {
+        shift_left(mantissa, exponent as u32)
+    } else if exponent > -64 {
+        shift_right(mantissa, (0 - exponent) as u32)
+    } else {
+        0
+    }
+}
+
+/// A number that doesn't fit gives the nearest one that does, and a NaN gives 0.
+pub fn f64_to_u128(number: MaybeNan<f64>) -> u128 {
+    let bits = bits_of(number);
+    if number != number || sign_of(bits, DOUBLE) {
+        0
+    } else if exponent_of(bits, DOUBLE) > 75 {
+        ALL
+    } else {
+        whole(bits)
+    }
+}
+
+pub fn f64_to_i128(number: MaybeNan<f64>) -> u128 {
+    let bits = bits_of(number);
+    let is_below_zero = sign_of(bits, DOUBLE);
+    if number != number {
+        0
+    } else if exponent_of(bits, DOUBLE) > 74 {
+        if is_below_zero { LEAST } else { MOST }
+    } else if is_below_zero {
+        0u128.wrapping_sub(whole(bits))
+    } else {
+        whole(bits)
+    }
+}
+
+pub fn f32_to_u128(number: MaybeNan<f32>) -> u128 {
+    f64_to_u128(number.cast())
+}
+
+pub fn f32_to_i128(number: MaybeNan<f32>) -> u128 {
+    f64_to_i128(number.cast())
+}

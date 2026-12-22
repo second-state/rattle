@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a program needs besides its own code, on a host of WebAssembly that has the first preview of WASI.
+//!
+//! The library asks for Linux's system calls, so `calls` stands in for those. `pages` and `threads` do what
+//! MIR leaves to the system, and `arithmetic` and `floats` do what no instruction does. No program names this
+//! crate. The WebAssembly backend calls these functions by their paths, and gives each number as one or two
+//! words of 64 bits.
+
+#![targets("x86_64-linux")]
+
+pub mod arithmetic;
+pub mod bytes;
+pub mod calls;
+mod clocks;
+mod directories;
+mod errors;
+mod files;
+pub mod floats;
+pub mod host;
+mod memory;
+pub mod pages;
+mod paths;
+pub mod start;
+pub mod threads;

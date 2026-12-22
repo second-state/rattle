@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! What happens before `main` and after it.
+
+use crate::host;
+use crate::memory::{address_of, low, read, write};
+use crate::pages;
+
+/// Puts the arguments and the environment where the library looks for them.
+///
+/// It finds six addresses there: where the arguments' text starts, where the environment's does and where that
+/// ends, and then the same for the pointers to each string. Each of the two lists of pointers ends with a null.
+pub fn prepare(bounds: usize) {
+    // How many arguments there are, how much text they have, and the same for the environment.
+    let sizes = [0u32; 4];
+    let at = address_of(&raw const sizes);
+    if host::args_sizes_get(low(at), low(at + 4)) != 0
+        || host::environ_sizes_get(low(at + 8), low(at + 12)) != 0
+    {
+        core::process::abort();
+    }
+    let [arguments, argument_bytes, variables, variable_bytes]: [u32; 4] = read(at);
+    let (arguments, variables) = (arguments as usize, variables as usize);
+    let (argument_bytes, variable_bytes) = (argument_bytes as usize, variable_bytes as usize);
+
+    // The host's pointers have 32 bits, so they come last, where nobody looks later.
+    let second = 8 * (arguments + 1);
+    let text = second + 8 * (variables + 1);
+    let short = (text + argument_bytes + variable_bytes + 3) & !3;
+    let start = pages::map(short + 4 * (arguments + variables));
+    if start == 0 {
+        core::process::abort();
+    }
+    let first_error = host::args_get(low(start + short), low(start + text));
+    let second_error = host::environ_get(
+        low(start + short + 4 * arguments),
+        low(start + text + argument_bytes),
+    );
+    if first_error != 0 || second_error != 0 {
+        core::process::abort();
+    }
+    lengthen(start + short, start, arguments);
+    lengthen(start + short + 4 * arguments, start + second, variables);
+
+    let middle = start + text + argument_bytes;
+    write(
+        bounds,
+        [
+            start + text,
+            middle,
+            middle + variable_bytes,
+            start,
+            start + second,
+            start + text,
+        ],
+    );
+}
+
+fn lengthen(short: usize, long: usize, count: usize) {
+    let mut done = 0;
+    while done < count {
+        write(long + 8 * done, read::<u32>(short + 4 * done) as usize);
+        done += 1;
+    }
+}
+
+/// A host that gets back from the program takes that for a success.
+pub fn finish(status: u8) {
+    if status != 0 {
+        host::proc_exit(status as u32);
+    }
+}

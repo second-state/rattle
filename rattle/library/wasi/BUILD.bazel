@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
+
+load("//bazel:rules.bzl", "rattle_library")
+
+# Only the WebAssembly backend uses this, and none of it is proved.
+rattle_library(
+    name = "wasi",
+    proved = False,
+)
