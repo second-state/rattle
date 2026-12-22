@@ -1,0 +1,35 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.wasi_calc.crate.given use fibonacci-given, impl-Parser-a-atom-given, primes_below-given
+from Rattle.wasi_calc.specs use fib
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+
+-- `last` is the number at `step`, and `before` is the one before it.
+abbrev pub fibonacci {𝓁} : fibonacci-given {𝓁, _}
+fibonacci = record {
+  loop-step = λ now. (1 ≤ now.step) × (now.before ≡ fib (now.step - 1)) × (now.last ≡ fib now.step);
+}
+
+-- The sieve has a place for every number below the bound.
+abbrev pub primes_below {𝓁} : primes_below-given {𝓁, _}
+primes_below = record {
+  loop-number = λ now. now.bound ≤ length now.is_composite;
+  loop-multiple = λ now. now.bound ≤ length now.is_composite;
+}
+
+-- A number's digits are between where it starts and where the parser is, inside the text.
+abbrev pub impl-Parser-a-atom {𝓁} : impl-Parser-a-atom-given {𝓁, _}
+impl-Parser-a-atom = record {
+  loop-self = λ now. (now.start ≤ now.self.old.at) × (now.self.old.at ≤ length now.self.old.text.now);
+}

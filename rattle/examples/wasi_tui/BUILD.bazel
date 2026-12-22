@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
+
+load("//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "wasi_tui",
+    proves_on_build = False,
+    deps = ["//library/std"],
+)
