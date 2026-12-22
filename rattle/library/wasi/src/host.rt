@@ -47,6 +47,27 @@ unsafe extern "Rattle" {
     pub safe fn fd_sync(file: u32) -> u32;
     pub safe fn fd_write(file: u32, vectors: u32, count: u32, moved: u32) -> u32;
 
+    // WasmEdge's sockets. An address is where its bytes are, and how many there are.
+    pub safe fn sock_open(family: u32, kind: u32, file: u32) -> u32;
+    pub safe fn sock_bind(file: u32, address: u32, port: u32) -> u32;
+    pub safe fn sock_listen(file: u32, backlog: u32) -> u32;
+    pub safe fn sock_accept(file: u32, accepted: u32) -> u32;
+    pub safe fn sock_connect(file: u32, address: u32, port: u32) -> u32;
+    pub safe fn sock_recv(
+        file: u32,
+        vectors: u32,
+        count: u32,
+        flags: u32,
+        moved: u32,
+        said: u32,
+    ) -> u32;
+    pub safe fn sock_send(file: u32, vectors: u32, count: u32, flags: u32, moved: u32) -> u32;
+    pub safe fn sock_shutdown(file: u32, how: u32) -> u32;
+    pub safe fn sock_getlocaladdr(file: u32, address: u32, kind: u32, port: u32) -> u32;
+    pub safe fn sock_getpeeraddr(file: u32, address: u32, kind: u32, port: u32) -> u32;
+    pub safe fn sock_setsockopt(file: u32, level: u32, option: u32, value: u32, size: u32) -> u32;
+    pub safe fn sock_getsockopt(file: u32, level: u32, option: u32, value: u32, size: u32) -> u32;
+
     pub safe fn path_create_directory(directory: u32, path: u32, size: u32) -> u32;
     pub safe fn path_filestat_get(
         directory: u32,
