@@ -1,0 +1,15 @@
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+
+load("//bazel:rules.bzl", "rattle_library")
+
+# The framework is in the Rust dialect, and no theorem covers it. What it relies on to keep a
+# served file inside its folder is `web_paths`, which is proved.
+rattle_library(
+    name = "web",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//examples/web/paths:web_paths",
+        "//library/std",
+    ],
+)

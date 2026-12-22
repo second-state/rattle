@@ -10,23 +10,41 @@
 //! wasmedge calc.wasm stats 3 1 4 1 5 9 2 6
 //! ```
 
+#![targets("x86_64-linux")]
+
 use std::env;
+use std::num::MaybeNan;
+use std::num::casts::FloatCast;
+
+/// A number of the calculator. An expression such as `1e308 * 10 - 1e308 * 10` has no value, and
+/// an `f64` of plain Rattle is never a NaN, so the numbers are floats that may be one.
+type Number = MaybeNan<f64>;
+
+/// The float to print, which is any NaN for the NaN.
+fn plain(value: Number) -> f64 {
+    f64::from_bits(value.to_bits())
+}
 
 /// A parser of `+ - * / ^`, parentheses and numbers, by precedence.
+#[derive(Drop)]
 struct Parser<'a> {
     text: &'a [u8],
     at: usize,
 }
 
 impl<'a> Parser<'a> {
-    fn peek(&mut self) -> Option<u8> {
+    /// The next byte that isn't a space, which stays where it is.
+    fn peek(&mut self) -> Option<u8>
+        ensures inside { (byte : ℕ) → result ≡ Some byte → self.new.at < length self.new.text.now }
+        ensures same_text { self.new.text ≡ self.old.text }
+    {
         while self.at < self.text.len() && self.text[self.at] == b' ' {
             self.at += 1;
         }
         self.text.get(self.at).copied()
     }
 
-    fn sum(&mut self) -> Result<f64, String> {
+    fn sum(&mut self) -> Result<Number, String> {
         let mut value = self.product()?;
         loop {
             match self.peek() {
@@ -43,7 +61,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn product(&mut self) -> Result<f64, String> {
+    fn product(&mut self) -> Result<Number, String> {
         let mut value = self.power()?;
         loop {
             match self.peek() {
@@ -64,17 +82,17 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn power(&mut self) -> Result<f64, String> {
+    fn power(&mut self) -> Result<Number, String> {
         let base = self.atom()?;
         if self.peek() == Some(b'^') {
             self.at += 1;
             let exponent = self.power()?;
-            return Ok(base.powf(exponent));
+            return Ok(MaybeNan::new(plain(base).powf(plain(exponent))));
         }
         Ok(base)
     }
 
-    fn atom(&mut self) -> Result<f64, String> {
+    fn atom(&mut self) -> Result<Number, String> {
         match self.peek() {
             Some(b'(') => {
                 self.at += 1;
@@ -95,7 +113,10 @@ impl<'a> Parser<'a> {
                     self.at += 1;
                 }
                 let word = core::str::from_utf8(&self.text[start..self.at]).unwrap_or("");
-                word.parse::<f64>().map_err(|_| format!("`{word}` is no number"))
+                match word.parse::<f64>() {
+                    Ok(number) => Ok(MaybeNan::new(number)),
+                    Err(_) => Err(format!("`{word}` is no number")),
+                }
             }
             Some(byte) => Err(format!("`{}` at {} isn't expected", byte as char, self.at)),
             None => Err(String::from("the expression ends early")),
@@ -103,7 +124,7 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn evaluate(text: &str) -> Result<f64, String> {
+fn evaluate(text: &str) -> Result<Number, String> {
     let mut parser = Parser { text: text.as_bytes(), at: 0 };
     let value = parser.sum()?;
     match parser.peek() {
@@ -112,15 +133,24 @@ fn evaluate(text: &str) -> Result<f64, String> {
     }
 }
 
-/// The Fibonacci number at an index. A `u128` holds them up to index 186.
-fn fibonacci(index: u32) -> Option<u128> {
+/// The Fibonacci number at an index, or `None` if it doesn't fit in 128 bits. The numbers up to
+/// index 186 do.
+#[total]
+fn fibonacci(index: u32) -> Option<u128>
+    ensures fits { (number : ℕ) → result ≡ Some number → number ≡ specs.fib index }
+    ensures too_large { result ≡ None → 2 ^ 128 ≤ specs.fib index }
+{
+    if index == 0 {
+        return Some(0);
+    }
+    // `last` is the number at `step`, and `before` is the one before it.
     let (mut before, mut last) = (0u128, 1u128);
-    for _ in 0..index {
+    for step in 1..index {
         let next = before.checked_add(last)?;
         before = last;
         last = next;
     }
-    Some(before)
+    Some(last)
 }
 
 /// The primes below a bound, by a sieve.
@@ -132,7 +162,10 @@ fn primes_below(bound: usize) -> Vec<usize> {
             continue;
         }
         primes.push(number);
-        let mut multiple = number * number;
+        // A square that doesn't fit is past the bound, and so is every multiple from there.
+        let Some(mut multiple) = number.checked_mul(number) else {
+            continue;
+        };
         while multiple < bound {
             is_composite[multiple] = true;
             multiple += number;
@@ -141,15 +174,26 @@ fn primes_below(bound: usize) -> Vec<usize> {
     primes
 }
 
+/// The mean, the standard deviation, the least and the most of some numbers.
 fn statistics(numbers: &[f64]) -> (f64, f64, f64, f64) {
-    let count = numbers.len() as f64;
-    let mean = numbers.iter().sum::<f64>() / count;
-    let variance = numbers.iter().map(|it| (it - mean) * (it - mean)).sum::<f64>() / count;
-    let least = numbers.iter().fold(f64::INFINITY, |a, b| a.min(*b));
-    let most = numbers.iter().fold(f64::NEG_INFINITY, |a, b| a.max(*b));
-    (mean, variance.sqrt(), least, most)
+    let count: Number = numbers.len().cast();
+    let mut sum: Number = MaybeNan::new(0.0);
+    for &number in numbers {
+        sum += MaybeNan::new(number);
+    }
+    let mean = sum / count;
+    let mut squares: Number = MaybeNan::new(0.0);
+    let (mut least, mut most) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &number in numbers {
+        let distance = MaybeNan::new(number) - mean;
+        squares += distance * distance;
+        least = least.min(number);
+        most = most.max(number);
+    }
+    (plain(mean), plain((squares / count).sqrt()), least, most)
 }
 
+#[unconfined]
 fn run(words: &[String]) -> Result<(), String> {
     let usage = "usage: calc eval EXPRESSION | fib INDEX | primes BOUND | stats NUMBER...";
     let Some(command) = words.first() else {
@@ -159,7 +203,7 @@ fn run(words: &[String]) -> Result<(), String> {
     match command.as_str() {
         "eval" => {
             let text = rest.join(" ");
-            println!("{} = {}", text.trim(), evaluate(&text)?);
+            println!("{} = {}", text.trim(), plain(evaluate(&text)?));
         }
         "fib" => {
             let index: u32 = rest.first().and_then(|it| it.parse().ok()).ok_or("fib needs an index")?;
@@ -190,6 +234,7 @@ fn run(words: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[unconfined]
 fn main() -> u8 {
     let words: Vec<String> = env::args().skip(1).collect();
     match run(&words) {

@@ -1,0 +1,24 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, eqb, false, not, refl, true, ℕ, ◌&&◌, ◌++◌, ◌||◌, ◌∷◌, ◌≡◌
+
+-- The state of a scan after one more byte. 0 is the start of a part, 1 and 2 are a part that is
+-- `.` or `..` so far, 3 is any other part, and 4 is a path that is refused. 47 is `/`, 46 is `.`
+-- and 92 is `\`.
+abbrev pub step : ℕ → ℕ → ℕ
+step state byte =
+  cond (eqb state 4 || eqb byte 0 || eqb byte 92) 4
+    (cond (eqb byte 47) (cond (eqb state 2) 4 0)
+      (cond (eqb byte 46) (cond (eqb state 0) 1 (cond (eqb state 1) 2 3)) 3))
+
+abbrev pub scan : ℕ → List ℕ → ℕ
+scan state [] = state
+scan state (byte ∷ rest) = scan (step state byte) rest
+
+-- A scan that ends in a part that is `..`, or refused, doesn't accept its path.
+abbrev pub accepts : ℕ → Bool
+accepts state = not (eqb state 2) && not (eqb state 4)
+
+-- Whether a path may be opened below a folder.
+abbrev pub safe : List ℕ → Bool
+safe path = accepts (scan 0 path)

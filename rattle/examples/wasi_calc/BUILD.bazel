@@ -5,6 +5,5 @@ load("//bazel:rules.bzl", "rattle_binary")
 
 rattle_binary(
     name = "wasi_calc",
-    proves_on_build = False,
     deps = ["//library/std"],
 )

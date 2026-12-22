@@ -1,0 +1,11 @@
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+
+load("//bazel:rules.bzl", "rattle_library")
+
+# Proved: building it checks that `is_safe` computes `specs.safe`, and that this refuses every path
+# with a `..` part.
+rattle_library(
+    name = "web_paths",
+    visibility = ["//visibility:public"],
+)

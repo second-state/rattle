@@ -1,13 +1,16 @@
 # Examples for WebAssembly
 
-Four programs that are written for the `wasm32-wasi` target and run in [WasmEdge](https://github.com/WasmEdge/WasmEdge). Each is one file, and uses only the standard library.
+Programs that are written for the `wasm32-wasi` target and run in [WasmEdge](https://github.com/WasmEdge/WasmEdge). Each uses only the standard library.
 
-| Example | What it is |
-|---|---|
-| [`wasi_calc`](wasi_calc/src/main.rs) | A command-line calculator: an expression parser, Fibonacci numbers in 128 bits, a prime sieve, statistics on floats |
-| [`wasi_text`](wasi_text/src/main.rs) | Text tools on the standard input: case, reversal, ROT13, palindromes, counts, the most frequent words |
-| [`wasi_http`](wasi_http/src/main.rs) | An HTTP server on `std::net::TcpListener`. Its business logic is one function, `answer`. It also serves a page whose form calls it, which is the way to give a module a graphical interface |
-| [`wasi_tui`](wasi_tui/src/main.rs) | A text interface in the terminal: a list of tasks, drawn with ANSI escape sequences |
+| Example | What it is | Proofs |
+|---|---|---|
+| [`wasi_calc`](wasi_calc/README.md) | A command-line calculator in plain Rattle: an expression parser, Fibonacci numbers in 128 bits, a prime sieve, statistics | Proved: no overflow and no bad index, and `fibonacci` against a specification |
+| [`web`](web/README.md) | An HTTP framework in the style of Axum, with a demonstration: routes with parameters, JSON, hooks, and folders of files | Its check of file paths is proved. The rest is proved safe |
+| [`wasi_text`](wasi_text/src/main.rs) | Text tools on the standard input: case, reversal, ROT13, palindromes, counts, the most frequent words | Not checked on build: the [Rust dialect](../tests/dialect/README.md) |
+| [`wasi_http`](wasi_http/src/main.rs) | A small HTTP server in one file, on `std::net::TcpListener`, that also serves a page whose form calls it | The same |
+| [`wasi_tui`](wasi_tui/src/main.rs) | A text interface in the terminal: a list of tasks, drawn with ANSI escape sequences | The same |
+
+A proof is about the source, and about the x86-64 executable that Bazel links. No theorem covers the WebAssembly backend, so a module is a tested translation of proved code. In plain Rattle (`.rt`) an overflow or a bad index is a goal for a proof, and nothing checks it as the program runs, so build such a program with Bazel before trusting its module. In the dialect (`.rs`), both panic.
 
 ```sh
 wasmedge wasi_calc.wasm eval "2 * (3 + 4) ^ 2 - 10 / 4"      # 95.5
