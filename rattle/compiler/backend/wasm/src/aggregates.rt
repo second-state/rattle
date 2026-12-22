@@ -1,0 +1,411 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Structs, enums, arrays, and the bits that they are made of.
+
+use crate::code::ValType;
+use crate::function::{Emitter, Spot, Value};
+use crate::generator::{Stop, unsupported};
+use crate::kind::{Kind, scalar_size};
+use crate::op;
+use layout::Concrete;
+use mir::{Format, Ty};
+
+/// How a tag's number gives the variant.
+enum Tagging {
+    /// There is only this one, or the tag is never read.
+    Only(u32),
+    /// `count` numbers from `first` on stand for the variants from `variant` on. Any other number stands
+    /// for `otherwise`, if there is one.
+    Run {
+        first: u64,
+        variant: u32,
+        count: u64,
+        otherwise: Option<u32>,
+    },
+    /// Each number has its own variant, and the last one is what any other stands for.
+    Listed(Vec<(u64, u32)>, u32),
+}
+
+fn mask(bits: u32) -> i64 {
+    if bits >= 64 {
+        -1
+    } else {
+        ((1u64 << bits) - 1) as i64
+    }
+}
+
+impl<'g, 'a> Emitter<'g, 'a> {
+    // Bits.
+
+    /// Turns a scalar of at most 64 bits on the stack into its bits, as an `i64`. The rest are zeros.
+    fn to_image(&mut self, ty: Ty) {
+        match ty {
+            Ty::Float(Format::Binary32) | Ty::MaybeNan(Format::Binary32) => {
+                self.code.op(op::I32_REINTERPRET_F32);
+                self.code.op(op::I64_EXTEND_I32_U);
+            }
+            Ty::Float(Format::Binary64) | Ty::MaybeNan(Format::Binary64) => {
+                self.code.op(op::I64_REINTERPRET_F64);
+            }
+            _ => match scalar_size(ty) {
+                8.. => {}
+                size => {
+                    if matches!(ty, Ty::Int(int) if int.is_signed()) && size < 4 {
+                        self.code.i32(mask(size * 8) as i32);
+                        self.code.op(op::I32_AND);
+                    }
+                    self.code.op(op::I64_EXTEND_I32_U);
+                }
+            },
+        }
+    }
+
+    /// The reverse. The bits past the scalar's have to be zeros.
+    fn from_image(&mut self, ty: Ty) {
+        match ty {
+            Ty::Float(Format::Binary32) | Ty::MaybeNan(Format::Binary32) => {
+                self.code.op(op::I32_WRAP_I64);
+                self.code.op(op::F32_REINTERPRET_I32);
+            }
+            Ty::Float(Format::Binary64) | Ty::MaybeNan(Format::Binary64) => {
+                self.code.op(op::F64_REINTERPRET_I64);
+            }
+            _ => match scalar_size(ty) {
+                8.. => {}
+                size => {
+                    self.code.op(op::I32_WRAP_I64);
+                    if matches!(ty, Ty::Int(int) if int.is_signed()) {
+                        match size {
+                            1 => self.code.op(op::I32_EXTEND8_S),
+                            2 => self.code.op(op::I32_EXTEND16_S),
+                            _ => {}
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    /// Pushes a word of a value's image. What is past the value's end may be anything if it is a vector.
+    fn push_word(&mut self, value: Value, kind: Kind, index: u32) -> Result<(), Stop> {
+        match kind {
+            Kind::Vector(_) => {
+                self.push_component(value, index / 2)?;
+                self.code.lane(op::I64X2_EXTRACT_LANE, index % 2);
+                Ok(())
+            }
+            Kind::Scalar(ty) if scalar_size(ty) <= 8 => {
+                self.push_component(value, 0)?;
+                self.to_image(ty);
+                Ok(())
+            }
+            _ => self.push_component(value, index),
+        }
+    }
+
+    /// Pushes an `i64` that has these bytes of a value's image, of which there are 1 to 8, and then zeros.
+    pub(crate) fn push_bits(&mut self, value: Value, offset: u64, size: u32) -> Result<(), Stop> {
+        let kind = self.kind_of(value)?;
+        if let Value::Memory(_, spot, _) = value {
+            self.load_bits(spot.further(offset), size, 1);
+            return Ok(());
+        }
+
+        let (index, shift) = ((offset / 8) as u32, (offset % 8) as u32 * 8);
+        self.push_word(value, kind, index)?;
+        if shift > 0 {
+            self.code.i64(shift as i64);
+            self.code.op(op::I64_SHR_U);
+        }
+        let is_split = shift + size * 8 > 64;
+        if is_split {
+            self.push_word(value, kind, index + 1)?;
+            self.code.i64(64 - shift as i64);
+            self.code.op(op::I64_SHL);
+            self.code.op(op::I64_OR);
+        }
+
+        let ends_in_zeros = offset + size as u64 == kind.size() && !matches!(kind, Kind::Vector(_));
+        let fills_the_word = shift + size * 8 == 64 || size == 8;
+        if !ends_in_zeros && !fills_the_word {
+            self.code.i64(mask(size * 8));
+            self.code.op(op::I64_AND);
+        }
+        Ok(())
+    }
+
+    /// Pushes the components of a value of this kind, whose image is part of another value's.
+    pub(crate) fn push_inner(&mut self, value: Value, offset: u64, kind: Kind) -> Result<(), Stop> {
+        if let Value::Memory(_, spot, align) = value {
+            let known = if offset == 0 {
+                align
+            } else {
+                align.min(1 << offset.trailing_zeros().min(4))
+            };
+            return self.load(kind, spot.further(offset), known);
+        }
+        match kind {
+            Kind::Nothing => {}
+            Kind::Scalar(ty) if scalar_size(ty) <= 8 => {
+                self.push_bits(value, offset, scalar_size(ty))?;
+                self.from_image(ty);
+            }
+            Kind::Scalar(_) | Kind::Words(_) => {
+                for index in 0..kind.components().1 as u64 {
+                    let left = kind.size() - index * 8;
+                    self.push_bits(value, offset + index * 8, left.min(8) as u32)?;
+                }
+            }
+            Kind::Vector(size) => {
+                for index in 0..kind.components().1 {
+                    let (at, left) = (offset + index as u64 * 16, size - index * 16);
+                    self.push_bits(value, at, left.min(8))?;
+                    self.code.vector(op::I64X2_SPLAT);
+                    if left > 8 {
+                        self.push_bits(value, at + 8, (left - 8).min(8))?;
+                        self.code.lane(op::I64X2_REPLACE_LANE, 1);
+                    }
+                }
+            }
+            Kind::Memory(..) => return Err(Stop::Unsupported(String::from(
+                "a field is larger than its struct",
+            ))),
+        }
+        Ok(())
+    }
+
+    /// Pushes a value of the same bytes, as another kind. Neither is in memory.
+    pub(crate) fn push_image(&mut self, value: Value, to: Kind) -> Result<(), Stop> {
+        let from = self.kind_of(value)?;
+        if from == to {
+            return self.push(value);
+        }
+        // A bit past the end of a vector may be set, and the end of `to` may be cut off there.
+        self.push_inner(value, 0, to)
+    }
+
+    // Making them.
+
+    /// A variant's tag, as its offset, its size and its number.
+    fn tag_of(&mut self, ty: Concrete, variant: u32) -> Result<Option<(u64, u32, u64)>, Stop> {
+        self.shared.types.layout(ty)?;
+        let Some(shape) = self.shared.types.try_shape(ty) else {
+            return Ok(None);
+        };
+        let tag = shape.tag();
+        Ok(
+            shape
+                .tag_of_variant(variant)
+                .filter(|_| tag.size() > 0)
+                .map(|number| (tag.offset(), tag.size() as u32, number)),
+        )
+    }
+
+    /// The fields' offsets and values. A field of no size has none.
+    fn placed(
+        &mut self,
+        ty: Concrete,
+        variant: u32,
+        fields: &[Value],
+    ) -> Result<Vec<(u64, u64, Value)>, Stop> {
+        let mut placed = Vec::new();
+        for (index, value) in fields.iter().enumerate() {
+            let (offset, own) = self.shared.field(ty, variant, index as u64)?;
+            let size = self.shared.types.layout(own)?.size();
+            if size > 0 {
+                placed.push((offset, size, *value));
+            }
+        }
+        Ok(placed)
+    }
+
+    /// Pushes the components of a new aggregate that isn't in memory.
+    pub(crate) fn construct(
+        &mut self,
+        ty: Concrete,
+        kind: Kind,
+        variant: u32,
+        fields: &[Value],
+    ) -> Result<(), Stop> {
+        if let Kind::Vector(_) = kind {
+            return self.gather_lanes(ty, fields);
+        }
+        let tag = self.tag_of(ty, variant)?;
+        let placed = self.placed(ty, variant, fields)?;
+        for index in 0..kind.components().1 as u64 {
+            let (start, end) = (index * 8, index * 8 + 8);
+            let mut is_first = true;
+            for (offset, size, value) in &placed {
+                let (from, to) = (start.max(*offset), end.min(offset + size));
+                if from >= to {
+                    continue;
+                }
+                self.push_bits(*value, from - offset, (to - from) as u32)?;
+                if from > start {
+                    self.code.i64((from - start) as i64 * 8);
+                    self.code.op(op::I64_SHL);
+                }
+                if !is_first {
+                    self.code.op(op::I64_OR);
+                }
+                is_first = false;
+            }
+
+            if let Some((offset, _, number)) = tag
+                && offset / 8 == index
+                && (number != 0 || is_first)
+            {
+                self.code.u64(number << ((offset % 8) * 8));
+                if !is_first {
+                    self.code.op(op::I64_OR);
+                }
+                is_first = false;
+            }
+            if is_first {
+                self.code.i64(0);
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes a new aggregate to memory.
+    pub(crate) fn construct_at(
+        &mut self,
+        to: Spot,
+        align: u32,
+        ty: Concrete,
+        variant: u32,
+        fields: &[Value],
+    ) -> Result<(), Stop> {
+        let tag = self.tag_of(ty, variant)?;
+        for (offset, _, value) in self.placed(ty, variant, fields)? {
+            let known = if offset == 0 {
+                align
+            } else {
+                align.min(1 << offset.trailing_zeros().min(4))
+            };
+            self.store(to.further(offset), known, value)?;
+        }
+        if let Some((offset, size, number)) = tag {
+            let spot = to.further(offset);
+            self.push_base_of(spot);
+            self.code.u64(number);
+            let opcode = match size {
+                1 => op::I64_STORE8,
+                2 => op::I64_STORE16,
+                4 => op::I64_STORE32,
+                _ => op::I64_STORE,
+            };
+            self.code
+                .access(opcode, size.min(8).min(align), spot.offset);
+        }
+        Ok(())
+    }
+
+    // Variants.
+
+    fn tagging(&mut self, ty: Concrete) -> Result<(u64, u32, Tagging), Stop> {
+        self.shared.types.layout(ty)?;
+        let Some(shape) = self.shared.types.try_shape(ty) else {
+            return unsupported("the variant of something that has none");
+        };
+        let (tag, untagged) = (shape.tag(), shape.untagged());
+        let mut listed = Vec::new();
+        for variant in 0..shape.variant_count() {
+            if let Some(number) = shape.tag_of_variant(variant) {
+                listed.push((number, variant));
+            }
+        }
+
+        let place = (tag.offset(), tag.size() as u32);
+        let Some((first, variant)) = listed.first().copied() else {
+            return Ok((place.0, place.1, Tagging::Only(untagged.unwrap_or(0))));
+        };
+        if tag.size() == 0 || listed.len() == 1 && untagged.is_none() {
+            return Ok((place.0, place.1, Tagging::Only(variant)));
+        }
+        let is_run = listed.iter().enumerate().all(|(index, it)| {
+            it.0 == first.wrapping_add(index as u64) && it.1 == variant + index as u32
+        });
+        let tagging = if is_run {
+            Tagging::Run {
+                first,
+                variant,
+                count: listed.len() as u64,
+                otherwise: untagged,
+            }
+        } else {
+            let last = untagged.unwrap_or(listed[listed.len() - 1].1);
+            Tagging::Listed(listed, last)
+        };
+        Ok((place.0, place.1, tagging))
+    }
+
+    /// Pushes the variant of a value, as a `u32`.
+    pub(crate) fn push_variant(&mut self, value: Value, ty: Concrete) -> Result<(), Stop> {
+        let (offset, size, tagging) = self.tagging(ty)?;
+        if let Tagging::Only(variant) = tagging {
+            self.code.u32(variant);
+            return Ok(());
+        }
+        self.push_bits(value, offset, size)?;
+
+        match tagging {
+            Tagging::Only(_) => {}
+            Tagging::Run {
+                first,
+                variant,
+                count,
+                otherwise,
+            } => {
+                if first != 0 {
+                    self.code.u64(first);
+                    self.code.op(op::I64_SUB);
+                }
+                let Some(otherwise) = otherwise else {
+                    self.code.op(op::I32_WRAP_I64);
+                    self.add_to_variant(variant);
+                    return Ok(());
+                };
+                let number = self.temporary(ValType::I64);
+                self.code.set(number);
+                self.code.get(number);
+                self.code.op(op::I32_WRAP_I64);
+                self.add_to_variant(variant);
+                self.code.u32(otherwise);
+                self.code.get(number);
+                self.code.u64(count);
+                self.code.op(op::I64_LT_U);
+                self.code.op(op::SELECT);
+            }
+            Tagging::Listed(listed, last) => {
+                let number = self.temporary(ValType::I64);
+                let found = self.temporary(ValType::I32);
+                self.code.set(number);
+                self.code.u32(last);
+                self.code.set(found);
+                for (tag, variant) in listed {
+                    if variant == last {
+                        continue;
+                    }
+                    self.code.u32(variant);
+                    self.code.get(found);
+                    self.code.get(number);
+                    self.code.u64(tag);
+                    self.code.op(op::I64_EQ);
+                    self.code.op(op::SELECT);
+                    self.code.set(found);
+                }
+                self.code.get(found);
+            }
+        }
+        Ok(())
+    }
+
+    fn add_to_variant(&mut self, variant: u32) {
+        if variant != 0 {
+            self.code.u32(variant);
+            self.code.op(op::I32_ADD);
+        }
+    }
+}

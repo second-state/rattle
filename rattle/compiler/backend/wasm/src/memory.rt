@@ -1,0 +1,587 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Reads and writes memory, and finds the places that MIR names.
+//!
+//! A pointer has 64 bits, and arithmetic on it is exact. An address is the low half of one.
+
+use crate::code::ValType;
+use crate::function::{Emitter, Known, NO_BASE, Spot, Value};
+use crate::generator::Stop;
+use crate::kind::{Kind, scalar_size};
+use crate::op;
+use layout::{Concrete, View};
+use mir::{Operand, Place, Projection, Ty};
+
+/// The most bytes that are copied by single loads and stores.
+const MOST_UNROLLED_BYTES: u64 = 64;
+
+/// The largest offset that an instruction takes here. Adding it to an address can't pass 4 GiB in a program
+/// that has only valid places.
+const MOST_OFFSET: u64 = i32::MAX as u64;
+
+/// A place that has been evaluated.
+pub(crate) struct Located {
+    pub(crate) ty: Concrete,
+    /// None if the base is on the stack.
+    base: Option<u32>,
+    pub(crate) offset: u32,
+    pub(crate) align: u32,
+}
+
+/// Where the evaluation of a place is. The offset that comes on top is kept apart from this.
+#[derive(Clone, Copy)]
+enum Base {
+    Frame(Spot),
+    Operand(Operand),
+    /// A pointer is on the stack.
+    Pointer,
+    /// An address is.
+    Address,
+}
+
+/// The instruction that loads a component, and its natural alignment.
+fn loading(ty: Ty) -> (u8, u32) {
+    let size = scalar_size(ty);
+    let opcode = match ty {
+        Ty::Float(_) | Ty::MaybeNan(_) => {
+            if size == 4 {
+                op::F32_LOAD
+            } else {
+                op::F64_LOAD
+            }
+        }
+        Ty::Int(int) if int.is_signed() && size == 1 => op::I32_LOAD8_S,
+        Ty::Int(int) if int.is_signed() && size == 2 => op::I32_LOAD16_S,
+        _ => match size {
+            1 => op::I32_LOAD8_U,
+            2 => op::I32_LOAD16_U,
+            4 => op::I32_LOAD,
+            _ => op::I64_LOAD,
+        },
+    };
+    (opcode, size.min(8))
+}
+
+/// The instruction that stores a component, and its natural alignment.
+pub(crate) fn storing(ty: Ty) -> (u8, u32) {
+    let size = scalar_size(ty);
+    let opcode = match ty {
+        Ty::Float(_) | Ty::MaybeNan(_) => {
+            if size == 4 {
+                op::F32_STORE
+            } else {
+                op::F64_STORE
+            }
+        }
+        _ => match size {
+            1 => op::I32_STORE8,
+            2 => op::I32_STORE16,
+            4 => op::I32_STORE,
+            _ => op::I64_STORE,
+        },
+    };
+    (opcode, size.min(8))
+}
+
+/// The powers of two that make up a size of at most 8 bytes, each with its offset.
+fn parts_of(size: u32) -> Vec<(u32, u32)> {
+    let (mut parts, mut offset) = (Vec::new(), 0);
+    for part in [8, 4, 2, 1] {
+        if size - offset >= part {
+            parts.push((offset, part));
+            offset += part;
+        }
+    }
+    parts
+}
+
+impl<'g, 'a> Emitter<'g, 'a> {
+    /// Pushes what the spot's offset comes on top of.
+    pub(crate) fn push_base_of(&mut self, spot: Spot) {
+        if spot.base == NO_BASE {
+            self.code.i32(0);
+        } else {
+            self.code.get(spot.base);
+        }
+    }
+
+    pub(crate) fn push_address(&mut self, spot: Spot) {
+        if spot.base == NO_BASE {
+            self.code.u32(spot.offset);
+            return;
+        }
+        self.code.get(spot.base);
+        if spot.offset != 0 {
+            self.code.u32(spot.offset);
+            self.code.op(op::I32_ADD);
+        }
+    }
+
+    pub(crate) fn push_pointer(&mut self, spot: Spot) {
+        if spot.base == NO_BASE {
+            self.code.u64(spot.offset as u64);
+            return;
+        }
+        self.push_address(spot);
+        self.code.op(op::I64_EXTEND_I32_U);
+    }
+
+    // Values.
+
+    /// Pushes an `i64` that has these bytes, of which there are at most 8, and then zeros.
+    pub(crate) fn load_bits(&mut self, from: Spot, size: u32, align: u32) {
+        for (index, (offset, part)) in parts_of(size).into_iter().enumerate() {
+            let opcode = match part {
+                8 => op::I64_LOAD,
+                4 => op::I64_LOAD32_U,
+                2 => op::I64_LOAD16_U,
+                _ => op::I64_LOAD8_U,
+            };
+            self.push_base_of(from);
+            self.code
+                .access(opcode, part.min(align), from.offset + offset);
+            if index > 0 {
+                self.code.i64(offset as i64 * 8);
+                self.code.op(op::I64_SHL);
+                self.code.op(op::I64_OR);
+            }
+        }
+    }
+
+    /// Stores the low bytes of an `i64` component.
+    fn store_bits(
+        &mut self,
+        to: Spot,
+        size: u32,
+        align: u32,
+        value: Value,
+        index: u32,
+    ) -> Result<(), Stop> {
+        for (offset, part) in parts_of(size) {
+            let opcode = match part {
+                8 => op::I64_STORE,
+                4 => op::I64_STORE32,
+                2 => op::I64_STORE16,
+                _ => op::I64_STORE8,
+            };
+            self.push_base_of(to);
+            self.push_component(value, index)?;
+            if offset > 0 {
+                self.code.i64(offset as i64 * 8);
+                self.code.op(op::I64_SHR_U);
+            }
+            self.code
+                .access(opcode, part.min(align), to.offset + offset);
+        }
+        Ok(())
+    }
+
+    /// Pushes the components of a value that memory has. The alignment is what the address surely has.
+    pub(crate) fn load(&mut self, kind: Kind, from: Spot, align: u32) -> Result<(), Stop> {
+        match kind {
+            Kind::Nothing => {}
+            Kind::Scalar(ty) => {
+                let (opcode, natural) = loading(ty);
+                for index in 0..kind.components().1 {
+                    self.push_base_of(from);
+                    self.code
+                        .access(opcode, natural.min(align), from.offset + index * 8);
+                }
+            }
+            Kind::Words(size) => {
+                for index in 0..kind.components().1 {
+                    let left = size - index * 8;
+                    self.load_bits(from.further(index as u64 * 8), left.min(8), align);
+                }
+            }
+            Kind::Vector(size) => {
+                for index in 0..kind.components().1 {
+                    let (part, left) = (from.further(index as u64 * 16), size - index * 16);
+                    if left >= 16 {
+                        self.push_base_of(part);
+                        self.code
+                            .vector_access(op::V128_LOAD, align.min(16), part.offset);
+                        continue;
+                    }
+                    self.load_bits(part, left.min(8), align);
+                    self.code.vector(op::I64X2_SPLAT);
+                    if left > 8 {
+                        self.load_bits(part.further(8), left - 8, align);
+                        self.code.lane(op::I64X2_REPLACE_LANE, 1);
+                    }
+                }
+            }
+            Kind::Memory(..) => return Err(Stop::Unsupported(String::from("a value is in memory"))),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn store(&mut self, to: Spot, align: u32, value: Value) -> Result<(), Stop> {
+        let kind = self.kind_of(value)?;
+        match kind {
+            Kind::Nothing => {}
+            Kind::Scalar(ty) => {
+                let (opcode, natural) = storing(ty);
+                for index in 0..kind.components().1 {
+                    self.push_base_of(to);
+                    self.push_part(value, index, align)?;
+                    self.code
+                        .access(opcode, natural.min(align), to.offset + index * 8);
+                }
+            }
+            Kind::Words(size) => {
+                let value = self.out_of_memory(value)?;
+                for index in 0..kind.components().1 {
+                    let left = size - index * 8;
+                    self.store_bits(
+                        to.further(index as u64 * 8),
+                        left.min(8),
+                        align,
+                        value,
+                        index,
+                    )?;
+                }
+            }
+            Kind::Vector(size) => {
+                let value = self.out_of_memory(value)?;
+                for index in 0..kind.components().1 {
+                    let (part, left) = (to.further(index as u64 * 16), size - index * 16);
+                    if left >= 16 {
+                        self.push_base_of(part);
+                        self.push_component(value, index)?;
+                        self.code
+                            .vector_access(op::V128_STORE, align.min(16), part.offset);
+                        continue;
+                    }
+                    for half in 0..left.div_ceil(8) {
+                        self.push_component(value, index)?;
+                        self.code.lane(op::I64X2_EXTRACT_LANE, half);
+                        let word = self.pop_value(Kind::Words(8));
+                        let bytes = (left - half * 8).min(8);
+                        self.store_bits(part.further(half as u64 * 8), bytes, align, word, 0)?;
+                    }
+                }
+            }
+            Kind::Memory(size, _) => {
+                let from = match value {
+                    // An uninitialized constant has nothing to store.
+                    Value::Operand(Operand::Constant(..) | Operand::WideConstant(..)) => return Ok(
+                        (),
+                    ),
+                    Value::Operand(operand) => self.memory_of(operand)?,
+                    Value::Memory(_, spot, _) => spot,
+                    Value::Locals(..) => return Err(Stop::Unsupported(String::from(
+                        "a value is too large",
+                    ))),
+                };
+                self.copy(to, from, size, align);
+            }
+        }
+        Ok(())
+    }
+
+    /// Pushes a component, wherever the value is.
+    fn push_part(&mut self, value: Value, index: u32, align: u32) -> Result<(), Stop> {
+        let Value::Memory(Kind::Scalar(ty), from, own) = value else {
+            return self.push_component(value, index);
+        };
+        let (opcode, natural) = loading(ty);
+        self.push_base_of(from);
+        self.code.access(opcode, natural.min(own).min(align), from.offset + index * 8);
+        Ok(())
+    }
+
+    fn out_of_memory(&mut self, value: Value) -> Result<Value, Stop> {
+        let Value::Memory(kind, _, _) = value else {
+            return Ok(value);
+        };
+        self.push(value)?;
+        Ok(self.pop_value(kind))
+    }
+
+    /// Copies between two parts of memory that are the same or don't overlap.
+    pub(crate) fn copy(&mut self, to: Spot, from: Spot, size: u64, align: u32) {
+        if to == from || size == 0 {
+            return;
+        }
+        if size > MOST_UNROLLED_BYTES {
+            self.push_address(to);
+            self.push_address(from);
+            self.code.u32(size as u32);
+            self.code.copy_memory();
+            return;
+        }
+
+        let mut offset = 0;
+        while offset < size {
+            let (to, from, left) = (to.further(offset), from.further(offset), size - offset);
+            self.push_base_of(to);
+            self.push_base_of(from);
+            let (part, load, store) = match left {
+                16.. => {
+                    self.code
+                        .vector_access(op::V128_LOAD, align.min(16), from.offset);
+                    self.code
+                        .vector_access(op::V128_STORE, align.min(16), to.offset);
+                    offset += 16;
+                    continue;
+                }
+                8.. => (8, op::I64_LOAD, op::I64_STORE),
+                4.. => (4, op::I32_LOAD, op::I32_STORE),
+                2.. => (2, op::I32_LOAD16_U, op::I32_STORE16),
+                _ => (1, op::I32_LOAD8_U, op::I32_STORE8),
+            };
+            self.code.access(load, align.min(part), from.offset);
+            self.code.access(store, align.min(part), to.offset);
+            offset += part as u64;
+        }
+    }
+
+    // Places.
+
+    /// The part of the frame that a pointer surely leads to.
+    pub(crate) fn frame_spot(&self, pointer: Operand) -> Option<Spot> {
+        let Operand::Copy(local) = pointer else {
+            return None;
+        };
+        match self.variables.get(local as usize)?.known {
+            Known::Address(spot) => Some(spot),
+            _ => None,
+        }
+    }
+
+    /// Makes sure that the base is on the stack. The low half of a sum depends only on low halves, so an
+    /// address may do for a pointer.
+    fn push_base(&mut self, base: Base, may_wrap: bool) -> Result<Base, Stop> {
+        match base {
+            Base::Frame(spot) if may_wrap => {
+                self.push_address(spot);
+                Ok(Base::Address)
+            }
+            Base::Frame(spot) => {
+                self.push_pointer(spot);
+                Ok(Base::Pointer)
+            }
+            Base::Operand(pointer) => {
+                self.push_operand(pointer)?;
+                Ok(Base::Pointer)
+            }
+            Base::Pointer | Base::Address => Ok(base),
+        }
+    }
+
+    fn add_constant(&mut self, base: Base, offset: u64) {
+        if offset == 0 {
+            return;
+        }
+        if let Base::Address = base {
+            self.code.u32(offset as u32);
+            self.code.op(op::I32_ADD);
+        } else {
+            self.code.u64(offset);
+            self.code.op(op::I64_ADD);
+        }
+    }
+
+    /// Adds a multiple of a size to the base on the stack. The count is a `usize` or an `isize`.
+    fn add_multiple(&mut self, base: Base, count: Operand, size: u64) -> Result<(), Stop> {
+        let is_address = matches!(base, Base::Address);
+        self.push_operand(count)?;
+        if is_address {
+            self.code.op(op::I32_WRAP_I64);
+        }
+        match (size, is_address) {
+            (1, _) => {}
+            (_, true) if size.is_power_of_two() => {
+                self.code.u32(size.trailing_zeros());
+                self.code.op(op::I32_SHL);
+            }
+            (_, true) => {
+                self.code.u32(size as u32);
+                self.code.op(op::I32_MUL);
+            }
+            (_, false) if size.is_power_of_two() => {
+                self.code.u64(size.trailing_zeros() as u64);
+                self.code.op(op::I64_SHL);
+            }
+            (_, false) => {
+                self.code.u64(size);
+                self.code.op(op::I64_MUL);
+            }
+        }
+        self.code
+            .op(if is_address { op::I32_ADD } else { op::I64_ADD });
+        Ok(())
+    }
+
+    /// Follows a place's projections. It gives the base, what to add to that, the place's type, and
+    /// whether the place may be unaligned.
+    fn follow(
+        &mut self,
+        place: &Place<'_>,
+        may_wrap: bool,
+    ) -> Result<(Base, u64, Concrete, bool), Stop> {
+        let mut base = match self.frame_spot(place.pointer) {
+            Some(spot) => Base::Frame(spot),
+            None => Base::Operand(place.pointer),
+        };
+        let (mut ty, mut offset, mut is_unaligned) = (self.concrete(place.ty)?, 0u64, false);
+
+        for projection in place.projections.clone() {
+            match projection {
+                Projection::Unaligned => is_unaligned = true,
+                Projection::Field(variant, index) => {
+                    let (at, field) = self.shared.field(ty, variant, index as u64)?;
+                    offset = offset.wrapping_add(at);
+                    ty = field;
+                }
+                Projection::Element(index) => {
+                    let (View::Array(element, _) | View::Simd(element, _)) = self
+                        .shared
+                        .types
+                        .view(ty)
+                    else {
+                        return Err(Stop::Unsupported(String::from(
+                            "an element's place isn't in an array",
+                        )));
+                    };
+                    // The array has a layout, or the program aborts here.
+                    self.shared.types.layout(ty)?;
+                    let size = self.shared.types.layout(element)?.size();
+                    if let Some(known) = self.constant_of(index) {
+                        offset = offset.wrapping_add(known.wrapping_mul(size));
+                    } else if size > 0 {
+                        base = self.push_base(base, may_wrap)?;
+                        self.add_multiple(base, index, size)?;
+                    }
+                    ty = element;
+                }
+                Projection::Further(count) => {
+                    let size = self.shared.types.layout(ty)?.size();
+                    if let Some(known) = self.constant_of(count) {
+                        offset = offset.wrapping_add(known.wrapping_mul(size));
+                    } else if size > 0 {
+                        base = self.push_base(base, may_wrap)?;
+                        self.add_constant(base, offset);
+                        offset = 0;
+                        self.add_multiple(base, count, size)?;
+                    }
+                }
+            }
+        }
+        Ok((base, offset, ty, is_unaligned))
+    }
+
+    /// Evaluates a place that is about to be read or written.
+    pub(crate) fn locate(&mut self, place: &Place<'_>) -> Result<Located, Stop> {
+        let (base, mut offset, ty, is_unaligned) = self.follow(place, true)?;
+        let align = self.shared.types.layout(ty)?.align().min(16) as u32;
+        let align = if is_unaligned { 1 } else { align };
+        if let Base::Frame(spot) = base
+            && offset <= MOST_OFFSET
+        {
+            return Ok(Located {
+                ty,
+                base: Some(spot.base),
+                offset: spot.offset + offset as u32,
+                align,
+            });
+        }
+
+        let base = self.push_base(base, true)?;
+        if offset > MOST_OFFSET {
+            self.add_constant(base, offset);
+            offset = 0;
+        }
+        if let Base::Pointer = base {
+            self.code.op(op::I32_WRAP_I64);
+        }
+        Ok(Located {
+            ty,
+            base: None,
+            offset: offset as u32,
+            align,
+        })
+    }
+
+    /// Takes a place's base off the stack, if it is there.
+    pub(crate) fn settle(&mut self, located: &Located) -> Spot {
+        let base = located.base.unwrap_or_else(|| {
+            let base = self.temporary(ValType::I32);
+            self.code.set(base);
+            base
+        });
+        Spot {
+            base,
+            offset: located.offset,
+        }
+    }
+
+    /// Pushes a pointer to a place.
+    pub(crate) fn push_pointer_to(&mut self, place: &Place<'_>) -> Result<(), Stop> {
+        let (base, offset, _, _) = self.follow(place, false)?;
+        if let Base::Frame(spot) = base
+            && offset <= MOST_OFFSET
+        {
+            self.push_pointer(spot.further(offset));
+            return Ok(());
+        }
+        let base = self.push_base(base, false)?;
+        self.add_constant(base, offset);
+        Ok(())
+    }
+
+    /// The part of the frame that a place surely is, if there is one. This emits nothing.
+    pub(crate) fn frame_place(&mut self, place: &Place<'_>) -> Result<Option<Spot>, Stop> {
+        if self.frame_spot(place.pointer).is_none() {
+            return Ok(None);
+        }
+        let mark = self.code.mark();
+        let (base, offset, _, _) = self.follow(place, true)?;
+        self.code.cut(mark);
+        match base {
+            Base::Frame(spot) if offset <= MOST_OFFSET => Ok(Some(spot.further(offset))),
+            _ => Ok(None),
+        }
+    }
+
+    /// Pushes the components of what a place has.
+    pub(crate) fn load_place(&mut self, place: &Place<'_>) -> Result<(), Stop> {
+        let mark = self.code.mark();
+        let located = self.locate(place)?;
+        let kind = self.shared.kind(located.ty)?;
+        match kind {
+            Kind::Nothing => self.code.cut(mark),
+            Kind::Scalar(ty) if located.base.is_none() && kind.components().1 == 1 => {
+                let (opcode, natural) = loading(ty);
+                self.code
+                    .access(opcode, natural.min(located.align), located.offset);
+            }
+            _ => {
+                let from = self.settle(&located);
+                self.load(kind, from, located.align)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn store_place(&mut self, place: &Place<'_>, source: Operand) -> Result<(), Stop> {
+        let mark = self.code.mark();
+        let located = self.locate(place)?;
+        let kind = self.shared.kind(located.ty)?;
+        match kind {
+            Kind::Nothing => self.code.cut(mark),
+            Kind::Scalar(ty) if located.base.is_none() && kind.components().1 == 1 => {
+                let (opcode, natural) = storing(ty);
+                self.push_operand(source)?;
+                self.code
+                    .access(opcode, natural.min(located.align), located.offset);
+            }
+            _ => {
+                let to = self.settle(&located);
+                self.store(to, located.align, Value::Operand(source))?;
+            }
+        }
+        Ok(())
+    }
+}

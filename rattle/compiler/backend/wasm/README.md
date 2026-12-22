@@ -1,0 +1,63 @@
+# The WebAssembly backend
+
+This turns the MIR of a whole program into one WebAssembly module, which imports only WASI's first preview. We test the modules with WasmEdge 0.19.0, and they need no more than WebAssembly 2.0.
+
+**No theorem covers it.** Rattle's proofs are about MIR, so a program's contracts hold of the MIR that this reads. What comes after that, and [the runtime](../../../library/wasi), are only tested.
+
+```sh
+./wasm.sh setup build/rattle    # once: builds this compiler, and the library's MIR
+./wasm.sh tests/programs/hello/src/main.rt build/hello.wasm
+wasmedge build/hello.wasm
+```
+
+`setup` takes any stage of the compiler, and needs the sources that `bootstrap.sh` generates in `build/`. `wasm.sh` also takes the label of a program that a `BUILD.bazel` has, such as `examples/zlib/compress:compress` or `examples/ray_tracer/demo:demo`.
+
+What it runs is `//compiler/cli/wasm:wasm_compiler`, which has the bootstrap compiler's steps and `wasm`. That is a program of its own because `rattle` has a verdict, and so can't depend on a crate without proofs.
+
+## Running a module
+
+- **Files**: A program sees only the directories that `--dir` gives it. It starts in `/`, and one that is given as `.` is there, as with `wasmedge --dir .:data program.wasm`.
+- **Speed**: WasmEdge interprets a module, unless `--run-mode jit` compiles it first. `wasmedge compile` does that ahead of time, for `--run-mode aot`. Our formatter was a hundred times faster that way.
+- **Stack**: `./wasm.sh`'s `--stack-size` is for what functions keep in memory, and is 8 MiB by default. WasmEdge has a limit of its own on how deep calls nest, which is lower for compiled code. Its `--stack-size-limit` raises that.
+- **Status**: WasmEdge exits with `main`'s status, or with 134 if the program aborts.
+
+## The target
+
+MIR has the layouts of x86-64, and code is chosen by `cfg` for it. This keeps both, so a module's MIR is what an executable's is, and pointers have 64 bits. WebAssembly's memory has 32-bit addresses here, so each access wraps its pointer. Arithmetic on pointers stays exact, and an address past 4 GiB is only possible where MIR has no meaning.
+
+## Code
+
+- **Every function is compiled for each list of generic arguments** that the program reaches from `main`. No code is shared between them, and MIR is compiled as it is, without the optimizer's passes. One whose arguments nest deeper than twice `max_type_depth` aborts as it starts, as on x86-64, so a function that calls itself with ever larger types isn't compiled forever.
+- **Values are in locals.** An aggregate of up to 32 bytes is its image in memory, as `i64`s, and a vector is some `v128`s. Anything larger, and whatever has its address taken, is in a frame on a stack in memory. `kind.rt` has the rules, and a function's signature follows from them.
+- **A table for a `dyn` has the witness's number**, and pointers to the methods and to the tables below it. Code that needs more, such as a generic method that a `dyn` calls, is compiled for every witness that has a table, and picks one by that number. If the program turns out to have more of them, that code is compiled again.
+- **A coroutine starts with a jump** to the statement that has the label to resume at. The structure around it lets it in.
+- **An abort is `unreachable`.**
+
+Memory has nothing below 1024, then the stack, the statics and tables, and then the pages that the runtime gives out.
+
+## The runtime
+
+`//library/wasi` is an ordinary crate, whose MIR goes into each program.
+
+- `calls.rt` has a function for each of Linux's system calls that the library makes and WASI can do. The other calls fail with `ENOSYS`.
+- `host.rt` declares WASI's functions. A call to one becomes an import.
+- `arithmetic.rt` and `floats.rt` do what no instruction does, such as 128-bit division and a fused multiply-add.
+- `threads.rt` runs threads one at a time. A new thread waits until another one waits for something, or seems to by its atomic operations. Then it runs to its end.
+
+## What is missing
+
+- **Threads that take turns.** A thread that waits for one that waits for it, such as over a full channel, ends the program with a message. If it waits in a loop of its own, it never ends.
+- **What WASI's first preview has no calls for**: opening sockets, pipes, copying descriptors, signals and other processes. Files have no owners, and always seem to have the usual permissions.
+- **Many `dyn`s opened inside each other.** The innermost code is compiled for each combination of the types that they can have, and more than 4096 copies are refused.
+- The vector operations for SHA-256, `ShuffleBy`, and masked operations on 128-bit lanes.
+- Pointers to a generic method of a `dyn`, and an `await` inside code that opens a `dyn`.
+
+The last three are errors of the compiler, which name the function.
+
+## Testing
+
+```sh
+tests/wasm/run.sh tests/first_programs/*/ tests/programs/*/
+```
+
+This runs each `program_test` of those folders on WasmEdge, and expects the output and the status that it has on x86-64. It skips those with foreign code, signals or sockets, and [a list](../../../tests/wasm/unsupported.txt) has the ones that can't pass, with the reasons.

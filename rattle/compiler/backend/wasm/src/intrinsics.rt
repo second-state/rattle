@@ -1,0 +1,436 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The intrinsics, and what works on many bytes at once.
+//!
+//! One thread runs at a time, and another only runs when that one waits, or seems to. So an atomic operation is
+//! a plain one. The runtime counts them, to tell.
+
+use crate::code::{Code, Hole, ValType};
+use crate::function::{EMPTY, Emitter, Spot, Value};
+use crate::generator::{Stop, unsupported};
+use crate::kind::{Kind, as_integer, scalar_size};
+use crate::op;
+use layout::{Concrete, View};
+use mir::{BulkOp, Intrinsic, Local, Operand, WideOp};
+
+/// The runtime's modules for memory, for bytes and for threads.
+const PAGES: &str = "pages";
+const BYTES: &str = "bytes";
+const THREADS: &str = "threads";
+
+/// What Linux gives for a call that it lacks.
+const ENOSYS: i64 = -38;
+
+impl<'g, 'a> Emitter<'g, 'a> {
+    pub(crate) fn intrinsic(
+        &mut self,
+        target: Local,
+        name: &Intrinsic<'_>,
+        operands: &[Operand],
+    ) -> Result<(), Stop> {
+        match (name, operands) {
+            (Intrinsic::Wide(op, _), [a, b, rest @ ..]) => {
+                let View::Scalar(ty) = self.shared.types.view(self.type_of(*a)?) else {
+                    return unsupported("a wide operator on this type");
+                };
+                let mut others = Vec::new();
+                for operand in rest {
+                    others.push(Value::Operand(*operand));
+                }
+                let (a, b) = (Value::Operand(*a), Value::Operand(*b));
+                let (first, second) = match op {
+                    WideOp::WideningMul => self.widening(ty, a, b, &others)?,
+                    WideOp::WideningCarrylessMul => self.widening_carryless(ty, a, b)?,
+                    _ => self.overflowing(*op, ty, a, b, others.first().copied())?,
+                };
+                let pair = self.type_of_local(target)?;
+                self.construct_to(target, pair, 0, &[first, second])
+            }
+            (Intrinsic::Select(_), [condition, a, b]) => self.select(target, *condition, *a, *b),
+            (Intrinsic::BlackBox(_), [a]) => {
+                let value = self.value_of(*a)?;
+                self.put(target, value)
+            }
+            (Intrinsic::Transmute(..), [a]) => self.retype(target, *a),
+            (Intrinsic::Repeat(_), [a]) => self.repeat(target, *a),
+            (Intrinsic::CompareExchange(..), [pointer, old, new]) => {
+                let (spot, kind) = (self.spot_at(*pointer)?, self.kind_of_local(target)?);
+                let align = kind.size() as u32;
+                self.load(kind, spot, align)?;
+                let found = self.pop_value(kind);
+                self.push_base_of(spot);
+                self.push_operand(*new)?;
+                self.push(found)?;
+                self.push(found)?;
+                self.push_operand(*old)?;
+                let is_long = kind.components().0 == ValType::I64;
+                self.code.op(if is_long { op::I64_EQ } else { op::I32_EQ });
+                self.code.op(op::SELECT);
+                self.store_pushed(kind, spot);
+                self.count(kind, spot, Some(found))?;
+                self.put(target, found)
+            }
+            (Intrinsic::Swap(..), [pointer, new]) => {
+                let (spot, kind) = (self.spot_at(*pointer)?, self.kind_of_local(target)?);
+                self.load(kind, spot, kind.size() as u32)?;
+                let found = self.pop_value(kind);
+                self.store(spot, kind.size() as u32, Value::Operand(*new))?;
+                self.count(kind, spot, Some(found))?;
+                self.put(target, found)
+            }
+            (Intrinsic::Fetch(op, _, ty), [pointer, operand]) => {
+                let (spot, kind) = (self.spot_at(*pointer)?, self.kind_of_local(target)?);
+                self.load(kind, spot, kind.size() as u32)?;
+                let found = self.pop_value(kind);
+                self.push_base_of(spot);
+                self.binary(*op, *ty, found, Value::Operand(*operand))?;
+                self.store_pushed(kind, spot);
+                self.count(kind, spot, Some(found))?;
+                self.put(target, found)
+            }
+            (Intrinsic::AtomicStore(..), [pointer, new]) => {
+                let (spot, value) = (self.spot_at(*pointer)?, Value::Operand(*new));
+                let kind = self.kind_of(value)?;
+                self.store(spot, kind.size() as u32, value)?;
+                self.count(kind, spot, None)
+            }
+            (Intrinsic::SystemCall(call), _) => self.system_call(target, call.name(), operands),
+            _ => {
+                self.push_intrinsic(name, operands)?;
+                self.pop(target)
+            }
+        }
+    }
+
+    /// Pushes the result of an intrinsic that gives a scalar or nothing.
+    pub(crate) fn push_intrinsic(
+        &mut self,
+        name: &Intrinsic<'_>,
+        operands: &[Operand],
+    ) -> Result<(), Stop> {
+        match (name, operands) {
+            (Intrinsic::Offset, [pointer, bytes]) => {
+                self.push_operand(*pointer)?;
+                self.push_operand(*bytes)?;
+                self.code.op(op::I64_ADD);
+            }
+            (Intrinsic::Distance, [to, from]) => {
+                self.push_operand(*to)?;
+                self.push_operand(*from)?;
+                self.code.op(op::I64_SUB);
+            }
+            (
+                Intrinsic::Addr | Intrinsic::ExposeProvenance | Intrinsic::WithExposedProvenance,
+                [a],
+            ) => {
+                self.push_operand(*a)?;
+            }
+            (Intrinsic::WithAddr, [_, address]) => self.push_operand(*address)?,
+            (Intrinsic::FunnelShl | Intrinsic::FunnelShr, [high, low, amount]) => {
+                let View::Scalar(ty) = self.shared.types.view(self.type_of(*high)?) else {
+                    return unsupported("a funnel shift of this type");
+                };
+                let is_left = matches!(name, Intrinsic::FunnelShl);
+                let own = Value::Operand;
+                self.funnel(is_left, ty, own(*high), own(*low), own(*amount))?;
+            }
+
+            (Intrinsic::AtomicLoad(_, ty), [pointer]) => {
+                let ty = self.concrete(*ty)?;
+                let (spot, kind) = (self.spot_at(*pointer)?, self.shared.kind(ty)?);
+                self.load(kind, spot, kind.size() as u32)?;
+                self.count_load();
+            }
+            (Intrinsic::Fence | Intrinsic::Prefetch | Intrinsic::Wake, _) => {}
+            // What it waits for may be up to a thread that hasn't run.
+            (Intrinsic::SpinLoop, _) => {
+                self.call_runtime(THREADS, "give_way")?;
+                self.code.op(op::DROP);
+            }
+            (Intrinsic::Wait, [pointer, expected, rest @ ..]) => {
+                self.push_operand(*pointer)?;
+                self.push_operand(*expected)?;
+                match rest {
+                    [timeout] => {
+                        self.push_operand(*timeout)?;
+                        self.call_runtime(THREADS, "wait_for")?;
+                    }
+                    _ => self.call_runtime(THREADS, "wait")?,
+                }
+            }
+            (Intrinsic::Spawn, [entry, argument, stack]) => {
+                self.push_operand(*entry)?;
+                self.push_operand(*argument)?;
+                self.push_operand(*stack)?;
+                self.call_runtime(THREADS, "spawn")?;
+                self.shared.counter = Some(self.shared.runtime(THREADS, "count_operation")?);
+            }
+
+            (Intrinsic::MapPages, _) => self.call_pages("map", operands)?,
+            (Intrinsic::UnmapPages, _) => self.call_pages("unmap", operands)?,
+            (Intrinsic::RemapPages, _) => self.call_pages("remap", operands)?,
+            _ => return unsupported("this intrinsic"),
+        }
+        Ok(())
+    }
+
+    /// Counts an atomic operation that stores to this spot, by what it found there and what it left.
+    fn count(&mut self, kind: Kind, spot: Spot, found: Option<Value>) -> Result<(), Stop> {
+        let outer = std::mem::replace(&mut self.code, Code::new());
+        let done = self.push_change(kind, spot, found);
+        let pushed = std::mem::replace(&mut self.code, outer);
+        self.code.hole(Hole::Count(pushed.bytes().to_vec()));
+        done
+    }
+
+    fn push_change(&mut self, kind: Kind, spot: Spot, found: Option<Value>) -> Result<(), Stop> {
+        let is_short = kind.components().0 == ValType::I32;
+        match found {
+            Some(found) => {
+                self.push(found)?;
+                if is_short {
+                    self.lengthen(false);
+                }
+            }
+            // A store doesn't tell what was there, so this is unlike what most leave.
+            None => self.code.i64(-1),
+        }
+        self.load(kind, spot, kind.size() as u32)?;
+        if is_short {
+            self.lengthen(false);
+        }
+        Ok(())
+    }
+
+    /// Counts an atomic operation that changes nothing.
+    fn count_load(&mut self) {
+        let mut pushed = Code::new();
+        pushed.i64(0);
+        pushed.i64(0);
+        self.code.hole(Hole::Count(pushed.bytes().to_vec()));
+    }
+
+    fn call_pages(&mut self, name: &str, operands: &[Operand]) -> Result<(), Stop> {
+        for operand in operands {
+            self.push_operand(*operand)?;
+        }
+        self.call_runtime(PAGES, name)
+    }
+
+    /// Calls the runtime's stand-in for one of Linux's calls. It takes and gives `i64`s.
+    fn system_call(
+        &mut self,
+        target: Local,
+        name: &[u8],
+        operands: &[Operand],
+    ) -> Result<(), Stop> {
+        let Some(instance) = self.shared.system_call(name)? else {
+            self.code.i64(ENOSYS);
+            return self.pop(target);
+        };
+        let (parameters, _) = self.shared.kinds_of_instance(instance);
+        if parameters.len() > operands.len() {
+            return Err(Stop::Unsupported(format!(
+                "the runtime's `{}` takes more than the program gives",
+                String::from_utf8_lossy(name)
+            )));
+        }
+        // It may leave out the last ones.
+        for operand in &operands[..parameters.len()] {
+            self.push_long(*operand)?;
+        }
+        self.code.call(Hole::Defined(instance));
+        self.pop(target)
+    }
+
+    /// Pushes an integer or a pointer of at most 64 bits as an `i64`.
+    fn push_long(&mut self, operand: Operand) -> Result<(), Stop> {
+        self.push_operand(operand)?;
+        if let Kind::Scalar(ty) = self.kind_of(Value::Operand(operand))?
+            && let Some(integer) = as_integer(ty)
+            && integer.bits < 64
+        {
+            self.lengthen(integer.is_signed);
+        }
+        Ok(())
+    }
+
+    // Memory that a pointer leads to.
+
+    /// Where a pointer leads.
+    pub(crate) fn spot_at(&mut self, pointer: Operand) -> Result<Spot, Stop> {
+        if let Some(spot) = self.frame_spot(pointer) {
+            return Ok(spot);
+        }
+        let base = self.temporary(ValType::I32);
+        self.push_operand(pointer)?;
+        self.code.op(op::I32_WRAP_I64);
+        self.code.set(base);
+        Ok(Spot { base, offset: 0 })
+    }
+
+    pub(crate) fn bulk(
+        &mut self,
+        target: Local,
+        op: BulkOp,
+        operands: &[Operand],
+    ) -> Result<(), Stop> {
+        let [first, second, size] = operands else {
+            return unsupported("this copy");
+        };
+        match op {
+            BulkOp::CopyBytes | BulkOp::CopyNonoverlapping => {
+                for operand in [first, second, size] {
+                    self.push_operand(*operand)?;
+                    self.code.op(op::I32_WRAP_I64);
+                }
+                self.code.copy_memory();
+            }
+            BulkOp::FillBytes => {
+                self.push_operand(*first)?;
+                self.code.op(op::I32_WRAP_I64);
+                self.push_operand(*second)?;
+                self.push_operand(*size)?;
+                self.code.op(op::I32_WRAP_I64);
+                self.code.fill_memory();
+            }
+            BulkOp::CompareBytes => {
+                for operand in [first, second, size] {
+                    self.push_operand(*operand)?;
+                }
+                self.call_runtime(BYTES, "compare")?;
+            }
+        }
+        self.pop(target)
+    }
+
+    // Whole values.
+
+    fn select(
+        &mut self,
+        target: Local,
+        condition: Operand,
+        a: Operand,
+        b: Operand,
+    ) -> Result<(), Stop> {
+        if let Kind::Memory(size, align) = self.kind_of_local(target)? {
+            let base = self.temporary(ValType::I32);
+            for operand in [a, b] {
+                let spot = self.memory_of(operand)?;
+                self.push_address(spot);
+            }
+            self.push_operand(condition)?;
+            self.code.op(op::SELECT);
+            self.code.set(base);
+            let to = self.spot_of(target)?;
+            self.copy(to, Spot { base, offset: 0 }, size, align as u32);
+            return Ok(());
+        }
+        for index in 0..self.kind_of_local(target)?.components().1 {
+            self.push_component(Value::Operand(a), index)?;
+            self.push_component(Value::Operand(b), index)?;
+            self.push_operand(condition)?;
+            self.code.op(op::SELECT);
+        }
+        self.pop(target)
+    }
+
+    /// Gives a local the bytes of a value, which may be of another type.
+    pub(crate) fn retype(&mut self, target: Local, a: Operand) -> Result<(), Stop> {
+        let value = self.value_of(a)?;
+        match self.kind_of_local(target)? {
+            Kind::Memory(_, align) => {
+                let to = self.spot_of(target)?;
+                self.store(to, align as u32, value)
+            }
+            kind => {
+                self.push_image(value, kind)?;
+                self.pop(target)
+            }
+        }
+    }
+
+    /// Fills an array.
+    fn repeat(&mut self, target: Local, a: Operand) -> Result<(), Stop> {
+        let ty = self.type_of_local(target)?;
+        let (View::Array(element, count) | View::Simd(element, count)) = self.shared.types.view(ty)
+        else {
+            return unsupported("a repetition that isn't an array");
+        };
+        let value = self.value_of(a)?;
+        match self.kind_of_local(target)? {
+            Kind::Nothing => Ok(()),
+            Kind::Memory(size, align) => {
+                let to = self.spot_of(target)?;
+                self.fill(to, size, align as u32, element, value, a)
+            }
+            _ => {
+                let mut values = Vec::new();
+                values.resize(count as usize, value);
+                self.construct_to(target, ty, 0, &values)
+            }
+        }
+    }
+
+    /// Writes a value again and again to this many bytes.
+    fn fill(
+        &mut self,
+        to: Spot,
+        size: u64,
+        align: u32,
+        element: Concrete,
+        value: Value,
+        operand: Operand,
+    ) -> Result<(), Stop> {
+        let kind = self.shared.kind(element)?;
+        if let Kind::Scalar(ty) = kind
+            && (scalar_size(ty) == 1 || self.constant_of(operand) == Some(0))
+        {
+            self.push_address(to);
+            if scalar_size(ty) == 1 {
+                self.push(value)?;
+            } else {
+                self.code.i32(0);
+            }
+            self.code.u32(size as u32);
+            self.code.fill_memory();
+            return Ok(());
+        }
+        if let Value::Operand(Operand::Constant(..)) = value
+            && !matches!(kind, Kind::Scalar(_))
+        {
+            // It is uninitialized.
+            return Ok(());
+        }
+
+        // Counts the bytes that are left, from the last element to the first.
+        let step = kind.size();
+        let (left, base) = (self.temporary(ValType::I32), self.temporary(ValType::I32));
+        self.code.u32(size as u32);
+        self.code.set(left);
+        self.code.op(op::LOOP);
+        self.code.op(EMPTY);
+        self.code.get(left);
+        self.code.u32(step as u32);
+        self.code.op(op::I32_SUB);
+        self.code.set(left);
+        self.push_address(to);
+        self.code.get(left);
+        self.code.op(op::I32_ADD);
+        self.code.set(base);
+        let known = align.min(1 << step.trailing_zeros().min(4));
+        self.store(Spot { base, offset: 0 }, known, value)?;
+        self.code.get(left);
+        self.code.branch(op::BR_IF, 0);
+        self.code.op(op::END);
+        Ok(())
+    }
+
+    /// Stores a scalar of at most 64 bits, which is on the stack above the base.
+    fn store_pushed(&mut self, kind: Kind, to: Spot) {
+        if let Kind::Scalar(ty) = kind {
+            let (opcode, natural) = crate::memory::storing(ty);
+            self.code.access(opcode, natural, to.offset);
+        }
+    }
+}

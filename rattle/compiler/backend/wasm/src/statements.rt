@@ -1,0 +1,467 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Statements, and the bodies that they make up.
+
+use crate::code::ValType;
+use crate::function::{Emitter, Known, Value};
+use crate::generator::{Stop, as_message, unsupported};
+use crate::kind::Kind;
+use crate::op;
+use mir::{Arm, Body, Entry, List, Local, Operand, Statement, Ty};
+
+/// How many places a jump table may have for each number that it is for.
+const PLACES_PER_KEY: u128 = 4;
+
+impl<'g, 'a> Emitter<'g, 'a> {
+    /// Stops the program here, unless the error ends the build.
+    pub(crate) fn abort(&mut self, stop: Stop) -> Result<(), String> {
+        match stop {
+            Stop::Abort => {
+                self.code.op(op::UNREACHABLE);
+                Ok(())
+            }
+            stop => as_message(Err(stop)),
+        }
+    }
+
+    /// Emits some code, or else code that stops the program if it can't get further.
+    pub(crate) fn or_abort(
+        &mut self,
+        emit: impl FnOnce(&mut Self) -> Result<(), Stop>,
+    ) -> Result<(), Stop> {
+        let (mark, depth) = (self.code.mark(), self.depth);
+        match emit(self) {
+            Err(Stop::Abort) => {
+                self.code.cut(mark);
+                self.depth = depth;
+                self.code.op(op::UNREACHABLE);
+                Ok(())
+            }
+            done => done,
+        }
+    }
+
+    pub(crate) fn body(&mut self, body: Body<'_>) -> Result<(), String> {
+        if self.resuming.is_some() && has_label(body.clone()) {
+            return self.resumable_body(body);
+        }
+        for statement in body {
+            self.statement(&statement)?;
+        }
+        Ok(())
+    }
+
+    fn statement(&mut self, statement: &Statement<'_>) -> Result<(), String> {
+        match statement {
+            Statement::WithStorage(target, ty, body) => {
+                as_message(self.or_abort(|it| it.begin_storage(*target, *ty)))?;
+                self.body(body.clone())
+            }
+            Statement::WithWitness(table, trait_id, terms, variables, body) => {
+                if self.resuming.is_some() && has_label(body.clone()) {
+                    return Err(String::from(
+                        "WebAssembly code can't resume inside an opened `dyn` yet",
+                    ));
+                }
+                self.with_witness(*table, *trait_id, terms, variables, body)
+            }
+            Statement::Cond(condition, on_true, on_false) => self.cond(
+                *condition, on_true, on_false,
+            ),
+            Statement::Switch(source, arms, otherwise) => self.switch(*source, arms, otherwise),
+            Statement::Block(body) => {
+                self.open(op::BLOCK);
+                self.targets.push(self.depth);
+                self.body(body.clone())?;
+                self.targets.pop();
+                self.close();
+                Ok(())
+            }
+            Statement::Loop(body) => {
+                self.open(op::LOOP);
+                self.targets.push(self.depth);
+                self.body(body.clone())?;
+                self.code.branch(op::BR, 0);
+                self.targets.pop();
+                self.close();
+                Ok(())
+            }
+            _ => {
+                let done = self.or_abort(|it| it.simple(statement));
+                self.release();
+                as_message(done)
+            }
+        }
+    }
+
+    fn simple(&mut self, statement: &Statement<'_>) -> Result<(), Stop> {
+        match statement {
+            Statement::Assign(target, value) => self.assign(*target, value),
+            Statement::Store(place, source) => self.store_place(place, *source),
+            Statement::Vector(target, op) => self.vector(*target, op),
+            Statement::Bulk(target, op, operands) => {
+                let operands: Vec<Operand> = operands.clone().collect();
+                self.bulk(*target, *op, &operands)
+            }
+            Statement::Call(target, function, operands) => {
+                let operands: Vec<Operand> = operands.clone().collect();
+                self.call(*target, function, &operands)
+            }
+            Statement::ReadConstant(target, source, trait_id, index) => {
+                self.read_constant(*target, *source, *trait_id, *index)
+            }
+            Statement::Exit(count) => {
+                let Some(position) = self.targets.len().checked_sub(1 + *count as usize) else {
+                    return unsupported("an exit from more than it is in");
+                };
+                self.code
+                    .branch(op::BR, self.depth - self.targets[position]);
+                Ok(())
+            }
+            Statement::Return(source) => self.return_value(*source),
+            Statement::Label(_) => {
+                // Whoever wanted to resume here has.
+                if let Some(resuming) = self.resuming {
+                    self.code.i32(0);
+                    self.code.set(resuming);
+                }
+                Ok(())
+            }
+            Statement::Abort(_) | Statement::Unreachable => {
+                self.code.op(op::UNREACHABLE);
+                Ok(())
+            }
+            _ => unsupported("this statement"),
+        }
+    }
+
+    fn begin_storage(&mut self, target: Local, ty: Ty) -> Result<(), Stop> {
+        let ty = self.concrete(ty)?;
+        let layout = self.shared.types.layout(ty)?;
+        let spot = self.room(layout.size(), layout.align())?;
+        if !self.know(target, Known::Address(spot)) {
+            self.push_pointer(spot);
+            self.pop(target)?;
+        }
+        Ok(())
+    }
+
+    // Branches.
+
+    fn cond(
+        &mut self,
+        condition: Operand,
+        on_true: &Body<'_>,
+        on_false: &Body<'_>,
+    ) -> Result<(), String> {
+        let resumes = self.resuming.is_some()
+            && (has_label(on_true.clone()) || has_label(on_false.clone()));
+        if let Some(bits) = self.constant_of(condition)
+            && !resumes
+        {
+            return self.body(if bits != 0 {
+                on_true.clone()
+            } else {
+                on_false.clone()
+            });
+        }
+
+        as_message(self.push_operand(condition))?;
+        if let Some(resuming) = self.resuming
+            && resumes
+        {
+            // A label that is still to be reached decides, whatever the condition is now.
+            self.push_is_in(resuming, on_true);
+            self.code.get(resuming);
+            self.code.op(op::I32_EQZ);
+            self.code.op(op::SELECT);
+        }
+        self.open(op::IF);
+        self.body(on_true.clone())?;
+        if !on_false.is_empty() {
+            self.code.op(op::ELSE);
+            self.body(on_false.clone())?;
+        }
+        self.close();
+        Ok(())
+    }
+
+    /// Pushes whether the label that is to be reached is in this body.
+    fn push_is_in(&mut self, resuming: u32, body: &Body<'_>) {
+        self.code.i32(0);
+        let mut labels = Vec::new();
+        add_labels(body.clone(), &mut labels);
+        for label in labels {
+            self.code.get(resuming);
+            self.code.u32(label + 1);
+            self.code.op(op::I32_EQ);
+            self.code.op(op::I32_OR);
+        }
+    }
+
+    fn switch(
+        &mut self,
+        source: Operand,
+        arms: &List<'_, Arm<'_>>,
+        otherwise: &Body<'_>,
+    ) -> Result<(), String> {
+        let arms: Vec<Arm<'_>> = arms.clone().collect();
+        let mut resumes = Vec::new();
+        for arm in &arms {
+            resumes.push(self.resuming.is_some() && has_label(arm.body.clone()));
+        }
+        let resumes_otherwise = self.resuming.is_some() && has_label(otherwise.clone());
+
+        if let Some(bits) = self.constant_of(source)
+            && !resumes_otherwise
+            && !resumes.contains(&true)
+        {
+            let bits = as_message(self.key_bits(source, bits))?;
+            for arm in &arms {
+                if arm.keys.clone().any(|key| key == bits) {
+                    return self.body(arm.body.clone());
+                }
+            }
+            return self.body(otherwise.clone());
+        }
+
+        // Each body follows the end of a block of its own, with the first one's innermost.
+        let kind = as_message(self.kind_of(Value::Operand(source)))?;
+        let count = arms.len() as u32;
+        self.open(op::BLOCK);
+        let end = self.depth;
+        for _ in 0..count + 1 {
+            self.open(op::BLOCK);
+        }
+
+        if let Some(resuming) = self.resuming {
+            for (index, arm) in arms.iter().enumerate() {
+                if resumes[index] {
+                    self.push_is_in(resuming, &arm.body);
+                    self.code.branch(op::BR_IF, index as u32);
+                }
+            }
+            if resumes_otherwise {
+                self.push_is_in(resuming, otherwise);
+                self.code.branch(op::BR_IF, count);
+            }
+        }
+        let mut keys = Vec::new();
+        for (index, arm) in arms.iter().enumerate() {
+            for key in arm.keys.clone() {
+                if !keys.iter().any(|it: &(u128, u32)| it.0 == key) {
+                    keys.push((key, index as u32));
+                }
+            }
+        }
+        as_message(self.dispatch(source, kind, &keys, count))?;
+        self.release();
+
+        for arm in &arms {
+            self.close();
+            self.body(arm.body.clone())?;
+            self.code.branch(op::BR, self.depth - end);
+        }
+        self.close();
+        self.body(otherwise.clone())?;
+        self.close();
+        Ok(())
+    }
+
+    /// Extends the known bits of a switch's operand as its keys are.
+    fn key_bits(&mut self, source: Operand, bits: u64) -> Result<u128, Stop> {
+        let size = self.kind_of(Value::Operand(source))?.size();
+        Ok(if size >= 8 {
+            bits as u128
+        } else {
+            bits as u128 & ((1 << (size * 8)) - 1)
+        })
+    }
+
+    /// Jumps to the block that a number has, or else to `otherwise`.
+    fn dispatch(
+        &mut self,
+        source: Operand,
+        kind: Kind,
+        keys: &[(u128, u32)],
+        otherwise: u32,
+    ) -> Result<(), Stop> {
+        let value = Value::Operand(source);
+        let (component, count) = kind.components();
+        if count == 2 {
+            for (key, index) in keys {
+                for half in 0..2 {
+                    self.push_component(value, half)?;
+                    self.code.u64((key >> (64 * half)) as u64);
+                    self.code.op(op::I64_XOR);
+                }
+                self.code.op(op::I64_OR);
+                self.code.op(op::I64_EQZ);
+                self.code.branch(op::BR_IF, *index);
+            }
+            self.code.branch(op::BR, otherwise);
+            return Ok(());
+        }
+
+        let is_long = component == ValType::I64;
+        let least = keys.iter().map(|it| it.0).min().unwrap_or(0);
+        let most = keys.iter().map(|it| it.0).max().unwrap_or(0);
+        let places = most - least + 1;
+        if keys.len() >= 4 && places <= PLACES_PER_KEY * keys.len() as u128 {
+            self.push_bits(value, 0, kind.size() as u32)?;
+            if least != 0 {
+                self.code.u64(least as u64);
+                self.code.op(op::I64_SUB);
+            }
+            let place = self.temporary(ValType::I64);
+            self.code.set(place);
+            if is_long {
+                self.code.get(place);
+                self.code.u64(places as u64);
+                self.code.op(op::I64_GE_U);
+                self.code.branch(op::BR_IF, otherwise);
+            }
+            self.code.get(place);
+            self.code.op(op::I32_WRAP_I64);
+            self.code.op(op::BR_TABLE);
+            self.code.number(places as u32);
+            for place in 0..places {
+                let found = keys.iter().find(|it| it.0 == least + place);
+                self.code.number(found.map_or(otherwise, |it| it.1));
+            }
+            self.code.number(otherwise);
+            return Ok(());
+        }
+
+        for (key, index) in keys {
+            self.push(value)?;
+            self.push_constant(kind, *key, 0);
+            self.code.op(if is_long { op::I64_EQ } else { op::I32_EQ });
+            self.code.branch(op::BR_IF, *index);
+        }
+        self.code.branch(op::BR, otherwise);
+        Ok(())
+    }
+
+    // Coroutines. A body that is resumed goes straight to the statement that has the label.
+
+    pub(crate) fn enter(&mut self, entry: &Entry<'_>) -> Result<(), String> {
+        let Entry::Resume(tag, target, count) = entry else {
+            return Ok(());
+        };
+        let resuming = self.lasting_local(ValType::I32);
+        self.resuming = Some(resuming);
+        let done = self.or_abort(|it| it.begin_resuming(tag, *target, *count, resuming));
+        self.release();
+        as_message(done)
+    }
+
+    fn begin_resuming(
+        &mut self,
+        tag: &mir::Place<'_>,
+        target: Local,
+        count: u32,
+        resuming: u32,
+    ) -> Result<(), Stop> {
+        self.load_place(tag)?;
+        self.pop(target)?;
+        self.push_bits(
+            Value::Operand(Operand::Copy(target)),
+            0,
+            self.kind_of_local(target)?.size() as u32,
+        )?;
+        let number = self.temporary(ValType::I64);
+        self.code.set(number);
+        self.code.get(number);
+        self.code.u64(count as u64);
+        self.code.op(op::I64_GE_U);
+        self.code.op(op::IF);
+        self.code.op(crate::function::EMPTY);
+        self.code.op(op::UNREACHABLE);
+        self.code.op(op::END);
+        self.code.get(number);
+        self.code.op(op::I32_WRAP_I64);
+        self.code.i32(1);
+        self.code.op(op::I32_ADD);
+        self.code.set(resuming);
+        Ok(())
+    }
+
+    fn resumable_body(&mut self, body: Body<'_>) -> Result<(), String> {
+        let Some(resuming) = self.resuming else {
+            return Ok(());
+        };
+        // Each statement with labels follows the end of a block, with the first one's innermost.
+        let mut entered = Vec::new();
+        for statement in body.clone() {
+            let mut labels = Vec::new();
+            add_labels_of(&statement, &mut labels);
+            if !labels.is_empty() {
+                entered.push(labels);
+            }
+        }
+        let last = entered
+            .iter()
+            .flat_map(|it| it.iter().copied())
+            .max()
+            .unwrap_or(0);
+
+        for _ in 0..entered.len() + 1 {
+            self.open(op::BLOCK);
+        }
+        self.code.get(resuming);
+        self.code.op(op::BR_TABLE);
+        self.code.number(last + 2);
+        for number in 0..last + 2 {
+            let found = entered
+                .iter()
+                .position(|it| number > 0 && it.contains(&(number - 1)));
+            self.code.number(found.map_or(0, |it| it as u32 + 1));
+        }
+        self.code.number(0);
+        self.close();
+
+        for statement in body {
+            let mut labels = Vec::new();
+            add_labels_of(&statement, &mut labels);
+            if !labels.is_empty() {
+                self.close();
+            }
+            self.statement(&statement)?;
+        }
+        Ok(())
+    }
+}
+
+fn has_label(body: Body<'_>) -> bool {
+    let mut labels = Vec::new();
+    add_labels(body, &mut labels);
+    !labels.is_empty()
+}
+
+fn add_labels(body: Body<'_>, labels: &mut Vec<u32>) {
+    for statement in body {
+        add_labels_of(&statement, labels);
+    }
+}
+
+fn add_labels_of(statement: &Statement<'_>, labels: &mut Vec<u32>) {
+    match statement {
+        Statement::Label(label) => labels.push(*label),
+        Statement::WithStorage(_, _, body)
+        | Statement::WithWitness(_, _, _, _, body)
+        | Statement::Block(body)
+        | Statement::Loop(body) => add_labels(body.clone(), labels),
+        Statement::Cond(_, on_true, on_false) => {
+            add_labels(on_true.clone(), labels);
+            add_labels(on_false.clone(), labels);
+        }
+        Statement::Switch(_, arms, otherwise) => {
+            for arm in arms.clone() {
+                add_labels(arm.body, labels);
+            }
+            add_labels(otherwise.clone(), labels);
+        }
+        _ => {}
+    }
+}

@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writes the values that statics start with.
+
+use crate::generator::{Generator, Stop};
+use layout::{Concrete, Environment, View};
+use mir::{Constant, Ty};
+
+/// Writes a constant of this type to an address among the data, which has zeros so far.
+pub(crate) fn write(
+    out: &mut Generator<'_>,
+    environment: &Environment,
+    ty: Ty,
+    constant: &Constant<'_>,
+    address: u32,
+) -> Result<(), Stop> {
+    write_as(
+        out,
+        environment,
+        environment.resolve(ty)?,
+        constant,
+        address,
+    )
+}
+
+fn write_as(
+    out: &mut Generator<'_>,
+    environment: &Environment,
+    ty: Concrete,
+    constant: &Constant<'_>,
+    address: u32,
+) -> Result<(), Stop> {
+    match constant {
+        Constant::Scalar(_, bits) => {
+            // One of a `maybe_uninit` type is uninitialized, so it stays as it is.
+            if let View::Scalar(_) = out.types.view(ty) {
+                let size = out.types.layout(ty)?.size();
+                out.data.write_number(address, *bits, size);
+            }
+        }
+        Constant::Aggregate(own, variant, fields) => {
+            let own = environment.resolve(*own)?;
+            write_tag(out, own, *variant, address)?;
+            if let Some(bytes) = fields.as_bytes() {
+                // Each is a `u8`, and they are the elements of an array or a vector.
+                if let Some((0, element)) = first_field(out, own, *variant)?
+                    && out.types.layout(element)?.size() == 1
+                    && matches!(out.types.view(own), View::Array(..) | View::Simd(..))
+                {
+                    out.data.write(address, bytes);
+                    return Ok(());
+                }
+            }
+            for (index, field) in fields.clone().enumerate() {
+                let (offset, field_type) = out.field(own, *variant, index as u64)?;
+                write_as(
+                    out,
+                    environment,
+                    field_type,
+                    &field,
+                    address + offset as u32,
+                )?;
+            }
+        }
+        Constant::Function(id, arguments) => {
+            let mut known = Vec::new();
+            for argument in arguments.clone() {
+                known.push(environment.lookup(argument)?);
+            }
+            let instance = out.instance(*id, known)?;
+            let pointer = out.pointer_to(instance);
+            out.data.write_number(address, pointer as u128, 8);
+        }
+        Constant::Table(term) => {
+            let table = out.table(environment.lookup(*term)?)?;
+            out.data.write_number(address, table as u128, 8);
+        }
+        Constant::Static(id, offset) => {
+            let target = out.static_address(*id)? as u64;
+            out.data
+                .write_number(address, target.wrapping_add(*offset) as u128, 8);
+        }
+        Constant::Repeat(own, count, element) => {
+            let own = environment.resolve(*own)?;
+            if *count == 0 {
+                return Ok(());
+            }
+            let (_, element_type) = out.field(own, 0, 0)?;
+            let size = out.types.layout(element_type)?.size();
+            if size == 0 {
+                return Ok(());
+            }
+            write_as(out, environment, element_type, &element.get(), address)?;
+            out.data.repeat(address, size, *count);
+        }
+    }
+    Ok(())
+}
+
+fn first_field(
+    out: &mut Generator<'_>,
+    ty: Concrete,
+    variant: u32,
+) -> Result<Option<(u64, Concrete)>, Stop> {
+    out.types.layout(ty)?;
+    Ok(out.types.try_shape(ty).and_then(|it| it.field(variant, 0)))
+}
+
+fn write_tag(
+    out: &mut Generator<'_>,
+    ty: Concrete,
+    variant: u32,
+    address: u32,
+) -> Result<(), Stop> {
+    out.types.layout(ty)?;
+    let Some(shape) = out.types.try_shape(ty) else {
+        return Ok(());
+    };
+    let tag = shape.tag();
+    if let Some(number) = shape.tag_of_variant(variant) {
+        out.data
+            .write_number(address + tag.offset() as u32, number as u128, tag.size());
+    }
+    Ok(())
+}

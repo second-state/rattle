@@ -1,0 +1,877 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! What all of a program's functions share: the instances to compile, and what those refer to.
+//!
+//! A function is compiled once for each list of generic arguments that something calls it with, starting
+//! from `main`. So an instance is asked for before it is compiled, and that may ask for more.
+
+use crate::code::{Code, Hole, ValType, write_unsigned};
+use crate::constants;
+use crate::data::Data;
+use crate::function;
+use crate::kind::{Kind, MOST_VECTOR_BYTES, MOST_WORD_BYTES};
+use crate::module::{Defined, Import, Signature};
+use crate::op;
+use crate::program::Program;
+use base::ItemId;
+use layout::{Concrete, Environment, Error, ItemMap, Types, View};
+use mir::{Declaration, Generics, List, Ty};
+use std::collections::HashMap;
+
+/// The crate whose functions stand in for Linux, and for what WebAssembly lacks.
+pub(crate) const RUNTIME_CRATE: &str = "wasi";
+
+/// The module of WASI's first preview, whose functions `RUNTIME_CRATE` declares.
+const HOST_MODULE: &str = "wasi_snapshot_preview1";
+
+/// A program that needs more than this is refused.
+const MOST_INSTANCES: usize = 1 << 20;
+
+/// How deep a name shows types within types.
+const NAME_DEPTH: u32 = 3;
+
+/// Why some code can't be compiled.
+pub(crate) enum Stop {
+    /// The program aborts if it gets there. A type or a witness has no value, or a type has no layout, or
+    /// there is no witness that both gets there and has such a method.
+    Abort,
+    /// An error that ends the build.
+    Unsupported(String),
+}
+
+impl From<Error> for Stop {
+    fn from(error: Error) -> Stop {
+        match error {
+            Error::Missing(_) => Stop::Unsupported(String::from(
+                "no input has a type or an impl that this needs",
+            )),
+            Error::TooComplex => Stop::Unsupported(String::from("a type is too complex")),
+            _ => Stop::Abort,
+        }
+    }
+}
+
+pub(crate) fn unsupported<T>(what: &str) -> Result<T, Stop> {
+    Err(Stop::Unsupported(format!("WebAssembly code can't have {what} yet")))
+}
+
+struct Instance {
+    function: ItemId,
+    arguments: Vec<Concrete>,
+    parameters: Vec<Kind>,
+    result: Kind,
+    signature: u32,
+    is_waiting: bool,
+    compiled: Option<Compiled>,
+}
+
+/// An instance's code, before anything is numbered.
+pub(crate) struct Compiled {
+    pub(crate) locals: Vec<ValType>,
+    pub(crate) code: Code,
+    /// The instructions that `Hole::Leave` stands for.
+    pub(crate) leave: Vec<u8>,
+    /// Each trait whose witnesses the code tells apart, and how many it knows.
+    pub(crate) watched: Vec<(ItemId, usize)>,
+}
+
+/// What a pointer to a witness or a type points to.
+///
+/// A witness's table starts with its number among those of its trait. Then come rows of 8 bytes, of which
+/// row i has the address of part i's table and a pointer to method i. Only what is used gets filled in.
+/// A type's table has its size and its alignment, of 8 bytes each.
+struct Table {
+    of: Concrete,
+    address: u32,
+    trait_id: Option<ItemId>,
+    parts: u32,
+    methods: u32,
+    /// How many of the used parts, and of its trait's used methods, are filled in.
+    filled: (usize, usize),
+}
+
+const FIRST_ROW: u32 = 4;
+const ROW: u32 = 8;
+
+pub(crate) fn part_offset(index: u32) -> u32 {
+    FIRST_ROW + index * ROW
+}
+
+pub(crate) fn method_offset(index: u32) -> u32 {
+    part_offset(index) + 4
+}
+
+/// What takes the place of a call to a function that the runtime declares, but that no crate defines.
+#[derive(Clone, Copy)]
+pub(crate) enum Host {
+    MemorySize,
+    MemoryGrow,
+    Number(u32),
+    Imported(u32),
+}
+
+pub(crate) struct Generator<'a> {
+    pub(crate) program: &'a Program<'a>,
+    pub(crate) types: Types<'a>,
+    pub(crate) data: Data,
+    kinds: HashMap<Concrete, Kind>,
+    /// How many levels of generic arguments a function may have.
+    most_depth: u32,
+    depths: HashMap<Concrete, u32>,
+
+    instances: Vec<Instance>,
+    instance_numbers: HashMap<(ItemId, Vec<Concrete>), u32>,
+    waiting: Vec<u32>,
+
+    pub(crate) signatures: Vec<Signature>,
+    signature_numbers: HashMap<Signature, u32>,
+    pub(crate) imports: Vec<Import>,
+    import_numbers: HashMap<ItemId, u32>,
+    host_names: HashMap<ItemId, &'static str>,
+
+    /// The instances that code can point to, and each one's pointer.
+    pub(crate) pointed_to: Vec<u32>,
+    pointers: HashMap<u32, u32>,
+
+    tables: Vec<Table>,
+    table_numbers: HashMap<Concrete, usize>,
+    witnesses: HashMap<ItemId, Vec<Concrete>>,
+    used_parts: Vec<u32>,
+    used_methods: HashMap<ItemId, Vec<u32>>,
+    watchers: HashMap<ItemId, Vec<u32>>,
+
+    static_addresses: HashMap<ItemId, u32>,
+    unwritten_statics: Vec<ItemId>,
+    /// Where all thread locals are, one after another, and how many bytes they take.
+    thread_locals: Option<(u32, u32)>,
+    /// Where the runtime puts what it learns about the program's arguments, if anything asks.
+    pub(crate) inputs: Option<u32>,
+    /// The instance that `Hole::Count` calls.
+    pub(crate) counter: Option<u32>,
+}
+
+const HOST_FUNCTIONS: [&str; 45] = [
+    "args_get",
+    "args_sizes_get",
+    "environ_get",
+    "environ_sizes_get",
+    "clock_res_get",
+    "clock_time_get",
+    "fd_advise",
+    "fd_allocate",
+    "fd_close",
+    "fd_datasync",
+    "fd_fdstat_get",
+    "fd_fdstat_set_flags",
+    "fd_fdstat_set_rights",
+    "fd_filestat_get",
+    "fd_filestat_set_size",
+    "fd_filestat_set_times",
+    "fd_pread",
+    "fd_prestat_get",
+    "fd_prestat_dir_name",
+    "fd_pwrite",
+    "fd_read",
+    "fd_readdir",
+    "fd_renumber",
+    "fd_seek",
+    "fd_sync",
+    "fd_tell",
+    "fd_write",
+    "path_create_directory",
+    "path_filestat_get",
+    "path_filestat_set_times",
+    "path_link",
+    "path_open",
+    "path_readlink",
+    "path_remove_directory",
+    "path_rename",
+    "path_symlink",
+    "path_unlink_file",
+    "poll_oneoff",
+    "proc_exit",
+    "random_get",
+    "sched_yield",
+    "sock_accept",
+    "sock_recv",
+    "sock_send",
+    "sock_shutdown",
+];
+
+const MEMORY_SIZE: &str = "memory_size";
+const MEMORY_GROW: &str = "memory_grow";
+const THREAD_LOCALS: &str = "thread_locals";
+const THREAD_LOCALS_SIZE: &str = "thread_locals_size";
+
+/// A function that the runtime's module `host` declares in an `extern "Rattle"` block.
+fn declared(name: &str) -> ItemId {
+    ItemId::root(RUNTIME_CRATE)
+        .child("host")
+        .child(&format!("extern-{name}"))
+}
+
+impl<'a> Generator<'a> {
+    /// The data starts at this address.
+    pub(crate) fn new(
+        program: &'a Program<'a>,
+        items: &'a ItemMap,
+        data_start: u32,
+    ) -> Generator<'a> {
+        let mut host_names = HashMap::new();
+        for name in HOST_FUNCTIONS {
+            host_names.insert(declared(name), name);
+        }
+        Generator {
+            program,
+            types: Types::new(items),
+            data: Data::new(data_start),
+            kinds: HashMap::new(),
+            most_depth: items.limits().max_type_depth().saturating_mul(2),
+            depths: HashMap::new(),
+            instances: Vec::new(),
+            instance_numbers: HashMap::new(),
+            waiting: Vec::new(),
+            signatures: Vec::new(),
+            signature_numbers: HashMap::new(),
+            imports: Vec::new(),
+            import_numbers: HashMap::new(),
+            host_names,
+            pointed_to: Vec::new(),
+            pointers: HashMap::new(),
+            tables: Vec::new(),
+            table_numbers: HashMap::new(),
+            witnesses: HashMap::new(),
+            used_parts: Vec::new(),
+            used_methods: HashMap::new(),
+            watchers: HashMap::new(),
+            static_addresses: HashMap::new(),
+            unwritten_statics: Vec::new(),
+            thread_locals: None,
+            inputs: None,
+            counter: None,
+        }
+    }
+
+    // Types.
+
+    pub(crate) fn kind(&mut self, ty: Concrete) -> Result<Kind, Stop> {
+        if let Some(kind) = self.kinds.get(&ty) {
+            return Ok(*kind);
+        }
+        let layout = self.types.layout(ty)?;
+        let size = layout.size();
+        let kind = match self.types.view(ty) {
+            View::Scalar(Ty::Unit) => Kind::Nothing,
+            View::Scalar(scalar) => Kind::Scalar(scalar),
+            _ if size == 0 => Kind::Nothing,
+            View::Simd(..) if size <= MOST_VECTOR_BYTES => Kind::Vector(size as u32),
+            View::Simd(..) => return unsupported("a vector this long"),
+            _ if size <= MOST_WORD_BYTES => Kind::Words(size as u32),
+            _ => Kind::Memory(size, layout.align()),
+        };
+        self.kinds.insert(ty, kind);
+        Ok(kind)
+    }
+
+    /// A field's offset and type.
+    pub(crate) fn field(
+        &mut self,
+        ty: Concrete,
+        variant: u32,
+        index: u64,
+    ) -> Result<(u64, Concrete), Stop> {
+        self.types.layout(ty)?;
+        let shape = self.types.try_shape(ty);
+        match shape.and_then(|it| it.field(variant, index)) {
+            Some(found) => Ok(found),
+            None => Err(Stop::Unsupported(format!(
+                "{} has no field {index} in variant {variant}",
+                self.describe(ty, NAME_DEPTH)
+            ))),
+        }
+    }
+
+    /// The values of an item's parameters and terms, which all have to have one.
+    pub(crate) fn instantiate(
+        &mut self,
+        generics: &Generics<'_>,
+        arguments: &[Concrete],
+    ) -> Result<Environment, Stop> {
+        let environment = self.types.instantiate(generics, arguments)?;
+        if !environment.all_have_values() {
+            for index in 0..environment.len() {
+                environment.lookup(index)?;
+            }
+        }
+        Ok(environment)
+    }
+
+    /// A type or a witness as a name shows it.
+    fn describe(&self, it: Concrete, depth: u32) -> String {
+        match self.types.view(it) {
+            View::Scalar(ty) => String::from(scalar_name(ty)),
+            View::Array(element, count) => format!("[{}; {count}]", self.describe(element, depth)),
+            View::Simd(lane, count) => format!("Simd<{}, {count}>", self.describe(lane, depth)),
+            View::MaybeUninit(inner) => format!("MaybeUninit<{}>", self.describe(inner, depth)),
+            View::Const(number) => format!("{number}"),
+            View::Instance(id) | View::Witness(id) => {
+                let name = self.program.name(id);
+                if depth == 0 {
+                    return format!("{name}<..>");
+                }
+                self.with_arguments(name, &self.types.arguments_of(it), depth - 1)
+            }
+        }
+    }
+
+    fn with_arguments(&self, name: &str, arguments: &[Concrete], depth: u32) -> String {
+        if arguments.is_empty() {
+            return String::from(name);
+        }
+        let mut shown = Vec::new();
+        for argument in arguments {
+            shown.push(self.describe(*argument, depth));
+        }
+        format!("{name}<{}>", shown.join(", "))
+    }
+
+    /// How many levels of arguments a type or a witness has.
+    fn depth(&mut self, it: Concrete) -> u32 {
+        if let Some(depth) = self.depths.get(&it) {
+            return *depth;
+        }
+        let mut depth = 0;
+        for argument in self.types.arguments_of(it) {
+            depth = depth.max(self.depth(argument) + 1);
+        }
+        self.depths.insert(it, depth);
+        depth
+    }
+
+    // Functions.
+
+    pub(crate) fn signature(&mut self, parameters: Vec<ValType>, results: Vec<ValType>) -> u32 {
+        let signature = Signature {
+            parameters,
+            results,
+        };
+        if let Some(number) = self.signature_numbers.get(&signature) {
+            return *number;
+        }
+        let number = self.signatures.len() as u32;
+        self.signatures.push(signature.clone());
+        self.signature_numbers.insert(signature, number);
+        number
+    }
+
+    /// The type of a function that takes and gives these. A result in memory goes where the first
+    /// parameter says.
+    pub(crate) fn signature_of(&mut self, parameters: &[Kind], result: Kind) -> u32 {
+        let (mut taken, mut given) = (Vec::new(), Vec::new());
+        if result.is_in_memory() {
+            taken.push(ValType::I32);
+        }
+        for kind in parameters {
+            if kind.is_in_memory() {
+                taken.push(ValType::I32);
+            }
+            let (ty, count) = kind.components();
+            taken.resize(taken.len() + count as usize, ty);
+        }
+        let (ty, count) = result.components();
+        given.resize(count as usize, ty);
+        self.signature(taken, given)
+    }
+
+    /// The function's number, once it is known that it has a body.
+    ///
+    /// One whose arguments nest too deep aborts as it starts, as it does on x86-64. So a function that calls
+    /// itself with ever larger types has finitely many instances.
+    pub(crate) fn instance(&mut self, id: ItemId, arguments: Vec<Concrete>) -> Result<u32, Stop> {
+        let key = (id, arguments);
+        if let Some(number) = self.instance_numbers.get(&key) {
+            return Ok(*number);
+        }
+        let Some(source) = self.program.function(id) else {
+            return Err(Stop::Unsupported(String::from(
+                "no input defines a function that this calls",
+            )));
+        };
+        for argument in &key.1 {
+            if self.depth(*argument) > self.most_depth {
+                return Err(Stop::Abort);
+            }
+        }
+        if self.instances.len() == MOST_INSTANCES {
+            return Err(Stop::Unsupported(
+                format!("the program has too many instances, such as of {}", source.name),
+            ));
+        }
+
+        let function = source.function.get();
+        let environment = self.instantiate(&function.generics, &key.1)?;
+        let mut parameters = Vec::new();
+        for ty in function.parameters.clone() {
+            parameters.push(self.kind(environment.resolve(ty)?)?);
+        }
+        let result = self.kind(environment.resolve(function.result)?)?;
+
+        let number = self.instances.len() as u32;
+        let signature = self.signature_of(&parameters, result);
+        self.instances.push(Instance {
+            function: id,
+            arguments: key.1.clone(),
+            parameters,
+            result,
+            signature,
+            is_waiting: true,
+            compiled: None,
+        });
+        self.instance_numbers.insert(key, number);
+        self.waiting.push(number);
+        Ok(number)
+    }
+
+    pub(crate) fn signature_of_instance(&self, number: u32) -> u32 {
+        self.instances[number as usize].signature
+    }
+
+    pub(crate) fn parameter_count_of_instance(&self, number: u32) -> usize {
+        let signature = self.signature_of_instance(number);
+        self.signatures[signature as usize].parameters.len()
+    }
+
+    pub(crate) fn kinds_of_instance(&self, number: u32) -> (Vec<Kind>, Kind) {
+        let instance = &self.instances[number as usize];
+        (instance.parameters.clone(), instance.result)
+    }
+
+    /// A function of the runtime's, which has no generic parameters.
+    pub(crate) fn runtime(&mut self, module: &str, name: &str) -> Result<u32, Stop> {
+        let id = ItemId::root(RUNTIME_CRATE).child(module).child(name);
+        if self.program.function(id).is_none() {
+            return Err(Stop::Unsupported(format!(
+                "no input has the crate `{RUNTIME_CRATE}` with `{module}::{name}`"
+            )));
+        }
+        self.instance(id, Vec::new())
+    }
+
+    /// The runtime's version of one of Linux's calls, if it has one.
+    pub(crate) fn system_call(&mut self, name: &[u8]) -> Result<Option<u32>, Stop> {
+        let id = ItemId::root(RUNTIME_CRATE)
+            .child("calls")
+            .child_by_bytes(name);
+        if self.program.function(id).is_none() {
+            return Ok(None);
+        }
+        Ok(Some(self.instance(id, Vec::new())?))
+    }
+
+    pub(crate) fn host(&mut self, id: ItemId, signature: u32) -> Result<Host, Stop> {
+        if id == declared(MEMORY_SIZE) {
+            return Ok(Host::MemorySize);
+        }
+        if id == declared(MEMORY_GROW) {
+            return Ok(Host::MemoryGrow);
+        }
+        if id == declared(THREAD_LOCALS) {
+            return Ok(Host::Number(self.place_thread_locals()?.0));
+        }
+        if id == declared(THREAD_LOCALS_SIZE) {
+            return Ok(Host::Number(self.place_thread_locals()?.1));
+        }
+        if let Some(number) = self.import_numbers.get(&id) {
+            return Ok(Host::Imported(*number));
+        }
+        let Some(name) = self.host_names.get(&id) else {
+            return Err(Stop::Unsupported(String::from(
+                "no input defines a function that this calls",
+            )));
+        };
+        let number = self.imports.len() as u32;
+        self.imports.push(Import {
+            module: String::from(HOST_MODULE),
+            name: String::from(*name),
+            signature,
+        });
+        self.import_numbers.insert(id, number);
+        Ok(Host::Imported(number))
+    }
+
+    /// The number that stands for a pointer to this instance.
+    pub(crate) fn pointer_to(&mut self, instance: u32) -> u32 {
+        if let Some(pointer) = self.pointers.get(&instance) {
+            return *pointer;
+        }
+        self.pointed_to.push(instance);
+        let pointer = self.pointed_to.len() as u32;
+        self.pointers.insert(instance, pointer);
+        pointer
+    }
+
+    // Tables.
+
+    pub(crate) fn table(&mut self, of: Concrete) -> Result<u32, Stop> {
+        if let Some(number) = self.table_numbers.get(&of) {
+            return Ok(self.tables[*number].address);
+        }
+
+        let (mut trait_id, mut parts, mut methods) = (None, 0, 0);
+        let mut first = (0, 0);
+        if let View::Witness(id) = self.types.view(of) {
+            let Some(Declaration::Impl(found)) = self.types.declaration(id) else {
+                return Err(Stop::from(Error::Missing(id)));
+            };
+            trait_id = Some(found.trait_id);
+            parts = found.parts.len() as u32;
+            methods = found.methods.len() as u32;
+        } else if let Ok(layout) = self.types.layout(of) {
+            first = (layout.size(), layout.align());
+        }
+
+        let size = if trait_id.is_some() {
+            FIRST_ROW + ROW * parts.max(methods)
+        } else {
+            16
+        };
+        let Some(address) = self.data.reserve(size as u64, 8) else {
+            return unsupported("this many tables");
+        };
+        match trait_id {
+            Some(id) => {
+                let known = self.witnesses.entry(id).or_default();
+                self.data.write_number(address, known.len() as u128, 4);
+                known.push(of);
+            }
+            None => {
+                self.data.write_number(address, first.0 as u128, 8);
+                self.data.write_number(address + 8, first.1 as u128, 8);
+            }
+        }
+
+        self.table_numbers.insert(of, self.tables.len());
+        self.tables.push(Table {
+            of,
+            address,
+            trait_id,
+            parts,
+            methods,
+            filled: (0, 0),
+        });
+        Ok(address)
+    }
+
+    /// Some code reads this part of a table that it is given.
+    pub(crate) fn use_part(&mut self, index: u32) {
+        if !self.used_parts.contains(&index) {
+            self.used_parts.push(index);
+        }
+    }
+
+    pub(crate) fn use_method(&mut self, trait_id: ItemId, index: u32) {
+        let used = self.used_methods.entry(trait_id).or_default();
+        if !used.contains(&index) {
+            used.push(index);
+        }
+    }
+
+    /// The trait's witnesses that have a table, in the order of their numbers.
+    pub(crate) fn witnesses_of(&self, trait_id: ItemId) -> Vec<Concrete> {
+        self.witnesses.get(&trait_id).cloned().unwrap_or_default()
+    }
+
+    /// Fills in what has come into use. It gives whether there was anything.
+    fn fill_tables(&mut self) -> Result<bool, Stop> {
+        let (mut has_changed, mut at) = (false, 0);
+        // This may add tables at the end.
+        while at < self.tables.len() {
+            let Some(trait_id) = self.tables[at].trait_id else {
+                at += 1;
+                continue;
+            };
+            let (of, address) = (self.tables[at].of, self.tables[at].address);
+
+            while self.tables[at].filled.0 < self.used_parts.len() {
+                let index = self.used_parts[self.tables[at].filled.0];
+                self.tables[at].filled.0 += 1;
+                has_changed = true;
+                if index < self.tables[at].parts
+                    && let Some(part) = if_any(self.types.part(of, index).map_err(Stop::from))?
+                {
+                    let table = self.table(part)?;
+                    self.data
+                        .write_number(address + part_offset(index), table as u128, 4);
+                }
+            }
+
+            loop {
+                let used = self.used_methods.get(&trait_id);
+                let Some(index) = used
+                    .and_then(|it| it.get(self.tables[at].filled.1))
+                    .copied()
+                else {
+                    break;
+                };
+                self.tables[at].filled.1 += 1;
+                has_changed = true;
+                if index < self.tables[at].methods
+                    && let Some((id, arguments)) = if_any(
+                        self.types.method(of, trait_id, index).map_err(Stop::from),
+                    )?
+                    && let Some(instance) = if_any(self.instance(id, arguments))?
+                {
+                    let pointer = self.pointer_to(instance);
+                    self.data
+                        .write_number(address + method_offset(index), pointer as u128, 4);
+                }
+            }
+            at += 1;
+        }
+        Ok(has_changed)
+    }
+
+    // Statics.
+
+    /// Where a static or a thread local is.
+    pub(crate) fn static_address(&mut self, id: ItemId) -> Result<u32, Stop> {
+        if let Some(address) = self.static_addresses.get(&id) {
+            return Ok(*address);
+        }
+        if id == ItemId::input_bounds() {
+            let address = self.data.reserve(48, 8).unwrap_or(0);
+            self.static_addresses.insert(id, address);
+            self.inputs = Some(address);
+            return Ok(address);
+        }
+
+        if let Some(Declaration::ThreadLocal(_)) = self.types.declaration(id) {
+            self.place_thread_locals()?;
+            return self.static_addresses.get(&id).copied().ok_or(Stop::Abort);
+        }
+        if let Some(packed) = self.program.static_item(id)
+            && let Declaration::Static(item) = packed.get()
+        {
+            let address = self.place(id, item.terms, item.ty)?;
+            self.unwritten_statics.push(id);
+            return Ok(address);
+        }
+        Err(Stop::Unsupported(String::from("no input has a static that this uses")))
+    }
+
+    fn place(&mut self, id: ItemId, terms: List<'_, mir::Term<'_>>, ty: Ty) -> Result<u32, Stop> {
+        let environment = self.item_environment(terms)?;
+        let layout = self.types.layout(environment.resolve(ty)?)?;
+        let Some(address) = self.data.reserve(layout.size(), layout.align()) else {
+            return unsupported("statics this large");
+        };
+        self.static_addresses.insert(id, address);
+        Ok(address)
+    }
+
+    /// Gives where they start and how many bytes they take. They all go to one place, so that the runtime can
+    /// give a thread its own.
+    fn place_thread_locals(&mut self) -> Result<(u32, u32), Stop> {
+        if let Some(found) = self.thread_locals {
+            return Ok(found);
+        }
+        let start = self.data.reserve(0, 16).unwrap_or(0);
+        for id in &self.program.thread_locals {
+            if let Some(Declaration::ThreadLocal(item)) = self.types.declaration(*id) {
+                if_any(self.place(*id, item.terms, item.ty))?;
+            }
+        }
+        let found = (start, self.data.end() - start);
+        self.thread_locals = Some(found);
+        Ok(found)
+    }
+
+    /// The terms of an item that has no parameters.
+    pub(crate) fn item_environment(
+        &mut self,
+        terms: List<'_, mir::Term<'_>>,
+    ) -> Result<Environment, Stop> {
+        let generics = Generics {
+            parameter_count: 0,
+            terms,
+        };
+        self.instantiate(&generics, &[])
+    }
+
+    fn write_statics(&mut self) -> Result<bool, Stop> {
+        let mut has_changed = false;
+        while let Some(id) = self.unwritten_statics.pop() {
+            has_changed = true;
+            let address = self.static_address(id)?;
+            if let Some(packed) = self.program.static_item(id)
+                && let Declaration::Static(item) = packed.get()
+            {
+                let environment = self.item_environment(item.terms.clone())?;
+                constants::write(self, &environment, item.ty, &item.initial, address)?;
+            }
+        }
+        Ok(has_changed)
+    }
+
+    // The work.
+
+    /// Compiles everything that has been asked for, and everything that this asks for.
+    pub(crate) fn run(&mut self) -> Result<(), String> {
+        loop {
+            while let Some(number) = self.waiting.pop() {
+                self.compile(number)?;
+            }
+            let has_filled = as_message(self.fill_tables())?;
+            let has_written = as_message(self.write_statics())?;
+            let has_revived = self.revive();
+            if !has_filled && !has_written && !has_revived {
+                return Ok(());
+            }
+        }
+    }
+
+    fn compile(&mut self, number: u32) -> Result<(), String> {
+        let instance = &mut self.instances[number as usize];
+        instance.is_waiting = false;
+        let (id, arguments) = (instance.function, instance.arguments.clone());
+        let Some(source) = self.program.function(id) else {
+            return Err(String::from("a function has no body"));
+        };
+
+        let compiled = match function::compile(self, source, number, &arguments) {
+            Ok(compiled) => compiled,
+            Err(message) => {
+                let name = self.with_arguments(source.name, &arguments, NAME_DEPTH);
+                return Err(format!("{message}, in `{name}`"));
+            }
+        };
+        for (trait_id, _) in &compiled.watched {
+            let watchers = self.watchers.entry(*trait_id).or_default();
+            if !watchers.contains(&number) {
+                watchers.push(number);
+            }
+        }
+        self.instances[number as usize].compiled = Some(compiled);
+        Ok(())
+    }
+
+    /// Asks again for the code that tells a trait's witnesses apart, if there are more of them now.
+    fn revive(&mut self) -> bool {
+        let mut stale = Vec::new();
+        for (trait_id, watchers) in &self.watchers {
+            let now = self.witnesses.get(trait_id).map_or(0, |it| it.len());
+            for number in watchers {
+                let instance = &self.instances[*number as usize];
+                let is_stale = instance.compiled.as_ref().is_some_and(|it| {
+                    it.watched
+                        .iter()
+                        .any(|(id, known)| id == trait_id && *known < now)
+                });
+                if is_stale && !stale.contains(number) {
+                    stale.push(*number);
+                }
+            }
+        }
+
+        stale.sort();
+        for number in &stale {
+            let instance = &mut self.instances[*number as usize];
+            if !instance.is_waiting {
+                instance.is_waiting = true;
+                self.waiting.push(*number);
+            }
+        }
+        !stale.is_empty()
+    }
+
+    /// Gives every function its number, now that all are known.
+    pub(crate) fn finish(&mut self) -> Result<Vec<Defined>, String> {
+        let mut functions = Vec::new();
+        for number in 0..self.instances.len() {
+            let instance = &self.instances[number];
+            let Some(source) = self.program.function(instance.function) else {
+                return Err(String::from("a function has no body"));
+            };
+            let name = self.with_arguments(source.name, &instance.arguments, NAME_DEPTH);
+            let Some(compiled) = &instance.compiled else {
+                return Err(format!("`{name}` was never compiled"));
+            };
+            functions.push(Defined {
+                name,
+                signature: instance.signature,
+                locals: compiled.locals.clone(),
+                code: self.number_calls(&compiled.code, &compiled.leave),
+            });
+        }
+        Ok(functions)
+    }
+
+    /// The code's bytes, with each function's number, and with the instructions that leave its frame.
+    pub(crate) fn number_calls(&self, code: &Code, leave: &[u8]) -> Vec<u8> {
+        let (bytes, first_defined) = (code.bytes(), self.imports.len() as u32);
+        let (mut out, mut from) = (Vec::new(), 0);
+        for (position, hole) in code.holes() {
+            out.extend_from_slice(&bytes[from..*position]);
+            from = *position;
+            match hole {
+                Hole::Defined(number) => write_unsigned(&mut out, (first_defined + number) as u64),
+                Hole::Imported(number) => write_unsigned(&mut out, *number as u64),
+                Hole::Leave => out.extend_from_slice(leave),
+                Hole::Count(pushed) => {
+                    if let Some(number) = self.counter {
+                        out.extend_from_slice(pushed);
+                        out.push(op::CALL);
+                        write_unsigned(&mut out, (first_defined + number) as u64);
+                    }
+                }
+            }
+        }
+        out.extend_from_slice(&bytes[from..]);
+        out
+    }
+}
+
+/// Gives nothing for something that the program can only abort at.
+fn if_any<T>(found: Result<T, Stop>) -> Result<Option<T>, Stop> {
+    match found {
+        Ok(it) => Ok(Some(it)),
+        Err(Stop::Abort) => Ok(None),
+        Err(stop) => Err(stop),
+    }
+}
+
+pub(crate) fn as_message<T>(result: Result<T, Stop>) -> Result<T, String> {
+    match result {
+        Ok(it) => Ok(it),
+        Err(Stop::Abort) => Err(String::from("a type is too deep or too large")),
+        Err(Stop::Unsupported(message)) => Err(message),
+    }
+}
+
+fn scalar_name(ty: Ty) -> &'static str {
+    match ty {
+        Ty::Unit => "()",
+        Ty::Bool => "bool",
+        Ty::Usize => "usize",
+        Ty::Isize => "isize",
+        Ty::RawPointer => "*",
+        Ty::NonNull => "NonNull",
+        Ty::Int(int) => match (int.is_signed(), int.width()) {
+            (false, 8) => "u8",
+            (false, 16) => "u16",
+            (false, 32) => "u32",
+            (false, 64) => "u64",
+            (false, _) => "u128",
+            (true, 8) => "i8",
+            (true, 16) => "i16",
+            (true, 32) => "i32",
+            (true, 64) => "i64",
+            (true, _) => "i128",
+        },
+        Ty::Float(mir::Format::Binary32) => "f32",
+        Ty::Float(mir::Format::Binary64) => "f64",
+        Ty::MaybeNan(mir::Format::Binary32) => "maybe_nan f32",
+        Ty::MaybeNan(mir::Format::Binary64) => "maybe_nan f64",
+        Ty::Term(_) => "?",
+    }
+}

@@ -1,0 +1,862 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Vectors. What has an instruction for whole vectors uses that, and the rest goes lane by lane.
+
+use crate::code::ValType;
+use crate::function::{Emitter, Spot, Value};
+use crate::generator::{Stop, unsupported};
+use crate::kind::{Integer, Kind, as_float, as_integer, scalar_size};
+use crate::op;
+use layout::{Concrete, View};
+use mir::{BinaryOp, Format, Local, Mask, Operand, Rvalue, Ty, VectorOp};
+
+/// The bytes of a `v128`.
+const PART: u32 = 16;
+
+/// How a vector divides up.
+#[derive(Clone, Copy)]
+struct Lanes {
+    ty: Ty,
+    /// Of a lane, in bytes.
+    size: u32,
+    count: u32,
+}
+
+impl Lanes {
+    /// How many lanes a `v128` has.
+    fn in_part(self) -> u32 {
+        PART / self.size
+    }
+
+    fn parts(self) -> u32 {
+        self.count.div_ceil(self.in_part())
+    }
+}
+
+/// The instruction that repeats a scalar in each lane.
+fn splatting(ty: Ty) -> u32 {
+    match (as_float(ty), scalar_size(ty)) {
+        (Some(Format::Binary32), _) => op::F32X4_SPLAT,
+        (Some(Format::Binary64), _) => op::F64X2_SPLAT,
+        (_, 1) => op::I8X16_SPLAT,
+        (_, 2) => op::I16X8_SPLAT,
+        (_, 4) => op::I32X4_SPLAT,
+        _ => op::I64X2_SPLAT,
+    }
+}
+
+/// The instruction that takes a lane out, extended to its type.
+fn extracting(ty: Ty) -> u32 {
+    let is_signed = as_integer(ty).is_some_and(|it| it.is_signed);
+    match (as_float(ty), scalar_size(ty)) {
+        (Some(Format::Binary32), _) => op::F32X4_EXTRACT_LANE,
+        (Some(Format::Binary64), _) => op::F64X2_EXTRACT_LANE,
+        (_, 1) if is_signed => op::I8X16_EXTRACT_LANE_S,
+        (_, 1) => op::I8X16_EXTRACT_LANE_U,
+        (_, 2) if is_signed => op::I16X8_EXTRACT_LANE_S,
+        (_, 2) => op::I16X8_EXTRACT_LANE_U,
+        (_, 4) => op::I32X4_EXTRACT_LANE,
+        _ => op::I64X2_EXTRACT_LANE,
+    }
+}
+
+fn replacing(ty: Ty) -> u32 {
+    match (as_float(ty), scalar_size(ty)) {
+        (Some(Format::Binary32), _) => op::F32X4_REPLACE_LANE,
+        (Some(Format::Binary64), _) => op::F64X2_REPLACE_LANE,
+        (_, 1) => op::I8X16_REPLACE_LANE,
+        (_, 2) => op::I16X8_REPLACE_LANE,
+        (_, 4) => op::I32X4_REPLACE_LANE,
+        _ => op::I64X2_REPLACE_LANE,
+    }
+}
+
+/// Picks by the size of an integer lane.
+fn by_size(size: u32, choices: [Option<u32>; 4]) -> Option<u32> {
+    match size {
+        1 => choices[0],
+        2 => choices[1],
+        4 => choices[2],
+        8 => choices[3],
+        _ => None,
+    }
+}
+
+/// The instruction that does an operator on every lane at once, if both operands are vectors.
+fn whole_operator(op: BinaryOp, ty: Ty) -> Option<u32> {
+    if let Some(format) = as_float(ty) {
+        let first = if format == Format::Binary32 {
+            op::F32X4_ADD
+        } else {
+            op::F64X2_ADD
+        };
+        return match op {
+            BinaryOp::Add(_) => Some(first),
+            BinaryOp::Sub(_) => Some(first + 1),
+            BinaryOp::Mul(_) => Some(first + 2),
+            BinaryOp::Div(_) => Some(first + 3),
+            _ => None,
+        };
+    }
+    let Integer { bits, is_signed } = as_integer(ty)?;
+    let size = bits / 8;
+    let minimums = [
+        Some(op::I8X16_MIN_S),
+        Some(op::I16X8_MIN_S),
+        Some(op::I32X4_MIN_S),
+        None,
+    ];
+    let unsigned = !is_signed as u32;
+    match op {
+        BinaryOp::BitAnd => Some(op::V128_AND),
+        BinaryOp::BitOr => Some(op::V128_OR),
+        BinaryOp::BitXor => Some(op::V128_XOR),
+        BinaryOp::Add(mode) if mode != mir::Mode::Saturating => {
+            by_size(
+                size,
+                [
+                    Some(op::I8X16_ADD),
+                    Some(op::I16X8_ADD),
+                    Some(op::I32X4_ADD),
+                    Some(op::I64X2_ADD),
+                ],
+            )
+        }
+        BinaryOp::Sub(mode) if mode != mir::Mode::Saturating => {
+            by_size(
+                size,
+                [
+                    Some(op::I8X16_SUB),
+                    Some(op::I16X8_SUB),
+                    Some(op::I32X4_SUB),
+                    Some(op::I64X2_SUB),
+                ],
+            )
+        }
+        BinaryOp::Mul(mode) if mode != mir::Mode::Saturating => {
+            by_size(
+                size,
+                [
+                    None,
+                    Some(op::I16X8_MUL),
+                    Some(op::I32X4_MUL),
+                    Some(op::I64X2_MUL),
+                ],
+            )
+        }
+        BinaryOp::Min(_) => by_size(size, minimums).map(|it| it + unsigned),
+        BinaryOp::Max(_) => by_size(size, minimums).map(|it| it + 2 + unsigned),
+        _ => None,
+    }
+}
+
+/// The instruction that sets each lane to all ones where a comparison holds, and to 0 elsewhere.
+fn whole_comparison(op: BinaryOp, ty: Ty) -> Option<u32> {
+    // Where `eq ne lt gt le ge` start, and which one this is.
+    let number = match op {
+        BinaryOp::Eq => 0,
+        BinaryOp::Ne => 1,
+        BinaryOp::Lt => 2,
+        BinaryOp::Gt => 3,
+        BinaryOp::Le => 4,
+        BinaryOp::Ge => 5,
+        _ => return None,
+    };
+    if let Some(format) = as_float(ty) {
+        return Some(
+            number
+                + if format == Format::Binary32 {
+                    op::F32X4_EQ
+                } else {
+                    op::F64X2_EQ
+                },
+        );
+    }
+    let Integer { bits, is_signed } = as_integer(ty)?;
+    if bits == 64 {
+        return if number < 2 || is_signed {
+            Some(op::I64X2_EQ + number)
+        } else {
+            None
+        };
+    }
+    let first = by_size(
+        bits / 8,
+        [
+            Some(op::I8X16_EQ),
+            Some(op::I16X8_EQ),
+            Some(op::I32X4_EQ),
+            None,
+        ],
+    )?;
+    // Each of the last four has a signed form and then an unsigned one.
+    Some(if number < 2 {
+        first + number
+    } else {
+        first + number * 2 - 2 + !is_signed as u32
+    })
+}
+
+impl<'g, 'a> Emitter<'g, 'a> {
+    fn lanes(&self, ty: Concrete) -> Result<Lanes, Stop> {
+        if let View::Simd(lane, count) = self.shared.types.view(ty)
+            && let View::Scalar(ty) = self.shared.types.view(lane)
+            && scalar_size(ty) > 0
+        {
+            return Ok(Lanes {
+                ty,
+                size: scalar_size(ty),
+                count: count as u32,
+            });
+        }
+        unsupported("a vector of these")
+    }
+
+    fn lanes_of(&self, operand: Operand) -> Result<Lanes, Stop> {
+        let Operand::Copy(local) = operand else {
+            return self.lanes(self.type_of(operand)?);
+        };
+        self.lanes(self.type_of_local(local)?)
+    }
+
+    // Lanes.
+
+    /// Pushes a component of a lane, where the vector's components start at this local.
+    pub(crate) fn push_lane(
+        &mut self,
+        first: u32,
+        ty: Concrete,
+        lane: u32,
+        component: u32,
+    ) -> Result<(), Stop> {
+        let View::Scalar(ty) = self.shared.types.view(ty) else {
+            return unsupported("a vector of these");
+        };
+        let size = scalar_size(ty);
+        if size == PART {
+            self.code.get(first + lane);
+            self.code.lane(op::I64X2_EXTRACT_LANE, component);
+            return Ok(());
+        }
+        let in_part = PART / size;
+        self.code.get(first + lane / in_part);
+        self.code.lane(extracting(ty), lane % in_part);
+        Ok(())
+    }
+
+    /// Pushes what an operand is in this lane. Anything but a vector is the same in each.
+    fn push_in_lane(&mut self, operand: Operand, lane: u32) -> Result<(), Stop> {
+        let outer = self.lane.replace(lane);
+        let done = self.push_operand(operand);
+        self.lane = outer;
+        done
+    }
+
+    /// Pushes a vector's components, given what pushes each lane's.
+    fn build(
+        &mut self,
+        lanes: Lanes,
+        mut push: impl FnMut(&mut Self, u32) -> Result<(), Stop>,
+    ) -> Result<(), Stop> {
+        let in_part = lanes.in_part();
+        for part in 0..lanes.parts() {
+            self.code.v128(0);
+            for lane in part * in_part..((part + 1) * in_part).min(lanes.count) {
+                push(self, lane)?;
+                if lanes.size == PART {
+                    let high = self.temporary(ValType::I64);
+                    self.code.set(high);
+                    self.code.lane(op::I64X2_REPLACE_LANE, 0);
+                    self.code.get(high);
+                    self.code.lane(op::I64X2_REPLACE_LANE, 1);
+                } else {
+                    self.code.lane(replacing(lanes.ty), lane % in_part);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Pushes a vector that is made of these lanes.
+    pub(crate) fn gather_lanes(&mut self, ty: Concrete, values: &[Value]) -> Result<(), Stop> {
+        let lanes = self.lanes(ty)?;
+        // One value in every lane takes one instruction.
+        if let Some(Value::Operand(Operand::Copy(first))) = values.first()
+            && lanes.size < PART
+            && values.iter().all(
+                |it| matches!(it, Value::Operand(Operand::Copy(local)) if local == first),
+            )
+        {
+            for _ in 0..lanes.parts() {
+                self.push(values[0])?;
+                self.code.vector(splatting(lanes.ty));
+            }
+            return Ok(());
+        }
+        self.build(lanes, |it, lane| it.push(values[lane as usize]))
+    }
+
+    /// Pushes a part of a vector, or of one with this scalar in each lane.
+    fn push_part_of(&mut self, operand: Operand, lanes: Lanes, part: u32) -> Result<(), Stop> {
+        let value = Value::Operand(operand);
+        if let Kind::Vector(_) = self.kind_of(value)? {
+            return self.push_component(value, part);
+        }
+        self.push(value)?;
+        self.code.vector(splatting(lanes.ty));
+        Ok(())
+    }
+
+    /// Whether an operand is a vector with lanes of this size, or a scalar.
+    fn matches_lanes(&self, operand: Operand, lanes: Lanes) -> Result<bool, Stop> {
+        let ty = self.type_of(operand)?;
+        Ok(match self.shared.types.view(ty) {
+            View::Simd(..) => self.lanes(ty)?.size == lanes.size,
+            View::Scalar(_) => lanes.size < PART,
+            _ => false,
+        })
+    }
+
+    // Masks.
+
+    /// Pushes whether a mask has this lane.
+    fn push_mask(&mut self, mask: &Mask, lane: u32) -> Result<(), Stop> {
+        match *mask {
+            Mask::TrueLanes(source) => self.push_in_lane(source, lane)?,
+            Mask::TopBits(source) => {
+                let lanes = self.lanes_of(source)?;
+                self.push_in_lane(source, lane)?;
+                match lanes.size {
+                    8 => {
+                        self.code.i64(0);
+                        self.code.op(op::I64_LT_S);
+                    }
+                    size => {
+                        // The bits above a signed lane's are copies of its top one.
+                        self.code.u32(size * 8 - 1);
+                        self.code.op(op::I32_SHR_U);
+                        self.code.i32(1);
+                        self.code.op(op::I32_AND);
+                    }
+                }
+            }
+            Mask::SetBits(source) => {
+                self.push_component(Value::Operand(source), lane / 64)?;
+                if self.kind_of(Value::Operand(source))?.components().0 == ValType::I64 {
+                    self.code.i64((lane % 64) as i64);
+                    self.code.op(op::I64_SHR_U);
+                    self.code.op(op::I32_WRAP_I64);
+                } else {
+                    self.code.u32(lane);
+                    self.code.op(op::I32_SHR_U);
+                }
+                self.code.i32(1);
+                self.code.op(op::I32_AND);
+            }
+            Mask::FirstLanes(source) => {
+                self.code.i64(lane as i64);
+                self.push_operand(source)?;
+                self.code.op(op::I64_LT_U);
+            }
+        }
+        Ok(())
+    }
+
+    // Operators.
+
+    pub(crate) fn vector(&mut self, target: Local, op: &VectorOp<'_>) -> Result<(), Stop> {
+        let ty = self.type_of_local(target)?;
+        match op {
+            VectorOp::FromArray(a) | VectorOp::ToArray(a) | VectorOp::Reinterpret(a) => {
+                return self.retype(target, *a);
+            }
+            VectorOp::Fold(op, start, source) => self.fold(target, *op, *start, *source)?,
+            VectorOp::ToBitmask(source) => self.to_bitmask(*source)?,
+            VectorOp::GetLane(source, index) => {
+                let lanes = self.lanes_of(*source)?;
+                let (_, spot) = self.lane_in_memory(*source, lanes, *index)?;
+                self.load(Kind::Scalar(lanes.ty), spot, lanes.size)?;
+            }
+            VectorOp::MaskedStore(mask, pointer, source) => {
+                let (lanes, spot) = (self.lanes_of(*source)?, self.spot_at(*pointer)?);
+                return self.store_lanes(
+                    mask,
+                    lanes,
+                    *source,
+                    |_, lane| Ok(spot.further((lane * lanes.size) as u64)),
+                );
+            }
+            VectorOp::Scatter(mask, pointers, source) => {
+                let lanes = self.lanes_of(*source)?;
+                return self.store_lanes(
+                    mask,
+                    lanes,
+                    *source,
+                    |it, lane| it.scattered(*pointers, lane),
+                );
+            }
+            VectorOp::Sha256Rounds(..) | VectorOp::Sha256Schedule(_) => {
+                return unsupported("SHA-256 instructions");
+            }
+            _ => {
+                let lanes = self.lanes(ty)?;
+                self.push_vector(lanes, op)?;
+            }
+        }
+        self.pop(target)
+    }
+
+    /// Pushes a new vector.
+    fn push_vector(&mut self, lanes: Lanes, op: &VectorOp<'_>) -> Result<(), Stop> {
+        match op {
+            VectorOp::EachLane(value) => {
+                if self.push_whole(lanes, value)? {
+                    return Ok(());
+                }
+                self.build(lanes, |it, lane| {
+                    let outer = it.lane.replace(lane);
+                    let done = it.push_operator(value);
+                    it.lane = outer;
+                    done
+                })
+            }
+            VectorOp::AllOnesIf(value) => {
+                if let Rvalue::Binary(op, _, a, b) = value
+                    && let Some(own) = self.operand_lanes(*a, *b)?
+                    && own.size == lanes.size
+                    && let Some(opcode) = whole_comparison(*op, own.ty)
+                    && self.matches_lanes(*a, own)?
+                    && self.matches_lanes(*b, own)?
+                {
+                    for part in 0..lanes.parts() {
+                        self.push_part_of(*a, own, part)?;
+                        self.push_part_of(*b, own, part)?;
+                        self.code.vector(opcode);
+                    }
+                    return Ok(());
+                }
+                self.build(lanes, |it, lane| {
+                    it.code.i32(0);
+                    let outer = it.lane.replace(lane);
+                    let done = it.push_operator(value);
+                    it.lane = outer;
+                    done?;
+                    it.code.op(op::I32_SUB);
+                    if lanes.size >= 8 {
+                        it.code.op(op::I64_EXTEND_I32_S);
+                    }
+                    if lanes.size == PART {
+                        let half = it.temporary(ValType::I64);
+                        it.code.tee(half);
+                        it.code.get(half);
+                    }
+                    Ok(())
+                })
+            }
+            VectorOp::LaneIndices => self.build(lanes, |it, lane| {
+                it.push_constant(Kind::Scalar(lanes.ty), lane as u128, 0);
+                if lanes.size == PART {
+                    it.code.i64(0);
+                }
+                Ok(())
+            }),
+            VectorOp::Select(mask, a, b) => {
+                if let Mask::TrueLanes(source) | Mask::TopBits(source) = mask
+                    && let own = self.lanes_of(*source)?
+                    && own.size == lanes.size
+                    && own.size < 8
+                {
+                    let is_true = matches!(mask, Mask::TrueLanes(_));
+                    for part in 0..lanes.parts() {
+                        self.push_part_of(*a, lanes, part)?;
+                        self.push_part_of(*b, lanes, part)?;
+                        self.push_part_of(*source, own, part)?;
+                        self.code.v128(0);
+                        // A lane is all ones if its `bool` isn't 0, or if it is negative.
+                        let first = by_size(
+                            own.size,
+                            [
+                                Some(op::I8X16_EQ),
+                                Some(op::I16X8_EQ),
+                                Some(op::I32X4_EQ),
+                                None,
+                            ],
+                        );
+                        self.code.vector(
+                            first.unwrap_or(op::I8X16_EQ) + if is_true { 1 } else { 2 },
+                        );
+                        self.code.vector(op::V128_BITSELECT);
+                    }
+                    return Ok(());
+                }
+                let count = Kind::Scalar(lanes.ty).components().1;
+                self.build(lanes, |it, lane| {
+                    for component in 0..count {
+                        for operand in [*a, *b] {
+                            let outer = it.lane.replace(lane);
+                            let done = it.push_component(Value::Operand(operand), component);
+                            it.lane = outer;
+                            done?;
+                        }
+                        it.push_mask(mask, lane)?;
+                        it.code.op(op::SELECT);
+                    }
+                    Ok(())
+                })
+            }
+            VectorOp::SetLane(source, index, value) => {
+                let (room, spot) = self.lane_in_memory(*source, lanes, *index)?;
+                self.store(spot, lanes.size, Value::Operand(*value))?;
+                self.load(Kind::Vector(lanes.count * lanes.size), room, PART)
+            }
+            VectorOp::Shuffle(a, b, indices) => {
+                let indices: Vec<u32> = indices.clone().collect();
+                self.shuffle(lanes, *a, *b, &indices)
+            }
+            VectorOp::Swizzle(block, table, indices) => self.swizzle(
+                lanes, *block, *table, *indices,
+            ),
+            VectorOp::ToBools(mask) => self.build(lanes, |it, lane| it.push_mask(mask, lane)),
+            VectorOp::MaskedLoad(mask, pointer, fallback) => {
+                let spot = self.spot_at(*pointer)?;
+                self.load_lanes(
+                    mask,
+                    lanes,
+                    *fallback,
+                    |_, lane| Ok(spot.further((lane * lanes.size) as u64)),
+                )
+            }
+            VectorOp::Gather(mask, pointers, fallback) => {
+                self.load_lanes(
+                    mask,
+                    lanes,
+                    *fallback,
+                    |it, lane| it.scattered(*pointers, lane),
+                )
+            }
+            _ => unsupported("this vector operation"),
+        }
+    }
+
+    /// The lanes of whichever operand is a vector.
+    fn operand_lanes(&self, a: Operand, b: Operand) -> Result<Option<Lanes>, Stop> {
+        for operand in [a, b] {
+            let ty = self.type_of(operand)?;
+            if let View::Simd(..) = self.shared.types.view(ty) {
+                return Ok(Some(self.lanes(ty)?));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Pushes the result of an operator that one instruction does on whole vectors, if there is one.
+    fn push_whole(&mut self, lanes: Lanes, value: &Rvalue<'_>) -> Result<bool, Stop> {
+        match value {
+            Rvalue::Operand(a) => {
+                if !self.matches_lanes(*a, lanes)? {
+                    return Ok(false);
+                }
+                for part in 0..lanes.parts() {
+                    self.push_part_of(*a, lanes, part)?;
+                }
+                Ok(true)
+            }
+            Rvalue::Binary(op, _, a, b) => {
+                if !self.matches_lanes(*a, lanes)? {
+                    return Ok(false);
+                }
+                if let BinaryOp::Shl(_) | BinaryOp::Shr(_) = op
+                    && let View::Scalar(_) = self.shared.types.view(self.type_of(*b)?)
+                    && let Some(integer) = as_integer(lanes.ty)
+                    && let Some(first) = by_size(
+                        lanes.size,
+                        [
+                            Some(op::I8X16_SHL),
+                            Some(op::I16X8_SHL),
+                            Some(op::I32X4_SHL),
+                            Some(op::I64X2_SHL),
+                        ],
+                    )
+                {
+                    let opcode = match op {
+                        BinaryOp::Shl(_) => first,
+                        _ if integer.is_signed => first + 1,
+                        _ => first + 2,
+                    };
+                    for part in 0..lanes.parts() {
+                        self.push_part_of(*a, lanes, part)?;
+                        self.push_component(Value::Operand(*b), 0)?;
+                        if self.kind_of(Value::Operand(*b))?.components().0 == ValType::I64 {
+                            self.code.op(op::I32_WRAP_I64);
+                        }
+                        self.code.vector(opcode);
+                    }
+                    return Ok(true);
+                }
+
+                let Some(opcode) = whole_operator(*op, lanes.ty).filter(|_| lanes.size < PART)
+                else {
+                    return Ok(false);
+                };
+                if !self.matches_lanes(*b, lanes)? {
+                    return Ok(false);
+                }
+                for part in 0..lanes.parts() {
+                    self.push_part_of(*a, lanes, part)?;
+                    self.push_part_of(*b, lanes, part)?;
+                    self.code.vector(opcode);
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Folds the lanes into one, from the first to the last.
+    fn fold(
+        &mut self,
+        target: Local,
+        op: BinaryOp,
+        start: Operand,
+        source: Operand,
+    ) -> Result<(), Stop> {
+        let (lanes, kind) = (self.lanes_of(source)?, self.kind_of_local(target)?);
+        self.push_operand(start)?;
+        for lane in 0..lanes.count {
+            let so_far = self.pop_value(kind);
+            let outer = self.lane.replace(lane);
+            let done = self.binary(op, lanes.ty, so_far, Value::Operand(source));
+            self.lane = outer;
+            done?;
+        }
+        Ok(())
+    }
+
+    /// Pushes a `u64` with a bit for each lane, which is its top bit, or its only one for a `bool`.
+    fn to_bitmask(&mut self, source: Operand) -> Result<(), Stop> {
+        let lanes = self.lanes_of(source)?;
+        let opcode = by_size(
+            lanes.size,
+            [
+                Some(op::I8X16_BITMASK),
+                Some(op::I16X8_BITMASK),
+                Some(op::I32X4_BITMASK),
+                Some(op::I64X2_BITMASK),
+            ],
+        );
+        let Some(opcode) = opcode else {
+            return unsupported("a bit mask of these lanes");
+        };
+        let in_part = lanes.in_part();
+        for part in 0..lanes.parts() {
+            self.push_component(Value::Operand(source), part)?;
+            if lanes.ty == Ty::Bool {
+                self.code.i32(7);
+                self.code.vector(op::I8X16_SHL);
+            }
+            self.code.vector(opcode);
+            let left = lanes.count - part * in_part;
+            if left < in_part {
+                self.code.u32((1 << left) - 1);
+                self.code.op(op::I32_AND);
+            }
+            self.code.op(op::I64_EXTEND_I32_U);
+            if part > 0 {
+                self.code.i64((part * in_part) as i64);
+                self.code.op(op::I64_SHL);
+                self.code.op(op::I64_OR);
+            }
+        }
+        Ok(())
+    }
+
+    // Moving lanes.
+
+    fn shuffle(
+        &mut self,
+        lanes: Lanes,
+        a: Operand,
+        b: Operand,
+        indices: &[u32],
+    ) -> Result<(), Stop> {
+        let own = self.lanes_of(a)?;
+        if own.parts() == 1 && lanes.parts() == 1 {
+            let mut bytes = Vec::new();
+            for index in indices {
+                let from = if *index < own.count {
+                    *index * own.size
+                } else {
+                    PART + (*index - own.count) * own.size
+                };
+                for byte in 0..own.size {
+                    bytes.push((from + byte) as u8);
+                }
+            }
+            bytes.resize(PART as usize, 0);
+            self.push_component(Value::Operand(a), 0)?;
+            self.push_component(Value::Operand(b), 0)?;
+            self.code.shuffle(&bytes);
+            return Ok(());
+        }
+        self.build(lanes, |it, lane| {
+            let index = indices[lane as usize];
+            if index < own.count {
+                it.push_in_lane(a, index)
+            } else {
+                it.push_in_lane(b, index - own.count)
+            }
+        })
+    }
+
+    /// Looks up each index in the table, or in the table's block for that lane. It gives 0 past the end.
+    fn swizzle(
+        &mut self,
+        lanes: Lanes,
+        block: Option<u32>,
+        table: Operand,
+        indices: Operand,
+    ) -> Result<(), Stop> {
+        let own = self.lanes_of(table)?;
+        let is_whole = lanes.size == 1
+            && own.count == lanes.count
+            && self.lanes_of(indices)?.size == 1;
+        if is_whole
+            && lanes.count % PART == 0
+            && (block == Some(PART) || block.unwrap_or(own.count) == PART && own.count == PART)
+        {
+            for part in 0..lanes.parts() {
+                self.push_component(Value::Operand(table), part)?;
+                self.push_component(Value::Operand(indices), part)?;
+                self.code.vector(op::I8X16_SWIZZLE);
+            }
+            return Ok(());
+        }
+
+        let room = self.room((own.count * own.size) as u64, PART as u64)?;
+        self.store(room, PART, Value::Operand(table))?;
+        let kind = Kind::Scalar(lanes.ty);
+        let width = block.unwrap_or(own.count);
+        if kind.components().1 != 1 {
+            return unsupported("a lookup in a vector of these");
+        }
+        self.build(lanes, |it, lane| {
+            let index = it.temporary(ValType::I32);
+            it.push_in_lane(indices, lane)?;
+            if scalar_size(it.lanes_of(indices)?.ty) == 8 {
+                // An index that doesn't fit into 32 bits is past the end too.
+                let long = it.temporary(ValType::I64);
+                it.code.set(long);
+                it.code.get(long);
+                it.code.i64(width as i64);
+                it.code.get(long);
+                it.code.i64(width as i64);
+                it.code.op(op::I64_LT_U);
+                it.code.op(op::SELECT);
+                it.code.op(op::I32_WRAP_I64);
+            }
+            it.code.set(index);
+            it.code.get(index);
+            it.code.u32(width);
+            it.code.op(op::I32_LT_U);
+            it.code.op(op::IF);
+            it.code.op(kind.components().0.byte());
+            it.push_address(room.further((lane / width * width * own.size) as u64));
+            it.code.get(index);
+            it.code.u32(own.size);
+            it.code.op(op::I32_MUL);
+            it.code.op(op::I32_ADD);
+            let address = it.temporary(ValType::I32);
+            it.code.set(address);
+            it.load(
+                kind,
+                Spot {
+                    base: address,
+                    offset: 0,
+                },
+                own.size,
+            )?;
+            it.code.op(op::ELSE);
+            it.push_constant(kind, 0, 0);
+            it.code.op(op::END);
+            Ok(())
+        })
+    }
+
+    // Memory.
+
+    /// Stores a vector in the frame. It gives where that is, and the lane with this index.
+    fn lane_in_memory(
+        &mut self,
+        source: Operand,
+        lanes: Lanes,
+        index: Operand,
+    ) -> Result<(Spot, Spot), Stop> {
+        let room = self.room((lanes.count * lanes.size) as u64, PART as u64)?;
+        self.store(room, PART, Value::Operand(source))?;
+        let base = self.temporary(ValType::I32);
+        self.push_address(room);
+        self.push_operand(index)?;
+        if self.kind_of(Value::Operand(index))?.components().0 == ValType::I64 {
+            self.code.op(op::I32_WRAP_I64);
+        }
+        self.code.u32(lanes.size);
+        self.code.op(op::I32_MUL);
+        self.code.op(op::I32_ADD);
+        self.code.set(base);
+        Ok((room, Spot { base, offset: 0 }))
+    }
+
+    /// Where the pointer in this lane leads.
+    fn scattered(&mut self, pointers: Operand, lane: u32) -> Result<Spot, Stop> {
+        let base = self.temporary(ValType::I32);
+        self.push_in_lane(pointers, lane)?;
+        self.code.op(op::I32_WRAP_I64);
+        self.code.set(base);
+        Ok(Spot { base, offset: 0 })
+    }
+
+    fn load_lanes(
+        &mut self,
+        mask: &Mask,
+        lanes: Lanes,
+        fallback: Operand,
+        mut place: impl FnMut(&mut Self, u32) -> Result<Spot, Stop>,
+    ) -> Result<(), Stop> {
+        let kind = Kind::Scalar(lanes.ty);
+        if kind.components().1 != 1 {
+            return unsupported("a masked load of these lanes");
+        }
+        self.build(lanes, |it, lane| {
+            it.push_mask(mask, lane)?;
+            it.code.op(op::IF);
+            it.code.op(kind.components().0.byte());
+            let spot = place(it, lane)?;
+            it.load(kind, spot, lanes.size)?;
+            it.code.op(op::ELSE);
+            it.push_in_lane(fallback, lane)?;
+            it.code.op(op::END);
+            Ok(())
+        })
+    }
+
+    fn store_lanes(
+        &mut self,
+        mask: &Mask,
+        lanes: Lanes,
+        source: Operand,
+        mut place: impl FnMut(&mut Self, u32) -> Result<Spot, Stop>,
+    ) -> Result<(), Stop> {
+        for lane in 0..lanes.count {
+            self.push_mask(mask, lane)?;
+            self.code.op(op::IF);
+            self.code.op(crate::function::EMPTY);
+            let spot = place(self, lane)?;
+            let outer = self.lane.replace(lane);
+            let done = self.store(spot, lanes.size, Value::Operand(source));
+            self.lane = outer;
+            done?;
+            self.code.op(op::END);
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Conversions between scalars. Each pushes its result.
+
+use crate::code::ValType;
+use crate::function::{Emitter, Value};
+use crate::generator::{Stop, unsupported};
+use crate::kind::{Integer, as_float, as_integer};
+use crate::op;
+use crate::operators::FLOATS;
+use mir::{Format, Ty};
+
+impl<'g, 'a> Emitter<'g, 'a> {
+    /// A number that the target lacks wraps, or it stops at the end of the target's range. An exact cast
+    /// has none of those, and a float never wraps.
+    pub(crate) fn cast(&mut self, from: Ty, to: Ty, a: Value, saturates: bool) -> Result<(), Stop> {
+        let (from, to) = (self.scalar(from)?, self.scalar(to)?);
+        match (
+            as_integer(from),
+            as_float(from),
+            as_integer(to),
+            as_float(to),
+        ) {
+            (Some(from), _, Some(to), _) => self.integer_cast(from, to, a, saturates),
+            (Some(from), _, _, Some(to)) => self.round_integer(from, to, a),
+            (_, Some(from), Some(to), _) => self.truncate_float(from, to, a),
+            (_, Some(from), _, Some(to)) => {
+                self.push(a)?;
+                match (from, to) {
+                    (Format::Binary32, Format::Binary64) => self.code.op(op::F64_PROMOTE_F32),
+                    (Format::Binary64, Format::Binary32) => self.code.op(op::F32_DEMOTE_F64),
+                    _ => {}
+                }
+                Ok(())
+            }
+            _ => unsupported("a cast of a unit"),
+        }
+    }
+
+    pub(crate) fn bit_cast(&mut self, from: Ty, to: Ty, a: Value) -> Result<(), Stop> {
+        let (from, to) = (self.scalar(from)?, self.scalar(to)?);
+        self.push(a)?;
+        match (as_float(from), as_float(to)) {
+            (Some(Format::Binary32), None) => {
+                self.code.op(op::I32_REINTERPRET_F32);
+            }
+            (Some(Format::Binary64), None) => self.code.op(op::I64_REINTERPRET_F64),
+            (None, Some(Format::Binary32)) => self.code.op(op::F32_REINTERPRET_I32),
+            (None, Some(Format::Binary64)) => self.code.op(op::F64_REINTERPRET_I64),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    // Integers.
+
+    fn integer_cast(
+        &mut self,
+        from: Integer,
+        to: Integer,
+        a: Value,
+        saturates: bool,
+    ) -> Result<(), Stop> {
+        if saturates {
+            return self.saturate(from, to, a);
+        }
+        match (from.bits, to.bits) {
+            (128, 128) => self.push(a)?,
+            (128, _) => {
+                self.push_half(a, 0)?;
+                if to.bits < 64 {
+                    self.code.op(op::I32_WRAP_I64);
+                    self.narrow(to);
+                }
+            }
+            (64, 128) => {
+                self.push(a)?;
+                self.push_sign(from, a)?;
+            }
+            (64, 64) => self.push(a)?,
+            (64, _) => {
+                self.push(a)?;
+                self.code.op(op::I32_WRAP_I64);
+                self.narrow(to);
+            }
+            (_, 128) => {
+                self.push(a)?;
+                self.lengthen(from.is_signed);
+                self.push_sign(from, a)?;
+            }
+            (_, 64) => {
+                self.push(a)?;
+                self.lengthen(from.is_signed);
+            }
+            _ => {
+                self.push(a)?;
+                let is_kept = from.is_signed == to.is_signed && from.bits <= to.bits
+                    || !from.is_signed && from.bits < to.bits;
+                if !is_kept {
+                    self.narrow(to);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Pushes the high half that an integer of at most 64 bits has as one of 128.
+    fn push_sign(&mut self, from: Integer, a: Value) -> Result<(), Stop> {
+        if !from.is_signed {
+            self.code.i64(0);
+            return Ok(());
+        }
+        self.push(a)?;
+        if from.bits < 64 {
+            self.lengthen(true);
+        }
+        self.code.i64(63);
+        self.code.op(op::I64_SHR_S);
+        Ok(())
+    }
+
+    fn saturate(&mut self, from: Integer, to: Integer, a: Value) -> Result<(), Stop> {
+        let fits = match (from.is_signed, to.is_signed) {
+            (false, true) => from.bits < to.bits,
+            (true, false) => false,
+            _ => from.bits <= to.bits,
+        };
+        if fits {
+            return self.integer_cast(from, to, a, false);
+        }
+
+        if from.bits == 128 {
+            self.push(a)?;
+            return self.saturate_double(from, to);
+        }
+        if to.bits < 64 {
+            self.push(a)?;
+            if from.bits < 64 {
+                self.lengthen(from.is_signed);
+            }
+            self.clamp_long(to, from.is_signed);
+            self.code.op(op::I32_WRAP_I64);
+            return Ok(());
+        }
+
+        // The target has at least 64 bits and loses something, so only the sign bit is in question.
+        let it = self.temporary(ValType::I64);
+        self.push(a)?;
+        if from.bits < 64 {
+            self.lengthen(from.is_signed);
+        }
+        self.code.set(it);
+        self.code.i64(if from.is_signed { 0 } else { i64::MAX });
+        self.code.get(it);
+        self.code.get(it);
+        self.code.i64(0);
+        self.code.op(op::I64_LT_S);
+        self.code.op(op::SELECT);
+        if to.bits == 128 {
+            self.code.i64(0);
+        }
+        Ok(())
+    }
+
+    /// Two halves are on the stack.
+    fn saturate_double(&mut self, from: Integer, to: Integer) -> Result<(), Stop> {
+        let (low, high) = (self.temporary(ValType::I64), self.temporary(ValType::I64));
+        self.code.set(high);
+        self.code.set(low);
+        if to.bits == 128 {
+            // Either a negative number becomes 0, or one with the top bit set becomes the largest.
+            for (half, end) in [
+                (low, if from.is_signed { 0 } else { -1 }),
+                (high, if from.is_signed { 0 } else { i64::MAX }),
+            ] {
+                self.code.i64(end);
+                self.code.get(half);
+                self.code.get(high);
+                self.code.i64(0);
+                self.code.op(op::I64_LT_S);
+                self.code.op(op::SELECT);
+            }
+            return Ok(());
+        }
+
+        // The least and the largest number of the target, as `i64`s of the same bits.
+        let bits = if to.is_signed { to.bits - 1 } else { to.bits };
+        let most = if bits == 64 {
+            -1
+        } else {
+            ((1u64 << bits) - 1) as i64
+        };
+        let least = if to.is_signed { !most } else { 0 };
+
+        // Which end a number that doesn't fit is past.
+        if from.is_signed {
+            self.code.i64(least);
+            self.code.i64(most);
+            self.code.get(high);
+            self.code.i64(0);
+            self.code.op(op::I64_LT_S);
+            self.code.op(op::SELECT);
+        } else {
+            self.code.i64(most);
+        }
+        self.code.get(low);
+
+        // It fits if the bits above the target's are what extending the others would give.
+        self.code.get(high);
+        if from.is_signed && to.is_signed {
+            self.code.get(low);
+            self.code.i64(63);
+            self.code.op(op::I64_SHR_S);
+            self.code.op(op::I64_XOR);
+            if to.bits < 64 {
+                self.code.get(low);
+                self.code.get(low);
+                self.code.op(match to.bits {
+                    8 => op::I64_EXTEND8_S,
+                    16 => op::I64_EXTEND16_S,
+                    _ => op::I64_EXTEND32_S,
+                });
+                self.code.op(op::I64_XOR);
+                self.code.op(op::I64_OR);
+            }
+        } else if most != -1 {
+            self.code.get(low);
+            self.code.i64(!most);
+            self.code.op(op::I64_AND);
+            self.code.op(op::I64_OR);
+        }
+        self.code.i64(0);
+        self.code.op(op::I64_NE);
+        self.code.op(op::SELECT);
+        if to.bits < 64 {
+            self.code.op(op::I32_WRAP_I64);
+        }
+        Ok(())
+    }
+
+    // Integers and floats.
+
+    /// Pushes the float that is nearest to an integer.
+    fn round_integer(&mut self, from: Integer, to: Format, a: Value) -> Result<(), Stop> {
+        self.push(a)?;
+        let is_single = to == Format::Binary32;
+        if from.bits == 128 {
+            return self.call_runtime(
+                FLOATS,
+                match (from.is_signed, is_single) {
+                    (false, true) => "u128_to_f32",
+                    (false, false) => "u128_to_f64",
+                    (true, true) => "i128_to_f32",
+                    (true, false) => "i128_to_f64",
+                },
+            );
+        }
+        self.code
+            .op(match (from.bits == 64, from.is_signed, is_single) {
+                (false, true, true) => op::F32_CONVERT_I32_S,
+                (false, false, true) => op::F32_CONVERT_I32_U,
+                (true, true, true) => op::F32_CONVERT_I64_S,
+                (true, false, true) => op::F32_CONVERT_I64_U,
+                (false, true, false) => op::F64_CONVERT_I32_S,
+                (false, false, false) => op::F64_CONVERT_I32_U,
+                (true, true, false) => op::F64_CONVERT_I64_S,
+                (true, false, false) => op::F64_CONVERT_I64_U,
+            });
+        Ok(())
+    }
+
+    /// Drops a float's fraction. A number that doesn't fit stops at the end of the range, and a NaN gives 0.
+    /// The casts that aren't defined for such a float need no more.
+    fn truncate_float(&mut self, from: Format, to: Integer, a: Value) -> Result<(), Stop> {
+        self.push(a)?;
+        let is_single = from == Format::Binary32;
+        if to.bits == 128 {
+            return self.call_runtime(
+                FLOATS,
+                match (to.is_signed, is_single) {
+                    (false, true) => "f32_to_u128",
+                    (false, false) => "f64_to_u128",
+                    (true, true) => "f32_to_i128",
+                    (true, false) => "f64_to_i128",
+                },
+            );
+        }
+        if to.bits >= 32 {
+            self.code
+                .numeric(match (to.bits == 64, to.is_signed, is_single) {
+                    (false, true, true) => op::I32_TRUNC_SAT_F32_S,
+                    (false, false, true) => op::I32_TRUNC_SAT_F32_U,
+                    (false, true, false) => op::I32_TRUNC_SAT_F64_S,
+                    (false, false, false) => op::I32_TRUNC_SAT_F64_U,
+                    (true, true, true) => op::I64_TRUNC_SAT_F32_S,
+                    (true, false, true) => op::I64_TRUNC_SAT_F32_U,
+                    (true, true, false) => op::I64_TRUNC_SAT_F64_S,
+                    (true, false, false) => op::I64_TRUNC_SAT_F64_U,
+                });
+            return Ok(());
+        }
+        self.code.numeric(if is_single {
+            op::I64_TRUNC_SAT_F32_S
+        } else {
+            op::I64_TRUNC_SAT_F64_S
+        });
+        self.clamp_long(to, true);
+        self.code.op(op::I32_WRAP_I64);
+        Ok(())
+    }
+}

@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! A whole program's MIR, by its items' ids.
+
+use base::ItemId;
+use codegen::Unit;
+use layout::ItemMap;
+use limits::CompilationConfig;
+use mir::{Declaration, PackedDeclaration, PackedFunction};
+use std::collections::HashMap;
+
+/// A function that has a body.
+#[derive(Clone, Copy)]
+pub(crate) struct Source<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) function: &'a PackedFunction,
+}
+
+pub(crate) struct Program<'a> {
+    functions: HashMap<ItemId, Source<'a>>,
+    /// Everything else's names, for messages.
+    names: HashMap<ItemId, &'a str>,
+    statics: HashMap<ItemId, &'a PackedDeclaration>,
+    pub(crate) thread_locals: Vec<ItemId>,
+}
+
+/// The types, impls and thread locals of every crate.
+pub(crate) fn items_of(units: &[Unit], limits: CompilationConfig) -> ItemMap {
+    let mut items = ItemMap::new(limits);
+    for unit in units {
+        for it in unit.declarations() {
+            let declaration = it.item().get();
+            if !matches!(declaration, Declaration::Static(_)) {
+                items.insert(it.id(), &declaration);
+            }
+        }
+    }
+    items
+}
+
+impl<'a> Program<'a> {
+    pub(crate) fn new(units: &'a [Unit]) -> Program<'a> {
+        let mut functions = HashMap::new();
+        let (mut names, mut statics, mut thread_locals) = (
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+        );
+        for unit in units {
+            for it in unit.functions() {
+                let source = Source {
+                    name: it.name().as_str(),
+                    function: it.item(),
+                };
+                functions.insert(it.id(), source);
+            }
+            for it in unit.declarations() {
+                names.insert(it.id(), it.name().as_str());
+                match it.item().get() {
+                    // It goes by the id inside it.
+                    Declaration::Static(item) => {
+                        statics.insert(item.id, it.item());
+                    }
+                    Declaration::ThreadLocal(_) => thread_locals.push(it.id()),
+                    _ => {}
+                }
+            }
+        }
+        Program {
+            functions,
+            names,
+            statics,
+            thread_locals,
+        }
+    }
+
+    pub(crate) fn function(&self, id: ItemId) -> Option<Source<'a>> {
+        self.functions.get(&id).copied()
+    }
+
+    pub(crate) fn static_item(&self, id: ItemId) -> Option<&'a PackedDeclaration> {
+        self.statics.get(&id).copied()
+    }
+
+    /// What a type or an impl is called.
+    pub(crate) fn name(&self, id: ItemId) -> &'a str {
+        self.names.get(&id).copied().unwrap_or("?")
+    }
+}

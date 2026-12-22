@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Generates WebAssembly modules from the MIR of a whole program. No theorem covers them.
+//!
+//! See README.md.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+mod aggregates;
+mod calls;
+mod casts;
+mod code;
+mod constants;
+mod data;
+mod expressions;
+mod function;
+mod generator;
+mod intrinsics;
+mod kind;
+mod memory;
+mod module;
+mod op;
+mod operators;
+mod program;
+mod statements;
+mod vectors;
+
+use base::ItemId;
+use code::{Code, Hole};
+use codegen::Unit;
+use function::STACK_BOTTOM;
+use generator::{Generator, as_message};
+use kind::Kind;
+use limits::CompilationConfig;
+use mir::{IntTy, Ty};
+use module::{Defined, Module, PAGE};
+use program::Program;
+
+pub struct Options {
+    /// How much memory the functions' frames may take.
+    pub stack_size: u64,
+    pub limits: CompilationConfig,
+}
+
+/// Compiles a program from the MIR of its crates and of the runtime's. Its `main` gives its status.
+///
+/// An error is the text to print.
+pub fn compile(units: &[Unit], main: ItemId, options: &Options) -> Result<Vec<u8>, String> {
+    let (program, items) = (
+        Program::new(units),
+        program::items_of(units, options.limits),
+    );
+    let stack_top = STACK_BOTTOM as u64 + options.stack_size.next_multiple_of(16);
+    if stack_top > MOST_STACK_BYTES {
+        return Err(String::from("a stack this large doesn't fit into memory"));
+    }
+
+    let mut shared = Generator::new(&program, &items, stack_top as u32);
+    let main = as_message(shared.instance(main, Vec::new()))?;
+    let (parameters, result) = shared.kinds_of_instance(main);
+    if !parameters.is_empty() || result != Kind::Scalar(Ty::Int(IntTy::U8)) {
+        return Err(String::from("`main` doesn't give a `u8`"));
+    }
+    let finish = as_message(shared.runtime("start", "finish"))?;
+    shared.run()?;
+
+    // Only a program that asks for its arguments needs them prepared.
+    let mut start = Code::new();
+    if let Some(address) = shared.inputs {
+        let prepare = as_message(shared.runtime("start", "prepare"))?;
+        shared.run()?;
+        start.u64(address as u64);
+        start.call(Hole::Defined(prepare));
+    }
+    start.call(Hole::Defined(main));
+    start.call(Hole::Defined(finish));
+
+    let mut functions = shared.finish()?;
+    let signature = shared.signature(Vec::new(), Vec::new());
+    functions.push(Defined {
+        name: String::from("_start"),
+        signature,
+        locals: Vec::new(),
+        code: shared.number_calls(&start, &[]),
+    });
+    let imported = shared.imports.len() as u32;
+    let memory_end = shared.data.end() as u64;
+    let module = Module {
+        start: imported + functions.len() as u32 - 1,
+        signatures: std::mem::take(&mut shared.signatures),
+        imports: std::mem::take(&mut shared.imports),
+        functions,
+        pointed_to: shared.pointed_to.iter().map(|it| imported + *it).collect(),
+        segments: shared.data.segments(),
+        least_memory: memory_end.div_ceil(PAGE) as u32,
+        stack_pointer: stack_top as u32,
+    };
+    Ok(module.encode())
+}
+
+const MOST_STACK_BYTES: u64 = 1 << 30;

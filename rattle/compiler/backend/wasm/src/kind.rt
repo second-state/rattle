@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! How a value of each type is held.
+
+use crate::code::ValType;
+use mir::{Format, Ty};
+
+/// The largest aggregate that is held in locals, in bytes.
+pub(crate) const MOST_WORD_BYTES: u64 = 32;
+
+/// The largest vector that is. The library's have at most 64 lanes, and those at most 16 bytes.
+pub(crate) const MOST_VECTOR_BYTES: u64 = 1024;
+
+/// Every kind but `Memory` is some components of one type, which are locals, parameters or results.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Nothing,
+    /// A type of MIR's, but neither `Unit`, `Usize`, `Isize` nor a term. An integer of 8 or 16 bits is an
+    /// `i32` of the same value, and one of 128 bits is two `i64`s, the low one first.
+    Scalar(Ty),
+    /// A small aggregate of this many bytes: its image in memory, as `i64`s. The bits after its end are 0.
+    Words(u32),
+    /// The same for a vector, as `v128`s. The bits after its end may be anything.
+    Vector(u32),
+    /// Its size and alignment. A value that is passed on is the address of one that nobody changes.
+    Memory(u64, u64),
+}
+
+impl Kind {
+    /// The components' type, and how many there are.
+    pub(crate) fn components(self) -> (ValType, u32) {
+        match self {
+            Kind::Nothing | Kind::Memory(..) => (ValType::I64, 0),
+            Kind::Scalar(ty) => scalar_components(ty),
+            Kind::Words(size) => (ValType::I64, size.div_ceil(8)),
+            Kind::Vector(size) => (ValType::V128, size.div_ceil(16)),
+        }
+    }
+
+    pub(crate) fn size(self) -> u64 {
+        match self {
+            Kind::Nothing => 0,
+            Kind::Scalar(ty) => scalar_size(ty) as u64,
+            Kind::Words(size) | Kind::Vector(size) => size as u64,
+            Kind::Memory(size, _) => size,
+        }
+    }
+
+    pub(crate) fn is_in_memory(self) -> bool {
+        matches!(self, Kind::Memory(..))
+    }
+}
+
+fn scalar_components(ty: Ty) -> (ValType, u32) {
+    match ty {
+        Ty::Unit | Ty::Term(_) => (ValType::I64, 0),
+        Ty::Bool => (ValType::I32, 1),
+        Ty::Usize | Ty::Isize | Ty::RawPointer | Ty::NonNull => (ValType::I64, 1),
+        Ty::Int(int) => match int.width() {
+            128 => (ValType::I64, 2),
+            64 => (ValType::I64, 1),
+            _ => (ValType::I32, 1),
+        },
+        Ty::Float(Format::Binary32) | Ty::MaybeNan(Format::Binary32) => (ValType::F32, 1),
+        Ty::Float(Format::Binary64) | Ty::MaybeNan(Format::Binary64) => (ValType::F64, 1),
+    }
+}
+
+/// In bytes.
+pub(crate) fn scalar_size(ty: Ty) -> u32 {
+    match ty {
+        Ty::Unit | Ty::Term(_) => 0,
+        Ty::Bool => 1,
+        Ty::Usize | Ty::Isize | Ty::RawPointer | Ty::NonNull => 8,
+        Ty::Int(int) => int.width() / 8,
+        Ty::Float(Format::Binary32) | Ty::MaybeNan(Format::Binary32) => 4,
+        Ty::Float(Format::Binary64) | Ty::MaybeNan(Format::Binary64) => 8,
+    }
+}
+
+/// What an operator does depends only on this. A pointer is an unsigned integer, and so is a `bool`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Integer {
+    pub(crate) bits: u32,
+    pub(crate) is_signed: bool,
+}
+
+pub(crate) fn as_integer(ty: Ty) -> Option<Integer> {
+    let (bits, is_signed) = match ty {
+        Ty::Bool => (8, false),
+        Ty::Usize | Ty::RawPointer | Ty::NonNull => (64, false),
+        Ty::Isize => (64, true),
+        Ty::Int(int) => (int.width(), int.is_signed()),
+        Ty::Unit | Ty::Float(_) | Ty::MaybeNan(_) | Ty::Term(_) => return None,
+    };
+    Some(Integer { bits, is_signed })
+}
+
+pub(crate) fn as_float(ty: Ty) -> Option<Format> {
+    match ty {
+        Ty::Float(format) | Ty::MaybeNan(format) => Some(format),
+        _ => None,
+    }
+}

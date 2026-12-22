@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! A function's instructions, as bytes.
+
+use crate::op;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ValType {
+    I32,
+    I64,
+    F32,
+    F64,
+    V128,
+}
+
+impl ValType {
+    pub(crate) fn byte(self) -> u8 {
+        match self {
+            ValType::I32 => 0x7f,
+            ValType::I64 => 0x7e,
+            ValType::F32 => 0x7d,
+            ValType::F64 => 0x7c,
+            ValType::V128 => 0x7b,
+        }
+    }
+}
+
+/// Something that isn't known until the function, or the whole module, is done.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Hole {
+    /// The number of a function of this module, counted from the first that it defines.
+    Defined(u32),
+    /// The number of a function that the host has, counted likewise.
+    Imported(u32),
+    /// The instructions that give the frame back, if there is one.
+    Leave,
+    /// A call that counts an atomic operation, if the program starts threads. This pushes what it takes.
+    Count(Vec<u8>),
+}
+
+pub(crate) struct Code {
+    bytes: Vec<u8>,
+    /// Each has the position that its bytes go to.
+    holes: Vec<(usize, Hole)>,
+    /// Where the last instruction starts and which local it sets, if it is a `local.set`.
+    last_set: Option<(usize, u32)>,
+}
+
+/// Where some code ends, to cut off what comes after.
+#[derive(Clone, Copy)]
+pub(crate) struct Mark {
+    bytes: usize,
+    holes: usize,
+    last_set: Option<(usize, u32)>,
+}
+
+pub(crate) fn write_unsigned(out: &mut Vec<u8>, number: u64) {
+    let mut left = number;
+    loop {
+        let low = (left & 0x7f) as u8;
+        left >>= 7;
+        if left == 0 {
+            out.push(low);
+            return;
+        }
+        out.push(low | 0x80);
+    }
+}
+
+pub(crate) fn write_signed(out: &mut Vec<u8>, number: i64) {
+    let mut left = number;
+    loop {
+        let low = (left & 0x7f) as u8;
+        left >>= 7;
+        let is_negative = low & 0x40 != 0;
+        if left == 0 && !is_negative || left == -1 && is_negative {
+            out.push(low);
+            return;
+        }
+        out.push(low | 0x80);
+    }
+}
+
+impl Code {
+    pub(crate) fn new() -> Code {
+        Code {
+            bytes: Vec::new(),
+            holes: Vec::new(),
+            last_set: None,
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub(crate) fn holes(&self) -> &[(usize, Hole)] {
+        &self.holes
+    }
+
+    pub(crate) fn mark(&self) -> Mark {
+        Mark {
+            bytes: self.bytes.len(),
+            holes: self.holes.len(),
+            last_set: self.last_set,
+        }
+    }
+
+    pub(crate) fn cut(&mut self, mark: Mark) {
+        self.bytes.truncate(mark.bytes);
+        self.holes.truncate(mark.holes);
+        // What is cut off may have read the local that was just set.
+        if let Some((start, _)) = mark.last_set {
+            self.bytes[start] = op::LOCAL_SET;
+        }
+        self.last_set = mark.last_set;
+    }
+
+    /// Adds what other code has.
+    pub(crate) fn append(&mut self, other: &Code) {
+        self.last_set = None;
+        let start = self.bytes.len();
+        for (position, hole) in &other.holes {
+            self.holes.push((start + position, hole.clone()));
+        }
+        self.bytes.extend_from_slice(&other.bytes);
+    }
+
+    pub(crate) fn op(&mut self, opcode: u8) {
+        self.last_set = None;
+        self.bytes.push(opcode);
+    }
+
+    pub(crate) fn number(&mut self, number: u32) {
+        write_unsigned(&mut self.bytes, number as u64);
+    }
+
+    pub(crate) fn hole(&mut self, hole: Hole) {
+        self.last_set = None;
+        self.holes.push((self.bytes.len(), hole));
+    }
+
+    fn with_number(&mut self, opcode: u8, number: u32) {
+        self.op(opcode);
+        self.number(number);
+    }
+
+    pub(crate) fn numeric(&mut self, opcode: u32) {
+        self.with_number(op::NUMERIC, opcode);
+    }
+
+    pub(crate) fn vector(&mut self, opcode: u32) {
+        self.with_number(op::VECTOR, opcode);
+    }
+
+    /// An instruction on one lane of a vector.
+    pub(crate) fn lane(&mut self, opcode: u32, lane: u32) {
+        self.vector(opcode);
+        self.bytes.push(lane as u8);
+    }
+
+    pub(crate) fn i32(&mut self, number: i32) {
+        self.op(op::I32_CONST);
+        write_signed(&mut self.bytes, number as i64);
+    }
+
+    pub(crate) fn u32(&mut self, number: u32) {
+        self.i32(number as i32);
+    }
+
+    pub(crate) fn i64(&mut self, number: i64) {
+        self.op(op::I64_CONST);
+        write_signed(&mut self.bytes, number);
+    }
+
+    pub(crate) fn u64(&mut self, number: u64) {
+        self.i64(number as i64);
+    }
+
+    pub(crate) fn f32(&mut self, bits: u32) {
+        self.op(op::F32_CONST);
+        self.bytes.extend_from_slice(&bits.to_le_bytes());
+    }
+
+    pub(crate) fn f64(&mut self, bits: u64) {
+        self.op(op::F64_CONST);
+        self.bytes.extend_from_slice(&bits.to_le_bytes());
+    }
+
+    pub(crate) fn v128(&mut self, bits: u128) {
+        self.vector(op::V128_CONST);
+        self.bytes.extend_from_slice(&bits.to_le_bytes());
+    }
+
+    /// Picks 16 bytes out of two vectors.
+    pub(crate) fn shuffle(&mut self, indices: &[u8]) {
+        self.vector(op::I8X16_SHUFFLE);
+        self.bytes.extend_from_slice(indices);
+    }
+
+    /// Setting a local and then reading it is one instruction.
+    pub(crate) fn get(&mut self, local: u32) {
+        if let Some((start, set)) = self.last_set
+            && set == local
+        {
+            self.bytes[start] = op::LOCAL_TEE;
+            self.last_set = None;
+            return;
+        }
+        self.with_number(op::LOCAL_GET, local);
+    }
+
+    pub(crate) fn set(&mut self, local: u32) {
+        let start = self.bytes.len();
+        self.with_number(op::LOCAL_SET, local);
+        self.last_set = Some((start, local));
+    }
+
+    pub(crate) fn tee(&mut self, local: u32) {
+        self.with_number(op::LOCAL_TEE, local);
+    }
+
+    pub(crate) fn get_global(&mut self, global: u32) {
+        self.with_number(op::GLOBAL_GET, global);
+    }
+
+    pub(crate) fn set_global(&mut self, global: u32) {
+        self.with_number(op::GLOBAL_SET, global);
+    }
+
+    pub(crate) fn branch(&mut self, opcode: u8, depth: u32) {
+        self.with_number(opcode, depth);
+    }
+
+    /// A load or a store. The alignment is a power of two, and at most what the instruction allows.
+    pub(crate) fn access(&mut self, opcode: u8, align: u32, offset: u32) {
+        self.op(opcode);
+        self.number(align.trailing_zeros());
+        self.number(offset);
+    }
+
+    pub(crate) fn vector_access(&mut self, opcode: u32, align: u32, offset: u32) {
+        self.vector(opcode);
+        self.number(align.trailing_zeros());
+        self.number(offset);
+    }
+
+    /// The addresses, of the target first, and the size have to be on the stack.
+    pub(crate) fn copy_memory(&mut self) {
+        self.numeric(op::MEMORY_COPY);
+        self.bytes.push(0);
+        self.bytes.push(0);
+    }
+
+    pub(crate) fn fill_memory(&mut self) {
+        self.numeric(op::MEMORY_FILL);
+        self.bytes.push(0);
+    }
+
+    pub(crate) fn memory_size(&mut self) {
+        self.with_number(op::MEMORY_SIZE, 0);
+    }
+
+    pub(crate) fn grow_memory(&mut self) {
+        self.with_number(op::MEMORY_GROW, 0);
+    }
+
+    pub(crate) fn call(&mut self, callee: Hole) {
+        self.op(op::CALL);
+        self.hole(callee);
+    }
+
+    /// The function's number in the table has to be on the stack, above the arguments.
+    pub(crate) fn call_indirect(&mut self, signature: u32) {
+        self.with_number(op::CALL_INDIRECT, signature);
+        self.number(0);
+    }
+}

@@ -1,0 +1,694 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Compiles an instance of a function, and says where its values are.
+//!
+//! Each of MIR's locals has a home, which is some of the function's own locals, or a part of its frame if
+//! its type is too large for that. The frame is on a stack in memory, which grows down.
+
+use crate::code::{Code, Hole, ValType};
+use crate::generator::{Compiled, Generator, Stop};
+use crate::kind::{Kind, as_integer};
+use crate::op;
+use crate::program::Source;
+use base::ItemId;
+use layout::{Concrete, Environment, View};
+use mir::{Body, Entry, Function, Local, Operand, Statement, Ty};
+
+/// The lowest address of the stack. Below it is nothing, so that a null pointer to a small thing leads there.
+pub(crate) const STACK_BOTTOM: u32 = 1024;
+
+/// The stack pointer is a multiple of this between calls.
+const STACK_ALIGN: u64 = 16;
+
+/// The largest frame. A larger one would never fit into a stack.
+const MOST_FRAME_BYTES: u64 = 1 << 30;
+
+const STACK_POINTER: u32 = 0;
+
+/// A part of memory whose address is an `i32` in a local, and an offset from that.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Spot {
+    /// The local, or `NO_BASE`.
+    pub(crate) base: u32,
+    pub(crate) offset: u32,
+}
+
+/// Stands for an address of 0, so that the offset is all of it.
+pub(crate) const NO_BASE: u32 = u32::MAX;
+
+impl Spot {
+    /// A part of memory whose address is known.
+    pub(crate) fn at(address: u32) -> Spot {
+        Spot {
+            base: NO_BASE,
+            offset: address,
+        }
+    }
+
+    pub(crate) fn further(self, offset: u64) -> Spot {
+        Spot {
+            base: self.base,
+            offset: self.offset + offset as u32,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Home {
+    /// Nothing has used it yet.
+    Unset,
+    /// The first of its components.
+    Locals(u32),
+    /// Only one whose kind is `Memory` is here.
+    Memory(Spot),
+}
+
+/// What a local is every time that it is read, if the compiler knows. Then it has no home.
+#[derive(Clone, Copy)]
+pub(crate) enum Known {
+    Nothing,
+    /// The bits of an integer, a `bool` or a pointer.
+    Constant(u64),
+    /// A pointer to a part of the frame, or to a static.
+    Address(Spot),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Variable {
+    ty: Concrete,
+    kind: Kind,
+    home: Home,
+    pub(crate) known: Known,
+}
+
+/// Where a value comes from. Reading it changes nothing, so it can be read again for each component.
+#[derive(Clone, Copy)]
+pub(crate) enum Value {
+    Operand(Operand),
+    /// These consecutive locals hold its components.
+    Locals(Kind, u32),
+    /// The memory has it, with this alignment.
+    Memory(Kind, Spot, u32),
+}
+
+#[derive(Clone, Copy)]
+struct Temporaries {
+    ty: ValType,
+    count: u32,
+    first: u32,
+}
+
+struct Frame {
+    /// The local that has its address.
+    base: Option<u32>,
+    size: u64,
+    align: u64,
+}
+
+pub(crate) struct Emitter<'g, 'a> {
+    pub(crate) shared: &'g mut Generator<'a>,
+    pub(crate) code: Code,
+    pub(crate) environment: Environment,
+    pub(crate) variables: Vec<Variable>,
+    /// How many statements assign each of MIR's locals. The caller counts as one for a parameter.
+    assignments: Vec<u32>,
+    /// Locals before this one may be read where the terms have other values.
+    pub(crate) scope_start: usize,
+    /// How often this part of the body gets compiled.
+    pub(crate) copies: usize,
+    locals: Vec<ValType>,
+    free: Vec<Temporaries>,
+    busy: Vec<Temporaries>,
+    frame: Frame,
+    /// How many of the locals are WebAssembly's parameters.
+    parameter_count: usize,
+    /// How many of WebAssembly's blocks are open.
+    pub(crate) depth: u32,
+    /// The depth just inside each `Block` and `Loop` that is open.
+    pub(crate) targets: Vec<u32>,
+    result: Kind,
+    /// Has the address that a result in memory goes to.
+    result_address: Option<u32>,
+    /// Has a coroutine's label that is still to be reached, counted from 1, or else 0.
+    pub(crate) resuming: Option<u32>,
+    /// The lane that a vector stands for, while an operator works on each.
+    pub(crate) lane: Option<u32>,
+    pub(crate) watched: Vec<(ItemId, usize)>,
+}
+
+pub(crate) fn compile<'a>(
+    shared: &mut Generator<'a>,
+    source: Source<'a>,
+    number: u32,
+    arguments: &[Concrete],
+) -> Result<Compiled, String> {
+    let function = source.function.get();
+    let environment = crate::generator::as_message(shared.instantiate(
+        &function.generics,
+        arguments,
+    ))?;
+    let (kinds, result) = shared.kinds_of_instance(number);
+    let parameter_count = shared.parameter_count_of_instance(number);
+    let mut it = Emitter {
+        shared,
+        code: Code::new(),
+        environment,
+        variables: Vec::new(),
+        assignments: Vec::new(),
+        scope_start: 0,
+        copies: 1,
+        locals: Vec::new(),
+        free: Vec::new(),
+        busy: Vec::new(),
+        frame: Frame {
+            base: None,
+            size: 0,
+            align: STACK_ALIGN,
+        },
+        parameter_count,
+        depth: 0,
+        targets: Vec::new(),
+        result,
+        result_address: None,
+        resuming: None,
+        lane: None,
+        watched: Vec::new(),
+    };
+
+    count_assignments(function.body.clone(), &mut it.assignments);
+    if let Entry::Resume(_, tag, _) = &function.entry {
+        count(*tag, &mut it.assignments);
+    }
+    if result.is_in_memory() {
+        it.result_address = Some(it.new_locals(ValType::I32, 1));
+    }
+
+    // It aborts as it starts if a local has no layout.
+    match it.begin(&function, kinds) {
+        Ok(()) => {
+            it.enter(&function.entry)?;
+            it.body(function.body.clone())?;
+        }
+        Err(Stop::Abort) => {}
+        Err(Stop::Unsupported(message)) => return Err(message),
+    }
+    // Every way through the body has left it by now.
+    it.code.op(op::UNREACHABLE);
+    it.finish()
+}
+
+fn count(local: Local, counts: &mut Vec<u32>) {
+    let index = local as usize;
+    if counts.len() <= index {
+        counts.resize(index + 1, 0);
+    }
+    counts[index] += 1;
+}
+
+fn count_assignments(body: Body<'_>, counts: &mut Vec<u32>) {
+    for statement in body {
+        match statement {
+            Statement::Assign(target, _)
+            | Statement::Vector(target, _)
+            | Statement::Bulk(target, _, _)
+            | Statement::Call(target, _, _)
+            | Statement::ReadConstant(target, _, _, _) => count(target, counts),
+            Statement::WithStorage(target, _, inner) => {
+                count(target, counts);
+                count_assignments(inner, counts);
+            }
+            Statement::WithWitness(_, _, _, _, inner)
+            | Statement::Block(inner)
+            | Statement::Loop(inner) => count_assignments(inner, counts),
+            Statement::Cond(_, on_true, on_false) => {
+                count_assignments(on_true, counts);
+                count_assignments(on_false, counts);
+            }
+            Statement::Switch(_, arms, otherwise) => {
+                for arm in arms {
+                    count_assignments(arm.body, counts);
+                }
+                count_assignments(otherwise, counts);
+            }
+            Statement::Store(..)
+            | Statement::Exit(_)
+            | Statement::Return(_)
+            | Statement::Label(_)
+            | Statement::Abort(_)
+            | Statement::Unreachable => {}
+        }
+    }
+}
+
+impl<'g, 'a> Emitter<'g, 'a> {
+    // Locals.
+
+    /// The first of some new ones.
+    fn new_locals(&mut self, ty: ValType, count: u32) -> u32 {
+        let first = self.locals.len() as u32;
+        self.locals.resize(self.locals.len() + count as usize, ty);
+        first
+    }
+
+    /// Locals that this statement may use.
+    pub(crate) fn temporaries(&mut self, ty: ValType, count: u32) -> u32 {
+        let fits = |it: &Temporaries| it.ty == ty && it.count == count;
+        let found = match self.free.iter().rposition(fits) {
+            Some(position) => self.free.swap_remove(position),
+            None => Temporaries {
+                ty,
+                count,
+                first: self.new_locals(ty, count),
+            },
+        };
+        self.busy.push(found);
+        found.first
+    }
+
+    pub(crate) fn temporary(&mut self, ty: ValType) -> u32 {
+        self.temporaries(ty, 1)
+    }
+
+    /// One that stays the same until the function ends.
+    pub(crate) fn lasting_local(&mut self, ty: ValType) -> u32 {
+        self.new_locals(ty, 1)
+    }
+
+    /// Ends a statement's use of its temporaries.
+    pub(crate) fn release(&mut self) {
+        self.free.append(&mut self.busy);
+    }
+
+    /// Room in the frame. It has no value yet, and keeps its address.
+    pub(crate) fn room(&mut self, size: u64, align: u64) -> Result<Spot, Stop> {
+        if size == 0 {
+            // Nothing is there, but the address may not be 0.
+            return Ok(Spot::at(align.min(MOST_FRAME_BYTES) as u32));
+        }
+        let base = match self.frame.base {
+            Some(base) => base,
+            None => {
+                let base = self.new_locals(ValType::I32, 1);
+                self.frame.base = Some(base);
+                base
+            }
+        };
+        let offset = self.frame.size.next_multiple_of(align);
+        if size > MOST_FRAME_BYTES || offset + size > MOST_FRAME_BYTES || align > MOST_FRAME_BYTES {
+            // This stands for the stack overflow that running it would be.
+            return Err(Stop::Abort);
+        }
+        self.frame.size = offset + size;
+        self.frame.align = self.frame.align.max(align);
+        Ok(Spot {
+            base,
+            offset: offset as u32,
+        })
+    }
+
+    // Variables.
+
+    /// Gives each of MIR's locals a type.
+    fn begin(&mut self, function: &Function<'_>, kinds: Vec<Kind>) -> Result<(), Stop> {
+        for (index, (ty, kind)) in function.parameters.clone().zip(kinds).enumerate() {
+            count(index as u32, &mut self.assignments);
+            let home = if kind.is_in_memory() {
+                Home::Memory(Spot {
+                    base: self.new_locals(ValType::I32, 1),
+                    offset: 0,
+                })
+            } else {
+                let (component, count) = kind.components();
+                Home::Locals(self.new_locals(component, count))
+            };
+            self.variables.push(Variable {
+                ty: self.concrete(ty)?,
+                kind,
+                home,
+                known: Known::Nothing,
+            });
+        }
+        let parameters = self.variables.len();
+        for ty in function.variables.clone() {
+            self.add_variable(ty)?;
+        }
+
+        // The caller may still need what an address leads to, so assigning such a parameter needs a copy.
+        for index in 0..parameters {
+            if let Home::Memory(from) = self.variables[index].home
+                && let Kind::Memory(size, align) = self.variables[index].kind
+                && self.assignments[index] > 1
+            {
+                let own = self.room(size, align)?;
+                self.copy(own, from, size, align as u32);
+                self.variables[index].home = Home::Memory(own);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn add_variable(&mut self, ty: Ty) -> Result<(), Stop> {
+        let ty = self.concrete(ty)?;
+        let kind = self.shared.kind(ty)?;
+        self.variables.push(Variable {
+            ty,
+            kind,
+            home: Home::Unset,
+            known: Known::Nothing,
+        });
+        Ok(())
+    }
+
+    fn variable(&self, local: Local) -> Result<Variable, Stop> {
+        match self.variables.get(local as usize) {
+            Some(variable) => Ok(*variable),
+            None => Err(Stop::Unsupported(format!("there is no local {local}"))),
+        }
+    }
+
+    pub(crate) fn kind_of_local(&self, local: Local) -> Result<Kind, Stop> {
+        Ok(self.variable(local)?.kind)
+    }
+
+    pub(crate) fn type_of_local(&self, local: Local) -> Result<Concrete, Stop> {
+        Ok(self.variable(local)?.ty)
+    }
+
+    /// The first component's local.
+    pub(crate) fn locals_of(&mut self, local: Local) -> Result<u32, Stop> {
+        let kind = self.kind_of_local(local)?;
+        match self.variables[local as usize].home {
+            Home::Locals(first) => Ok(first),
+            _ => {
+                let (ty, count) = kind.components();
+                let first = self.new_locals(ty, count);
+                self.variables[local as usize].home = Home::Locals(first);
+                Ok(first)
+            }
+        }
+    }
+
+    /// Where a local that is in memory is.
+    pub(crate) fn spot_of(&mut self, local: Local) -> Result<Spot, Stop> {
+        if let Home::Memory(spot) = self.variable(local)?.home {
+            return Ok(spot);
+        }
+        let Kind::Memory(size, align) = self.kind_of_local(local)? else {
+            return Err(Stop::Unsupported(format!("local {local} isn't in memory")));
+        };
+        let spot = self.room(size, align)?;
+        self.variables[local as usize].home = Home::Memory(spot);
+        Ok(spot)
+    }
+
+    /// Notes what an assignment gives a local, if every read of the local can rely on that. A read that
+    /// comes before this one, as in a loop, has given it a home.
+    pub(crate) fn know(&mut self, local: Local, known: Known) -> bool {
+        let index = local as usize;
+        if self.assignments.get(index) == Some(&1)
+            && index >= self.scope_start
+            && let Some(variable) = self.variables.get_mut(index)
+            && matches!(variable.home, Home::Unset)
+        {
+            variable.known = known;
+            return true;
+        }
+        false
+    }
+
+    // Types.
+
+    pub(crate) fn concrete(&self, ty: Ty) -> Result<Concrete, Stop> {
+        Ok(self.environment.resolve(ty)?)
+    }
+
+    /// A type that is one of MIR's scalars here, though a term may stand for it.
+    pub(crate) fn scalar(&self, ty: Ty) -> Result<Ty, Stop> {
+        match self.shared.types.view(self.concrete(ty)?) {
+            View::Scalar(scalar) => Ok(scalar),
+            _ => Err(Stop::Unsupported(String::from("an operator's type isn't a scalar"))),
+        }
+    }
+
+    /// An operand's type. While an operator works on each lane, that is a vector's lane's.
+    pub(crate) fn type_of(&self, operand: Operand) -> Result<Concrete, Stop> {
+        match operand {
+            Operand::Copy(local) => {
+                let ty = self.type_of_local(local)?;
+                if self.lane.is_some()
+                    && let View::Simd(lane, _) = self.shared.types.view(ty)
+                {
+                    return Ok(lane);
+                }
+                Ok(ty)
+            }
+            Operand::Constant(ty, _) | Operand::WideConstant(ty, _) => self.concrete(ty),
+        }
+    }
+
+    pub(crate) fn kind_of(&mut self, value: Value) -> Result<Kind, Stop> {
+        match value {
+            Value::Operand(operand) => {
+                let ty = self.type_of(operand)?;
+                self.shared.kind(ty)
+            }
+            Value::Locals(kind, _) | Value::Memory(kind, _, _) => Ok(kind),
+        }
+    }
+
+    // Values.
+
+    /// The bits of an operand that the compiler knows, unless it is a float or has 128 bits.
+    pub(crate) fn constant_of(&self, operand: Operand) -> Option<u64> {
+        match operand {
+            Operand::Copy(local) => match self.variables.get(local as usize)?.known {
+                Known::Constant(bits) => Some(bits),
+                _ => None,
+            },
+            Operand::Constant(ty, bits) => {
+                let scalar = self.scalar(ty).ok()?;
+                if as_integer(scalar)?.bits > 64 {
+                    return None;
+                }
+                Some(bits)
+            }
+            Operand::WideConstant(..) => None,
+        }
+    }
+
+    /// Pushes one component of a value that isn't in memory.
+    pub(crate) fn push_component(&mut self, value: Value, index: u32) -> Result<(), Stop> {
+        let operand = match value {
+            Value::Locals(_, first) => {
+                self.code.get(first + index);
+                return Ok(());
+            }
+            Value::Memory(..) => return Err(Stop::Unsupported(String::from(
+                "a value is in memory",
+            ))),
+            Value::Operand(operand) => operand,
+        };
+
+        match operand {
+            Operand::Copy(local) => {
+                let variable = self.variable(local)?;
+                match variable.known {
+                    Known::Constant(bits) => {
+                        let kind = self.kind_of_local(local)?;
+                        self.push_constant(kind, bits as u128, index);
+                    }
+                    Known::Address(spot) => self.push_pointer(spot),
+                    Known::Nothing => {
+                        let first = self.locals_of(local)?;
+                        if let Some(lane) = self.lane
+                            && let View::Simd(ty, _) = self.shared.types.view(variable.ty)
+                        {
+                            return self.push_lane(first, ty, lane, index);
+                        }
+                        self.code.get(first + index);
+                    }
+                }
+            }
+            Operand::Constant(_, bits) => {
+                let kind = self.kind_of(value)?;
+                self.push_constant(kind, bits as u128, index);
+            }
+            Operand::WideConstant(_, bits) => {
+                let kind = self.kind_of(value)?;
+                self.push_constant(kind, bits, index);
+            }
+        }
+        Ok(())
+    }
+
+    /// Pushes a component of a constant, which is given by its bits. Only an uninitialized one isn't a scalar.
+    pub(crate) fn push_constant(&mut self, kind: Kind, bits: u128, index: u32) {
+        let Kind::Scalar(ty) = kind else {
+            match kind.components().0 {
+                ValType::V128 => self.code.v128(0),
+                _ => self.code.i64(0),
+            }
+            return;
+        };
+
+        match kind.components() {
+            (ValType::F32, _) => self.code.f32(bits as u32),
+            (ValType::F64, _) => self.code.f64(bits as u64),
+            (ValType::I64, _) => self.code.u64((bits >> (64 * index)) as u64),
+            _ => {
+                let low = bits as u32;
+                self.code.i32(match as_integer(ty) {
+                    Some(it) if it.is_signed && it.bits == 8 => low as u8 as i8 as i32,
+                    Some(it) if it.is_signed && it.bits == 16 => low as u16 as i16 as i32,
+                    _ => low as i32,
+                });
+            }
+        }
+    }
+
+    /// Pushes every component of a value, whose kind isn't `Memory`.
+    pub(crate) fn push(&mut self, value: Value) -> Result<(), Stop> {
+        let kind = self.kind_of(value)?;
+        if let Value::Memory(_, spot, align) = value {
+            return self.load(kind, spot, align);
+        }
+        for index in 0..kind.components().1 {
+            self.push_component(value, index)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn push_operand(&mut self, operand: Operand) -> Result<(), Stop> {
+        self.push(Value::Operand(operand))
+    }
+
+    /// Pushes what a parameter of this value's type takes.
+    pub(crate) fn push_argument(&mut self, operand: Operand) -> Result<(), Stop> {
+        let kind = self.kind_of(Value::Operand(operand))?;
+        if kind.is_in_memory() {
+            let spot = self.memory_of(operand)?;
+            self.push_address(spot);
+            return Ok(());
+        }
+        self.push_operand(operand)
+    }
+
+    /// Where an operand whose kind is `Memory` is. A constant is uninitialized, so any room will do.
+    pub(crate) fn memory_of(&mut self, operand: Operand) -> Result<Spot, Stop> {
+        match operand {
+            Operand::Copy(local) => self.spot_of(local),
+            _ => match self.kind_of(Value::Operand(operand))? {
+                Kind::Memory(size, align) => self.room(size, align),
+                _ => Err(Stop::Unsupported(String::from("an operand isn't in memory"))),
+            },
+        }
+    }
+
+    /// The operand, or where it is if that is in memory.
+    pub(crate) fn value_of(&mut self, operand: Operand) -> Result<Value, Stop> {
+        let kind = self.kind_of(Value::Operand(operand))?;
+        if let Kind::Memory(_, align) = kind {
+            return Ok(Value::Memory(kind, self.memory_of(operand)?, align as u32));
+        }
+        Ok(Value::Operand(operand))
+    }
+
+    /// Takes a value's components off the stack, into new temporaries.
+    pub(crate) fn pop_value(&mut self, kind: Kind) -> Value {
+        let (ty, count) = kind.components();
+        let first = self.temporaries(ty, count);
+        self.set_locals(first, count);
+        Value::Locals(kind, first)
+    }
+
+    fn set_locals(&mut self, first: u32, count: u32) {
+        for index in (0..count).rev() {
+            self.code.set(first + index);
+        }
+    }
+
+    /// Takes a local's new components off the stack.
+    pub(crate) fn pop(&mut self, local: Local) -> Result<(), Stop> {
+        let count = self.kind_of_local(local)?.components().1;
+        // One in memory has none, and stays where it is.
+        if count > 0 {
+            let first = self.locals_of(local)?;
+            self.set_locals(first, count);
+        }
+        Ok(())
+    }
+
+    // Leaving.
+
+    pub(crate) fn return_value(&mut self, operand: Operand) -> Result<(), Stop> {
+        if let (Some(base), Kind::Memory(size, align)) = (self.result_address, self.result) {
+            if let Operand::Copy(_) = operand {
+                let from = self.memory_of(operand)?;
+                self.copy(Spot { base, offset: 0 }, from, size, align as u32);
+            }
+        } else {
+            self.push_operand(operand)?;
+        }
+        self.code.hole(Hole::Leave);
+        self.code.op(op::RETURN);
+        Ok(())
+    }
+
+    /// Puts the instructions that make the frame before the others.
+    fn finish(mut self) -> Result<Compiled, String> {
+        let (mut start, mut leave) = (Code::new(), Code::new());
+        let size = self.frame.size.next_multiple_of(STACK_ALIGN);
+        if let Some(base) = self.frame.base
+            && size > 0
+        {
+            let is_aligned = self.frame.align == STACK_ALIGN;
+            let needed = if is_aligned {
+                size
+            } else {
+                size + self.frame.align
+            };
+            start.get_global(STACK_POINTER);
+            start.u32(STACK_BOTTOM);
+            start.op(op::I32_SUB);
+            start.u32(needed.min(i32::MAX as u64) as u32);
+            start.op(op::I32_LT_U);
+            start.op(op::IF);
+            start.op(EMPTY);
+            start.op(op::UNREACHABLE);
+            start.op(op::END);
+
+            if is_aligned {
+                leave.get(base);
+                leave.u32(size as u32);
+                leave.op(op::I32_ADD);
+                start.get_global(STACK_POINTER);
+            } else {
+                let before = self.lasting_local(ValType::I32);
+                leave.get(before);
+                start.get_global(STACK_POINTER);
+                start.tee(before);
+            }
+            leave.set_global(STACK_POINTER);
+
+            start.u32(size as u32);
+            start.op(op::I32_SUB);
+            if !is_aligned {
+                start.i32(-(self.frame.align as i32));
+                start.op(op::I32_AND);
+            }
+            start.tee(base);
+            start.set_global(STACK_POINTER);
+        }
+        start.append(&self.code);
+
+        Ok(Compiled {
+            locals: self.locals.split_off(self.parameter_count),
+            code: start,
+            leave: leave.bytes().to_vec(),
+            watched: self.watched,
+        })
+    }
+}
+
+/// The type of a block that takes and gives nothing.
+pub(crate) const EMPTY: u8 = 0x40;

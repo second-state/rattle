@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! A module's sections, and their bytes.
+
+use crate::code::{ValType, write_signed, write_unsigned};
+use crate::op;
+
+/// The type of a function, or of a block that gives several values.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Signature {
+    pub(crate) parameters: Vec<ValType>,
+    pub(crate) results: Vec<ValType>,
+}
+
+pub(crate) struct Import {
+    pub(crate) module: String,
+    pub(crate) name: String,
+    pub(crate) signature: u32,
+}
+
+pub(crate) struct Defined {
+    pub(crate) name: String,
+    pub(crate) signature: u32,
+    /// Those after the parameters.
+    pub(crate) locals: Vec<ValType>,
+    /// The instructions, without the last `end`.
+    pub(crate) code: Vec<u8>,
+}
+
+/// Bytes that memory has at the start.
+pub(crate) struct Segment {
+    pub(crate) address: u32,
+    pub(crate) bytes: Vec<u8>,
+}
+
+/// Functions are numbered from 0, the imported ones first.
+pub(crate) struct Module {
+    pub(crate) signatures: Vec<Signature>,
+    pub(crate) imports: Vec<Import>,
+    pub(crate) functions: Vec<Defined>,
+    /// The functions that code can point to. A pointer is one more than the position here, so none is null.
+    pub(crate) pointed_to: Vec<u32>,
+    pub(crate) segments: Vec<Segment>,
+    /// In pages of 64 KiB.
+    pub(crate) least_memory: u32,
+    /// The first value of the only global.
+    pub(crate) stack_pointer: u32,
+    /// The function that the host calls.
+    pub(crate) start: u32,
+}
+
+/// How many bytes a page of memory has.
+pub(crate) const PAGE: u64 = 1 << 16;
+
+const MAGIC: [u8; 8] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+
+const CUSTOM_SECTION: u8 = 0;
+const TYPE_SECTION: u8 = 1;
+const IMPORT_SECTION: u8 = 2;
+const FUNCTION_SECTION: u8 = 3;
+const TABLE_SECTION: u8 = 4;
+const MEMORY_SECTION: u8 = 5;
+const GLOBAL_SECTION: u8 = 6;
+const EXPORT_SECTION: u8 = 7;
+const ELEMENT_SECTION: u8 = 9;
+const CODE_SECTION: u8 = 10;
+const DATA_SECTION: u8 = 11;
+
+const FUNCTION_TYPE: u8 = 0x60;
+const FUNCTION_REFERENCE: u8 = 0x70;
+const FUNCTION_NAMES: u8 = 1;
+
+const OF_A_FUNCTION: u8 = 0;
+const OF_A_MEMORY: u8 = 2;
+
+fn write_number(out: &mut Vec<u8>, number: usize) {
+    write_unsigned(out, number as u64);
+}
+
+fn write_text(out: &mut Vec<u8>, text: &str) {
+    write_number(out, text.len());
+    out.extend_from_slice(text.as_bytes());
+}
+
+fn write_types(out: &mut Vec<u8>, types: &[ValType]) {
+    write_number(out, types.len());
+    for ty in types {
+        out.push(ty.byte());
+    }
+}
+
+fn write_section(out: &mut Vec<u8>, id: u8, contents: &[u8]) {
+    out.push(id);
+    write_number(out, contents.len());
+    out.extend_from_slice(contents);
+}
+
+/// An `i32.const`, as the whole of a constant expression.
+fn write_address(out: &mut Vec<u8>, address: u32) {
+    out.push(op::I32_CONST);
+    write_signed(out, address as i32 as i64);
+    out.push(op::END);
+}
+
+impl Module {
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&MAGIC);
+        write_section(&mut out, TYPE_SECTION, &self.types());
+        write_section(&mut out, IMPORT_SECTION, &self.imported());
+        write_section(&mut out, FUNCTION_SECTION, &self.declared());
+        write_section(&mut out, TABLE_SECTION, &self.table());
+        write_section(&mut out, MEMORY_SECTION, &self.memory());
+        write_section(&mut out, GLOBAL_SECTION, &self.globals());
+        write_section(&mut out, EXPORT_SECTION, &self.exports());
+        if !self.pointed_to.is_empty() {
+            write_section(&mut out, ELEMENT_SECTION, &self.elements());
+        }
+        write_section(&mut out, CODE_SECTION, &self.bodies());
+        if !self.segments.is_empty() {
+            write_section(&mut out, DATA_SECTION, &self.data());
+        }
+        write_section(&mut out, CUSTOM_SECTION, &self.names());
+        out
+    }
+
+    fn types(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_number(&mut out, self.signatures.len());
+        for signature in &self.signatures {
+            out.push(FUNCTION_TYPE);
+            write_types(&mut out, &signature.parameters);
+            write_types(&mut out, &signature.results);
+        }
+        out
+    }
+
+    fn imported(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_number(&mut out, self.imports.len());
+        for import in &self.imports {
+            write_text(&mut out, &import.module);
+            write_text(&mut out, &import.name);
+            out.push(OF_A_FUNCTION);
+            write_unsigned(&mut out, import.signature as u64);
+        }
+        out
+    }
+
+    fn declared(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_number(&mut out, self.functions.len());
+        for function in &self.functions {
+            write_unsigned(&mut out, function.signature as u64);
+        }
+        out
+    }
+
+    /// The first entry stays empty, so calling a null pointer traps.
+    fn table(&self) -> Vec<u8> {
+        let mut out = vec![1, FUNCTION_REFERENCE, 1];
+        let size = self.pointed_to.len() + 1;
+        write_number(&mut out, size);
+        write_number(&mut out, size);
+        out
+    }
+
+    fn memory(&self) -> Vec<u8> {
+        let mut out = vec![1, 0];
+        write_unsigned(&mut out, self.least_memory as u64);
+        out
+    }
+
+    fn globals(&self) -> Vec<u8> {
+        let mut out = vec![1, ValType::I32.byte(), 1];
+        write_address(&mut out, self.stack_pointer);
+        out
+    }
+
+    fn exports(&self) -> Vec<u8> {
+        let mut out = vec![2];
+        write_text(&mut out, "memory");
+        out.push(OF_A_MEMORY);
+        out.push(0);
+        write_text(&mut out, "_start");
+        out.push(OF_A_FUNCTION);
+        write_unsigned(&mut out, self.start as u64);
+        out
+    }
+
+    fn elements(&self) -> Vec<u8> {
+        let mut out = vec![1, 0];
+        write_address(&mut out, 1);
+        write_number(&mut out, self.pointed_to.len());
+        for function in &self.pointed_to {
+            write_unsigned(&mut out, *function as u64);
+        }
+        out
+    }
+
+    fn bodies(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_number(&mut out, self.functions.len());
+        for function in &self.functions {
+            let mut body = Vec::new();
+            write_locals(&mut body, &function.locals);
+            write_number(&mut out, body.len() + function.code.len() + 1);
+            out.append(&mut body);
+            out.extend_from_slice(&function.code);
+            out.push(op::END);
+        }
+        out
+    }
+
+    fn data(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_number(&mut out, self.segments.len());
+        for segment in &self.segments {
+            out.push(0);
+            write_address(&mut out, segment.address);
+            write_number(&mut out, segment.bytes.len());
+            out.extend_from_slice(&segment.bytes);
+        }
+        out
+    }
+
+    /// The names that a host shows for its functions.
+    fn names(&self) -> Vec<u8> {
+        let mut all = Vec::new();
+        write_number(&mut all, self.imports.len() + self.functions.len());
+        let imported = self.imports.iter().map(|it| &it.name);
+        let defined = self.functions.iter().map(|it| &it.name);
+        for (number, name) in imported.chain(defined).enumerate() {
+            write_number(&mut all, number);
+            write_text(&mut all, name);
+        }
+
+        let mut out = Vec::new();
+        write_text(&mut out, "name");
+        write_section(&mut out, FUNCTION_NAMES, &all);
+        out
+    }
+}
+
+/// Each run of one type is written once.
+fn write_locals(out: &mut Vec<u8>, locals: &[ValType]) {
+    let mut runs: Vec<(usize, ValType)> = Vec::new();
+    for ty in locals {
+        match runs.last_mut() {
+            Some((count, last)) if last == ty => *count += 1,
+            _ => runs.push((1, *ty)),
+        }
+    }
+
+    write_number(out, runs.len());
+    for (count, ty) in runs {
+        write_number(out, count);
+        out.push(ty.byte());
+    }
+}

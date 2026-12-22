@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! What memory holds before the program starts.
+
+use crate::module::Segment;
+use std::collections::BTreeMap;
+
+/// Zeros in a row that are worth leaving out.
+const LEAST_GAP: usize = 64;
+
+const PAGE_BYTES: usize = 4096;
+
+/// How far memory goes. The runtime doesn't use WebAssembly's last page, and nor do statics.
+const MOST_BYTES: u64 = 0xffff_0000;
+
+/// Statics and tables, in the order in which they were asked for.
+pub(crate) struct Data {
+    end: u64,
+    /// Those of memory's pages that have more than zeros, by their numbers.
+    pages: BTreeMap<usize, Vec<u8>>,
+}
+
+fn is_zeros(bytes: &[u8]) -> bool {
+    bytes.iter().all(|it| *it == 0)
+}
+
+impl Data {
+    pub(crate) fn new(start: u32) -> Data {
+        Data {
+            end: start as u64,
+            pages: BTreeMap::new(),
+        }
+    }
+
+    /// Gives zeros, or nothing if memory has too little room. An alignment is a power of two.
+    pub(crate) fn reserve(&mut self, size: u64, align: u64) -> Option<u32> {
+        let address = self.end.checked_next_multiple_of(align.max(1))?;
+        let new_end = address.checked_add(size)?;
+        if new_end > MOST_BYTES {
+            return None;
+        }
+        self.end = new_end;
+        Some(address as u32)
+    }
+
+    pub(crate) fn write(&mut self, address: u32, bytes: &[u8]) {
+        let mut done = 0;
+        while done < bytes.len() {
+            let at = address as usize + done;
+            let (page, from) = (at / PAGE_BYTES, at % PAGE_BYTES);
+            let count = (PAGE_BYTES - from).min(bytes.len() - done);
+            let part = &bytes[done..done + count];
+            done += count;
+            if !self.pages.contains_key(&page) {
+                if is_zeros(part) {
+                    continue;
+                }
+                self.pages.insert(page, vec![0; PAGE_BYTES]);
+            }
+            if let Some(own) = self.pages.get_mut(&page) {
+                own[from..from + count].copy_from_slice(part);
+            }
+        }
+    }
+
+    /// Writes a number's low bytes, from the lowest.
+    pub(crate) fn write_number(&mut self, address: u32, number: u128, size: u64) {
+        self.write(address, &number.to_le_bytes()[..size as usize]);
+    }
+
+    fn read(&self, address: u32, size: usize) -> Vec<u8> {
+        let mut bytes = vec![0; size];
+        let mut done = 0;
+        while done < size {
+            let at = address as usize + done;
+            let (page, from) = (at / PAGE_BYTES, at % PAGE_BYTES);
+            let count = (PAGE_BYTES - from).min(size - done);
+            if let Some(own) = self.pages.get(&page) {
+                bytes[done..done + count].copy_from_slice(&own[from..from + count]);
+            }
+            done += count;
+        }
+        bytes
+    }
+
+    /// Writes an array whose first element is there already. The others are the same.
+    pub(crate) fn repeat(&mut self, address: u32, size: u64, count: u64) {
+        let first = self.read(address, size as usize);
+        if is_zeros(&first) {
+            return;
+        }
+        let at_once = (PAGE_BYTES / first.len()).max(1) as u64;
+        let mut several = Vec::new();
+        for _ in 0..at_once.min(count) {
+            several.extend_from_slice(&first);
+        }
+        let mut done = 0;
+        while done < count {
+            let now = at_once.min(count - done);
+            let bytes = &several[..(now * size) as usize];
+            self.write(address + (done * size) as u32, bytes);
+            done += now;
+        }
+    }
+
+    pub(crate) fn end(&self) -> u32 {
+        self.end as u32
+    }
+
+    /// The parts that aren't zeros.
+    pub(crate) fn segments(&self) -> Vec<Segment> {
+        let mut segments: Vec<Segment> = Vec::new();
+        for (page, own) in &self.pages {
+            let mut at = 0;
+            while let Some(skipped) = own[at..].iter().position(|it| *it != 0) {
+                let from = at + skipped;
+                let length = own[from..].iter().position(|it| *it == 0);
+                at = length.map_or(PAGE_BYTES, |it| from + it);
+
+                // It goes on with the last one, unless the gap is long.
+                let address = page * PAGE_BYTES + from;
+                if let Some(last) = segments.last_mut() {
+                    let end = last.address as usize + last.bytes.len();
+                    if address - end < LEAST_GAP {
+                        last.bytes.resize(last.bytes.len() + (address - end), 0);
+                        last.bytes.extend_from_slice(&own[from..at]);
+                        continue;
+                    }
+                }
+                segments.push(Segment {
+                    address: address as u32,
+                    bytes: own[from..at].to_vec(),
+                });
+            }
+        }
+        segments
+    }
+}

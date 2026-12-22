@@ -1,0 +1,402 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Calls, and code that depends on a table that it is given.
+//!
+//! The compiler sees the whole program, so it knows every witness that a table can stand for. Code that
+//! needs more than a table has is compiled once for each of them, and picks one by the table's number.
+
+use crate::code::Hole;
+use crate::function::{EMPTY, Emitter, Spot, Value};
+use crate::generator::{Host, Stop, as_message, method_offset, unsupported};
+use crate::kind::Kind;
+use crate::op;
+use base::ItemId;
+use layout::{Concrete, Environment, View};
+use mir::{
+    Body, Declaration, FunctionRef, GenericArg, Generics, ImplConstant, List, Local, Operand, Term,
+    Ty,
+};
+
+/// How often a body may be compiled, for all that the opened `dyn`s around it can hold.
+const MOST_COPIES: usize = 1 << 12;
+
+impl<'g, 'a> Emitter<'g, 'a> {
+    /// What the arguments of a generic item are. Those are never from a table.
+    fn known_arguments(&self, arguments: List<'_, GenericArg>) -> Result<Vec<Concrete>, Stop> {
+        let mut known = Vec::new();
+        for argument in arguments {
+            let GenericArg::Known(term) = argument else {
+                return unsupported("a generic argument from a table");
+            };
+            known.push(self.environment.lookup(term)?);
+        }
+        Ok(known)
+    }
+
+    pub(crate) fn instance_of(
+        &mut self,
+        id: ItemId,
+        arguments: List<'_, GenericArg>,
+    ) -> Result<u32, Stop> {
+        let known = self.known_arguments(arguments)?;
+        self.shared.instance(id, known)
+    }
+
+    fn method_of(
+        &mut self,
+        witness: Concrete,
+        trait_id: ItemId,
+        index: u32,
+        arguments: List<'_, GenericArg>,
+    ) -> Result<u32, Stop> {
+        let (id, mut own) = self.shared.types.method(witness, trait_id, index)?;
+        own.extend_from_slice(&self.known_arguments(arguments)?);
+        self.shared.instance(id, own)
+    }
+
+    /// Pushes a function's number in WebAssembly's table.
+    pub(crate) fn push_function(&mut self, function: &FunctionRef<'_>) -> Result<(), Stop> {
+        match function {
+            FunctionRef::Function(id, arguments) => {
+                let instance = self.instance_of(*id, arguments.clone())?;
+                let pointer = self.shared.pointer_to(instance);
+                self.code.u32(pointer);
+            }
+            FunctionRef::Method(GenericArg::Known(term), trait_id, index, arguments) => {
+                let witness = self.environment.lookup(*term)?;
+                let instance = self.method_of(witness, *trait_id, *index, arguments.clone())?;
+                let pointer = self.shared.pointer_to(instance);
+                self.code.u32(pointer);
+            }
+            FunctionRef::Method(source, trait_id, index, arguments) => {
+                if arguments.len() > 0 {
+                    return unsupported("a pointer to a generic method of a `dyn`");
+                }
+                self.shared.use_method(*trait_id, *index);
+                self.push_table(*source)?;
+                self.code.access(op::I32_LOAD, 4, method_offset(*index));
+            }
+            FunctionRef::Indirect(source) | FunctionRef::IndirectC(source) => {
+                self.push_operand(*source)?;
+                self.code.op(op::I32_WRAP_I64);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn call(
+        &mut self,
+        target: Local,
+        function: &FunctionRef<'_>,
+        operands: &[Operand],
+    ) -> Result<(), Stop> {
+        match function {
+            FunctionRef::Function(id, arguments) => {
+                if self.shared.program.function(*id).is_none() {
+                    return self.call_host(target, *id, operands);
+                }
+                let instance = self.instance_of(*id, arguments.clone())?;
+                self.call_instance(target, instance, operands)
+            }
+            FunctionRef::Method(GenericArg::Known(term), trait_id, index, arguments) => {
+                let witness = self.environment.lookup(*term)?;
+                let instance = self.method_of(witness, *trait_id, *index, arguments.clone())?;
+                self.call_instance(target, instance, operands)
+            }
+            FunctionRef::Method(source, trait_id, index, arguments) if arguments.len() > 0 => {
+                self.push_table(*source)?;
+                self.for_each_witness(*trait_id, |it, witness| {
+                    it.or_abort(|it| {
+                        let instance = it.method_of(witness, *trait_id, *index, arguments.clone())?;
+                        it.call_instance(target, instance, operands)
+                    })
+                })
+            }
+            _ => {
+                let kinds = self.kinds_of_all(operands)?;
+                let result = self.kind_of_local(target)?;
+                let signature = self.shared.signature_of(&kinds, result);
+                self.push_arguments(target, operands)?;
+                self.push_function(function)?;
+                self.code.call_indirect(signature);
+                self.pop(target)
+            }
+        }
+    }
+
+    fn kinds_of_all(&mut self, operands: &[Operand]) -> Result<Vec<Kind>, Stop> {
+        let mut kinds = Vec::new();
+        for operand in operands {
+            kinds.push(self.kind_of(Value::Operand(*operand))?);
+        }
+        Ok(kinds)
+    }
+
+    /// Pushes what the parameters take, after where a result in memory goes.
+    fn push_arguments(&mut self, target: Local, operands: &[Operand]) -> Result<(), Stop> {
+        if let Kind::Memory(..) = self.kind_of_local(target)? {
+            let to = self.spot_of(target)?;
+            self.push_address(to);
+        }
+        for operand in operands {
+            self.push_argument(*operand)?;
+        }
+        Ok(())
+    }
+
+    fn call_instance(
+        &mut self,
+        target: Local,
+        instance: u32,
+        operands: &[Operand],
+    ) -> Result<(), Stop> {
+        let given = self.kinds_of_all(operands)?;
+        if self.shared.kinds_of_instance(instance) != (given, self.kind_of_local(target)?) {
+            // A `dyn` can say what a type of its trait's is. No witness where that is another gets here.
+            return if self.is_for_one_witness() {
+                Err(Stop::Abort)
+            } else {
+                unsupported("a call that doesn't fit what it calls")
+            };
+        }
+        self.push_arguments(target, operands)?;
+        self.code.call(Hole::Defined(instance));
+        self.pop(target)
+    }
+
+    /// Calls a function of the host's, which the runtime only declares.
+    fn call_host(&mut self, target: Local, id: ItemId, operands: &[Operand]) -> Result<(), Stop> {
+        let kinds = self.kinds_of_all(operands)?;
+        let result = self.kind_of_local(target)?;
+        let signature = self.shared.signature_of(&kinds, result);
+        let host = self.shared.host(id, signature)?;
+        self.push_arguments(target, operands)?;
+        match host {
+            Host::MemorySize => self.code.memory_size(),
+            Host::MemoryGrow => self.code.grow_memory(),
+            Host::Number(number) => self.code.u64(number as u64),
+            Host::Imported(number) => self.code.call(Hole::Imported(number)),
+        }
+        self.pop(target)
+    }
+
+    // Tables.
+
+    /// Emits code for each witness that the table on the stack may stand for, and runs the right one.
+    fn for_each_witness<E>(
+        &mut self,
+        trait_id: ItemId,
+        emit: impl Fn(&mut Emitter<'g, 'a>, Concrete) -> Result<(), E>,
+    ) -> Result<(), E> {
+        // What the code for one of them gives a local isn't what the others give it.
+        let outer_start = std::mem::replace(&mut self.scope_start, self.variables.len());
+        let done = self.tell_apart(trait_id, emit);
+        self.scope_start = outer_start;
+        done
+    }
+
+    /// Whether this code only runs for one of several witnesses.
+    fn is_for_one_witness(&self) -> bool {
+        self.scope_start > 0
+    }
+
+    fn tell_apart<E>(
+        &mut self,
+        trait_id: ItemId,
+        emit: impl Fn(&mut Emitter<'g, 'a>, Concrete) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let witnesses = self.shared.witnesses_of(trait_id);
+        self.watch(trait_id, witnesses.len());
+        if witnesses.len() <= 1 {
+            self.code.op(op::DROP);
+            return match witnesses.first() {
+                Some(witness) => emit(self, *witness),
+                None => {
+                    // Nothing makes such a table, so nothing gets here.
+                    self.code.op(op::UNREACHABLE);
+                    Ok(())
+                }
+            };
+        }
+
+        self.code.access(op::I32_LOAD, 4, 0);
+        let number = self.temporary(crate::code::ValType::I32);
+        self.code.set(number);
+        let count = witnesses.len() as u32;
+        self.open(op::BLOCK);
+        let end = self.depth;
+        for _ in 0..count {
+            self.open(op::BLOCK);
+        }
+        self.code.get(number);
+        self.code.op(op::BR_TABLE);
+        self.code.number(count - 1);
+        for index in 0..count {
+            self.code.number(index);
+        }
+        for witness in witnesses {
+            self.close();
+            emit(self, witness)?;
+            self.code.branch(op::BR, self.depth - end);
+        }
+        self.close();
+        Ok(())
+    }
+
+    /// Has the code compiled again if the trait gets more witnesses than it had here.
+    fn watch(&mut self, trait_id: ItemId, count: usize) {
+        for it in &mut self.watched {
+            if it.0 == trait_id {
+                it.1 = it.1.min(count);
+                return;
+            }
+        }
+        self.watched.push((trait_id, count));
+    }
+
+    pub(crate) fn open(&mut self, opcode: u8) {
+        self.code.op(opcode);
+        self.code.op(EMPTY);
+        self.depth += 1;
+    }
+
+    pub(crate) fn close(&mut self) {
+        self.code.op(op::END);
+        self.depth -= 1;
+    }
+
+    /// Runs a body with one more generic argument, more terms and more variables.
+    pub(crate) fn with_witness(
+        &mut self,
+        table: Operand,
+        trait_id: ItemId,
+        terms: &List<'_, Term<'_>>,
+        variables: &List<'_, Ty>,
+        body: &Body<'_>,
+    ) -> Result<(), String> {
+        let outer_copies = self.copies;
+        self.copies *= self.shared.witnesses_of(trait_id).len().max(1);
+        if self.copies > MOST_COPIES {
+            return as_message(unsupported("this many opened `dyn`s inside each other"));
+        }
+        as_message(self.push_table(GenericArg::FromTable(table)))?;
+        let done = self.for_each_witness(trait_id, |it, witness| {
+            it.specialized(witness, terms, variables, body)
+        });
+        self.copies = outer_copies;
+        done
+    }
+
+    fn specialized(
+        &mut self,
+        witness: Concrete,
+        terms: &List<'_, Term<'_>>,
+        variables: &List<'_, Ty>,
+        body: &Body<'_>,
+    ) -> Result<(), String> {
+        let opened = match self.opened(witness, terms) {
+            Ok(environment) => environment,
+            Err(stop) => return self.abort(stop),
+        };
+        let count = self.variables.len();
+        let outer = std::mem::replace(&mut self.environment, opened);
+        let done = match self.add_variables(variables) {
+            Ok(()) => self.body(body.clone()),
+            Err(stop) => self.abort(stop),
+        };
+        self.environment = outer;
+        self.variables.truncate(count);
+        done
+    }
+
+    /// The values of the terms that are known so far, of the witness, and of the new terms.
+    fn opened(
+        &mut self,
+        witness: Concrete,
+        terms: &List<'_, Term<'_>>,
+    ) -> Result<Environment, Stop> {
+        let mut arguments = Vec::new();
+        for index in 0..self.environment.len() {
+            arguments.push(self.environment.lookup(index)?);
+        }
+        arguments.push(witness);
+        let generics = Generics {
+            parameter_count: arguments.len() as u32,
+            terms: terms.clone(),
+        };
+        self.shared.instantiate(&generics, &arguments)
+    }
+
+    fn add_variables(&mut self, variables: &List<'_, Ty>) -> Result<(), Stop> {
+        for ty in variables.clone() {
+            self.add_variable(ty)?;
+        }
+        Ok(())
+    }
+
+    // Constants of impls.
+
+    pub(crate) fn read_constant(
+        &mut self,
+        target: Local,
+        source: GenericArg,
+        trait_id: ItemId,
+        index: u32,
+    ) -> Result<(), Stop> {
+        if let GenericArg::Known(term) = source {
+            let witness = self.environment.lookup(term)?;
+            return self.read_constant_of(target, witness, trait_id, index);
+        }
+        self.push_table(source)?;
+        self.for_each_witness(trait_id, |it, witness| {
+            it.or_abort(|it| it.read_constant_of(target, witness, trait_id, index))
+        })
+    }
+
+    fn read_constant_of(
+        &mut self,
+        target: Local,
+        witness: Concrete,
+        trait_id: ItemId,
+        index: u32,
+    ) -> Result<(), Stop> {
+        let (mut witness, mut trait_id, mut index) = (witness, trait_id, index);
+        loop {
+            match self.constant_in(witness, trait_id, index)? {
+                ImplConstant::InStatic(id) => {
+                    let address = self.shared.static_address(id)?;
+                    let kind = self.kind_of_local(target)?;
+                    return self.put(target, Value::Memory(kind, Spot::at(address), 1));
+                }
+                ImplConstant::Forwarded(parameter, inner_trait, inner_index) => {
+                    witness = self.shared.types.argument(witness, parameter)?;
+                    trait_id = inner_trait;
+                    index = inner_index;
+                }
+                ImplConstant::ConstParameter(parameter) => {
+                    let argument = self.shared.types.argument(witness, parameter)?;
+                    let View::Const(number) = self.shared.types.view(argument) else {
+                        return unsupported("a constant that isn't a number");
+                    };
+                    return self.constant(target, number);
+                }
+            }
+        }
+    }
+
+    fn constant_in(
+        &self,
+        witness: Concrete,
+        trait_id: ItemId,
+        index: u32,
+    ) -> Result<ImplConstant, Stop> {
+        if let View::Witness(id) = self.shared.types.view(witness)
+            && let Some(Declaration::Impl(found)) = self.shared.types.declaration(id)
+            && found.trait_id == trait_id
+            && let Some(constant) = found.constants.clone().nth(index as usize)
+        {
+            return Ok(constant);
+        }
+        unsupported("a constant that its impl lacks")
+    }
+}

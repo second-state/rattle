@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0
+
+load("//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "wasm",
+    const_eval = True,
+    proved = False,
+    deps = [
+        "//compiler/backend/abi/layout",
+        "//compiler/backend/codegen",
+        "//compiler/base",
+        "//compiler/limits",
+        "//compiler/mir",
+        "//library/std",
+    ],
+)

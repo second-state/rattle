@@ -1,0 +1,1513 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Operators on scalars. Each pushes its result.
+//!
+//! An integer of at most 32 bits is *short*, one of 64 is *long*, and one of 128 is *double*. A `Strict`
+//! operator that overflows has no meaning, and this wraps there.
+
+use crate::code::ValType;
+use crate::function::{Emitter, Value};
+use crate::generator::{Stop, unsupported};
+use crate::kind::{Integer, Kind, as_float, as_integer};
+use crate::op;
+use mir::{BinaryOp, Format, IntTy, Mode, Operand, Rounding, Ty, UnaryOp, WideOp};
+
+/// The runtime's modules for what no instruction does.
+pub(crate) const ARITHMETIC: &str = "arithmetic";
+pub(crate) const FLOATS: &str = "floats";
+
+const CANONICAL_NAN_32: u32 = 0x7fc0_0000;
+const CANONICAL_NAN_64: u64 = 0x7ff8_0000_0000_0000;
+
+/// The largest value below one half.
+const BELOW_HALF_32: u32 = 0x3eff_ffff;
+const BELOW_HALF_64: u64 = 0x3fdf_ffff_ffff_ffff;
+
+fn least(ty: Integer) -> i64 {
+    if ty.is_signed {
+        -(1i64 << (ty.bits - 1))
+    } else {
+        0
+    }
+}
+
+/// For at most 32 bits.
+fn most(ty: Integer) -> i64 {
+    let bits = if ty.is_signed { ty.bits - 1 } else { ty.bits };
+    (1i64 << bits) - 1
+}
+
+fn mode_of(op: BinaryOp) -> Mode {
+    match op {
+        BinaryOp::Add(mode) | BinaryOp::Sub(mode) | BinaryOp::Mul(mode) | BinaryOp::Div(mode) =>
+            mode,
+        _ => Mode::Strict,
+    }
+}
+
+/// The comparisons, in the order `eq ne lt gt le ge` that WebAssembly's opcodes have.
+fn comparison(op: BinaryOp) -> Option<u8> {
+    match op {
+        BinaryOp::Eq => Some(0),
+        BinaryOp::Ne => Some(1),
+        BinaryOp::Lt => Some(2),
+        BinaryOp::Gt => Some(3),
+        BinaryOp::Le => Some(4),
+        BinaryOp::Ge => Some(5),
+        _ => None,
+    }
+}
+
+/// On integers, each but the first two has a signed form and then an unsigned one.
+fn comparing(start: u8, number: u8, is_signed: bool) -> u8 {
+    if number < 2 {
+        start + number
+    } else {
+        start + number * 2 - 2 + !is_signed as u8
+    }
+}
+
+impl<'g, 'a> Emitter<'g, 'a> {
+    /// Cuts an `i32` down to what the type has.
+    pub(crate) fn narrow(&mut self, ty: Integer) {
+        match (ty.bits, ty.is_signed) {
+            (8, true) => self.code.op(op::I32_EXTEND8_S),
+            (16, true) => self.code.op(op::I32_EXTEND16_S),
+            (8 | 16, false) => {
+                self.code.i32(most(ty) as i32);
+                self.code.op(op::I32_AND);
+            }
+            _ => {}
+        }
+    }
+
+    /// Turns a short integer into an `i64` of the same value.
+    pub(crate) fn lengthen(&mut self, is_signed: bool) {
+        self.code.op(if is_signed {
+            op::I64_EXTEND_I32_S
+        } else {
+            op::I64_EXTEND_I32_U
+        });
+    }
+
+    /// Pushes a short integer's bits, with zeros above them.
+    fn push_unsigned(&mut self, ty: Integer, a: Value) -> Result<(), Stop> {
+        self.push(a)?;
+        if ty.is_signed {
+            self.narrow(Integer {
+                bits: ty.bits,
+                is_signed: false,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn push_half(&mut self, a: Value, index: u32) -> Result<(), Stop> {
+        self.push_component(a, index)
+    }
+
+    /// Calls a function of the runtime's. Its arguments have to be on the stack.
+    pub(crate) fn call_runtime(&mut self, module: &str, name: &str) -> Result<(), Stop> {
+        let instance = self.shared.runtime(module, name)?;
+        self.code.call(crate::code::Hole::Defined(instance));
+        Ok(())
+    }
+
+    fn call_arithmetic(&mut self, name: &str) -> Result<(), Stop> {
+        self.call_runtime(ARITHMETIC, name)
+    }
+
+    /// Pushes a shift's amount, of any integer type, as an `i32`.
+    fn push_amount(&mut self, amount: Value) -> Result<(), Stop> {
+        self.push_component(amount, 0)?;
+        if self.kind_of(amount)?.components().0 == ValType::I64 {
+            self.code.op(op::I32_WRAP_I64);
+        }
+        Ok(())
+    }
+
+    fn push_long_amount(&mut self, amount: Value) -> Result<(), Stop> {
+        self.push_component(amount, 0)?;
+        if self.kind_of(amount)?.components().0 == ValType::I32 {
+            self.code.op(op::I64_EXTEND_I32_U);
+        }
+        Ok(())
+    }
+
+    // One operand.
+
+    pub(crate) fn unary(&mut self, op: UnaryOp, ty: Ty, a: Value) -> Result<(), Stop> {
+        let ty = self.scalar(ty)?;
+        if let Some(format) = as_float(ty) {
+            return self.float_unary(op, format, a);
+        }
+        if ty == Ty::Bool && op == UnaryOp::Not {
+            self.push(a)?;
+            self.code.op(op::I32_EQZ);
+            return Ok(());
+        }
+        match as_integer(ty) {
+            Some(integer) if integer.bits == 128 => self.double_unary(op, integer, ty, a),
+            Some(integer) if integer.bits == 64 => self.long_unary(op, a),
+            Some(integer) => self.short_unary(op, integer, a),
+            None => unsupported("this operator"),
+        }
+    }
+
+    fn short_unary(&mut self, op: UnaryOp, ty: Integer, a: Value) -> Result<(), Stop> {
+        match op {
+            UnaryOp::Neg => {
+                self.code.i32(0);
+                self.push(a)?;
+                self.code.op(op::I32_SUB);
+                self.narrow(ty);
+            }
+            UnaryOp::Not => {
+                self.push(a)?;
+                self.code.i32(-1);
+                self.code.op(op::I32_XOR);
+                self.narrow(ty);
+            }
+            UnaryOp::Abs(mode) => {
+                let sign = self.temporary(ValType::I32);
+                self.push(a)?;
+                self.code.i32(31);
+                self.code.op(op::I32_SHR_S);
+                self.code.set(sign);
+                self.push(a)?;
+                self.code.get(sign);
+                self.code.op(op::I32_XOR);
+                self.code.get(sign);
+                self.code.op(op::I32_SUB);
+                if mode == Mode::Saturating {
+                    // Only the least value's is too large, and as an unsigned number it is one more than the most.
+                    let result = self.temporary(ValType::I32);
+                    self.code.set(result);
+                    self.code.get(result);
+                    self.code.get(result);
+                    self.code.u32(1 << (ty.bits - 1));
+                    self.code.op(op::I32_EQ);
+                    self.code.op(op::I32_SUB);
+                } else {
+                    self.narrow(ty);
+                }
+            }
+            UnaryOp::LeadingZeros => {
+                self.push_unsigned(ty, a)?;
+                self.code.op(op::I32_CLZ);
+                if ty.bits < 32 {
+                    self.code.u32(32 - ty.bits);
+                    self.code.op(op::I32_SUB);
+                }
+            }
+            UnaryOp::TrailingZeros => {
+                self.push(a)?;
+                if ty.bits < 32 {
+                    self.code.u32(1 << ty.bits);
+                    self.code.op(op::I32_OR);
+                }
+                self.code.op(op::I32_CTZ);
+            }
+            UnaryOp::CountOnes => {
+                self.push_unsigned(ty, a)?;
+                self.code.op(op::I32_POPCNT);
+            }
+            UnaryOp::SwapBytes => {
+                self.push(a)?;
+                self.swap_short_bytes(ty.bits);
+                self.narrow(ty);
+            }
+            UnaryOp::ReverseBits => {
+                self.push_unsigned(ty, a)?;
+                self.code.op(op::I64_EXTEND_I32_U);
+                self.call_arithmetic("reverse_bits")?;
+                self.code.i64(64 - ty.bits as i64);
+                self.code.op(op::I64_SHR_U);
+                self.code.op(op::I32_WRAP_I64);
+                self.narrow(ty);
+            }
+            _ => return unsupported("this operator on an integer"),
+        }
+        Ok(())
+    }
+
+    /// Reverses the bytes of an `i32` on the stack, of which only these bits count. It may leave others.
+    fn swap_short_bytes(&mut self, bits: u32) {
+        if bits == 8 {
+            return;
+        }
+        let it = self.temporary(ValType::I32);
+        self.code.set(it);
+        if bits == 16 {
+            self.code.get(it);
+            self.code.i32(8);
+            self.code.op(op::I32_SHL);
+            self.code.get(it);
+            self.code.i32(8);
+            self.code.op(op::I32_SHR_U);
+            self.code.i32(0xff);
+            self.code.op(op::I32_AND);
+            self.code.op(op::I32_OR);
+            return;
+        }
+        self.code.get(it);
+        self.code.i32(8);
+        self.code.op(op::I32_ROTL);
+        self.code.i32(0x00ff_00ff);
+        self.code.op(op::I32_AND);
+        self.code.get(it);
+        self.code.i32(8);
+        self.code.op(op::I32_ROTR);
+        self.code.u32(0xff00_ff00);
+        self.code.op(op::I32_AND);
+        self.code.op(op::I32_OR);
+    }
+
+    /// Reverses the bytes of an `i64` on the stack.
+    fn swap_long_bytes(&mut self) {
+        let it = self.temporary(ValType::I64);
+        for (shift, mask) in [(8, 0x00ff_00ff_00ff_00ff), (16, 0x0000_ffff_0000_ffff)] {
+            self.code.set(it);
+            self.code.get(it);
+            self.code.i64(mask);
+            self.code.op(op::I64_AND);
+            self.code.i64(shift);
+            self.code.op(op::I64_SHL);
+            self.code.get(it);
+            self.code.i64(shift);
+            self.code.op(op::I64_SHR_U);
+            self.code.i64(mask);
+            self.code.op(op::I64_AND);
+            self.code.op(op::I64_OR);
+        }
+        self.code.i64(32);
+        self.code.op(op::I64_ROTL);
+    }
+
+    fn long_unary(&mut self, op: UnaryOp, a: Value) -> Result<(), Stop> {
+        match op {
+            UnaryOp::Neg => {
+                self.code.i64(0);
+                self.push(a)?;
+                self.code.op(op::I64_SUB);
+            }
+            UnaryOp::Not => {
+                self.push(a)?;
+                self.code.i64(-1);
+                self.code.op(op::I64_XOR);
+            }
+            UnaryOp::Abs(mode) => {
+                let sign = self.temporary(ValType::I64);
+                self.push(a)?;
+                self.code.i64(63);
+                self.code.op(op::I64_SHR_S);
+                self.code.set(sign);
+                self.push(a)?;
+                self.code.get(sign);
+                self.code.op(op::I64_XOR);
+                self.code.get(sign);
+                self.code.op(op::I64_SUB);
+                if mode == Mode::Saturating {
+                    let result = self.temporary(ValType::I64);
+                    self.code.set(result);
+                    self.code.get(result);
+                    self.code.get(result);
+                    self.code.i64(i64::MIN);
+                    self.code.op(op::I64_EQ);
+                    self.code.op(op::I64_EXTEND_I32_U);
+                    self.code.op(op::I64_SUB);
+                }
+            }
+            UnaryOp::LeadingZeros => {
+                self.push(a)?;
+                self.code.op(op::I64_CLZ);
+            }
+            UnaryOp::TrailingZeros => {
+                self.push(a)?;
+                self.code.op(op::I64_CTZ);
+            }
+            UnaryOp::CountOnes => {
+                self.push(a)?;
+                self.code.op(op::I64_POPCNT);
+            }
+            UnaryOp::SwapBytes => {
+                self.push(a)?;
+                self.swap_long_bytes();
+            }
+            UnaryOp::ReverseBits => {
+                self.push(a)?;
+                self.call_arithmetic("reverse_bits")?;
+            }
+            _ => return unsupported("this operator on an integer"),
+        }
+        Ok(())
+    }
+
+    fn double_unary(
+        &mut self,
+        op: UnaryOp,
+        integer: Integer,
+        ty: Ty,
+        a: Value,
+    ) -> Result<(), Stop> {
+        match op {
+            UnaryOp::Neg => {
+                let zero = Value::Operand(Operand::Constant(ty, 0));
+                self.double_binary(BinaryOp::Sub(Mode::Wrapping), integer, zero, a)?;
+            }
+            UnaryOp::Not => {
+                for index in 0..2 {
+                    self.push_half(a, index)?;
+                    self.code.i64(-1);
+                    self.code.op(op::I64_XOR);
+                }
+            }
+            UnaryOp::Abs(mode) => {
+                self.push(a)?;
+                self.call_arithmetic(if mode == Mode::Saturating {
+                    "saturating_absolute"
+                } else {
+                    "wrapping_absolute"
+                })?;
+            }
+            UnaryOp::LeadingZeros | UnaryOp::TrailingZeros => {
+                let (first, opcode) = match op {
+                    UnaryOp::LeadingZeros => (1, op::I64_CLZ),
+                    _ => (0, op::I64_CTZ),
+                };
+                self.push_half(a, 1 - first)?;
+                self.code.op(opcode);
+                self.code.i64(64);
+                self.code.op(op::I64_ADD);
+                self.push_half(a, first)?;
+                self.code.op(opcode);
+                self.push_half(a, first)?;
+                self.code.op(op::I64_EQZ);
+                self.code.op(op::SELECT);
+                self.code.i64(0);
+            }
+            UnaryOp::CountOnes => {
+                for index in 0..2 {
+                    self.push_half(a, index)?;
+                    self.code.op(op::I64_POPCNT);
+                }
+                self.code.op(op::I64_ADD);
+                self.code.i64(0);
+            }
+            UnaryOp::SwapBytes => {
+                for index in [1, 0] {
+                    self.push_half(a, index)?;
+                    self.swap_long_bytes();
+                }
+            }
+            UnaryOp::ReverseBits => {
+                for index in [1, 0] {
+                    self.push_half(a, index)?;
+                    self.call_arithmetic("reverse_bits")?;
+                }
+            }
+            _ => return unsupported("this operator on an integer"),
+        }
+        Ok(())
+    }
+
+    fn float_unary(&mut self, op: UnaryOp, format: Format, a: Value) -> Result<(), Stop> {
+        let is_single = format == Format::Binary32;
+        let pick = |single: u8, double: u8| if is_single { single } else { double };
+        match op {
+            UnaryOp::IsNan => {
+                self.push(a)?;
+                self.push(a)?;
+                self.code.op(pick(op::F32_NE, op::F64_NE));
+                return Ok(());
+            }
+            UnaryOp::Canonical => {
+                if is_single {
+                    self.code.f32(CANONICAL_NAN_32);
+                } else {
+                    self.code.f64(CANONICAL_NAN_64);
+                }
+                self.push(a)?;
+                self.push(a)?;
+                self.push(a)?;
+                self.code.op(pick(op::F32_NE, op::F64_NE));
+                self.code.op(op::SELECT);
+                return Ok(());
+            }
+            UnaryOp::ToWhole(_, Rounding::TiesAway) => {
+                self.push(a)?;
+                if is_single {
+                    self.code.f32(BELOW_HALF_32);
+                } else {
+                    self.code.f64(BELOW_HALF_64);
+                }
+                self.push(a)?;
+                self.code.op(pick(op::F32_COPYSIGN, op::F64_COPYSIGN));
+                self.code.op(pick(op::F32_ADD, op::F64_ADD));
+                self.code.op(pick(op::F32_TRUNC, op::F64_TRUNC));
+                return Ok(());
+            }
+            _ => {}
+        }
+
+        self.push(a)?;
+        self.code.op(match op {
+            UnaryOp::Neg => pick(op::F32_NEG, op::F64_NEG),
+            UnaryOp::Abs(_) => pick(op::F32_ABS, op::F64_ABS),
+            UnaryOp::Sqrt(_) => pick(op::F32_SQRT, op::F64_SQRT),
+            UnaryOp::ToWhole(_, Rounding::TowardZero) => pick(op::F32_TRUNC, op::F64_TRUNC),
+            UnaryOp::ToWhole(_, Rounding::TowardNegative) => pick(op::F32_FLOOR, op::F64_FLOOR),
+            UnaryOp::ToWhole(_, Rounding::TowardPositive) => pick(op::F32_CEIL, op::F64_CEIL),
+            UnaryOp::ToWhole(_, Rounding::TiesEven) => pick(op::F32_NEAREST, op::F64_NEAREST),
+            _ => return unsupported("this operator on a float"),
+        });
+        Ok(())
+    }
+
+    // Two operands.
+
+    pub(crate) fn binary(&mut self, op: BinaryOp, ty: Ty, a: Value, b: Value) -> Result<(), Stop> {
+        let ty = self.scalar(ty)?;
+        if let Some(format) = as_float(ty) {
+            return self.float_binary(op, format, a, b);
+        }
+        match as_integer(ty) {
+            Some(integer) if integer.bits == 128 => self.double_binary(op, integer, a, b),
+            Some(integer) if integer.bits == 64 => self.long_binary(op, ty, integer, a, b),
+            Some(integer) => {
+                if ty == Ty::Bool && op == BinaryOp::BitNand {
+                    self.push(a)?;
+                    self.push(b)?;
+                    self.code.op(op::I32_AND);
+                    self.code.op(op::I32_EQZ);
+                    return Ok(());
+                }
+                self.short_binary(op, integer, a, b)
+            }
+            None => {
+                // The unit's only value equals itself.
+                let holds = matches!(op, BinaryOp::Eq | BinaryOp::Le | BinaryOp::Ge);
+                self.code.i32(holds as i32);
+                Ok(())
+            }
+        }
+    }
+
+    fn short_binary(&mut self, op: BinaryOp, ty: Integer, a: Value, b: Value) -> Result<(), Stop> {
+        if let Some(number) = comparison(op) {
+            self.push(a)?;
+            self.push(b)?;
+            self.code.op(comparing(op::I32_EQ, number, ty.is_signed));
+            return Ok(());
+        }
+        if mode_of(op) == Mode::Saturating {
+            return self.saturating_short(op, ty, a, b);
+        }
+
+        match op {
+            BinaryOp::Add(_) | BinaryOp::Sub(_) | BinaryOp::Mul(_) | BinaryOp::BitNand => {
+                self.push(a)?;
+                self.push(b)?;
+                match op {
+                    BinaryOp::Add(_) => self.code.op(op::I32_ADD),
+                    BinaryOp::Sub(_) => self.code.op(op::I32_SUB),
+                    BinaryOp::Mul(_) => self.code.op(op::I32_MUL),
+                    _ => {
+                        self.code.op(op::I32_AND);
+                        self.code.i32(-1);
+                        self.code.op(op::I32_XOR);
+                    }
+                }
+                self.narrow(ty);
+            }
+            BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => {
+                self.push(a)?;
+                self.push(b)?;
+                self.code.op(match op {
+                    BinaryOp::BitAnd => op::I32_AND,
+                    BinaryOp::BitOr => op::I32_OR,
+                    _ => op::I32_XOR,
+                });
+            }
+            BinaryOp::Div(mode) => {
+                if ty.is_signed && ty.bits == 32 && mode == Mode::Wrapping {
+                    // Dividing by -1 is the only case that overflows, and the instruction traps there.
+                    self.push(b)?;
+                    self.code.i32(-1);
+                    self.code.op(op::I32_EQ);
+                    self.code.op(op::IF);
+                    self.code.op(ValType::I32.byte());
+                    self.code.i32(0);
+                    self.push(a)?;
+                    self.code.op(op::I32_SUB);
+                    self.code.op(op::ELSE);
+                    self.push(a)?;
+                    self.push(b)?;
+                    self.code.op(op::I32_DIV_S);
+                    self.code.op(op::END);
+                    return Ok(());
+                }
+                self.push(a)?;
+                self.push(b)?;
+                self.code.op(if ty.is_signed {
+                    op::I32_DIV_S
+                } else {
+                    op::I32_DIV_U
+                });
+                self.narrow(ty);
+            }
+            BinaryOp::Rem(_) => {
+                self.push(a)?;
+                self.push(b)?;
+                self.code.op(if ty.is_signed {
+                    op::I32_REM_S
+                } else {
+                    op::I32_REM_U
+                });
+            }
+            BinaryOp::Min(_) | BinaryOp::Max(_) => {
+                self.push(b)?;
+                self.push(a)?;
+                self.push(b)?;
+                self.push(a)?;
+                let number = if matches!(op, BinaryOp::Min(_)) { 2 } else { 3 };
+                self.code.op(comparing(op::I32_EQ, number, ty.is_signed));
+                self.code.op(op::SELECT);
+            }
+            BinaryOp::Shl(_) | BinaryOp::Shr(_) => {
+                self.push(a)?;
+                self.push_amount(b)?;
+                if ty.bits < 32 {
+                    self.code.u32(ty.bits - 1);
+                    self.code.op(op::I32_AND);
+                }
+                if let BinaryOp::Shl(_) = op {
+                    self.code.op(op::I32_SHL);
+                    self.narrow(ty);
+                } else {
+                    self.code.op(if ty.is_signed {
+                        op::I32_SHR_S
+                    } else {
+                        op::I32_SHR_U
+                    });
+                }
+            }
+            BinaryOp::RotateLeft | BinaryOp::RotateRight => {
+                let is_left = op == BinaryOp::RotateLeft;
+                if ty.bits == 32 {
+                    self.push(a)?;
+                    self.push_amount(b)?;
+                    self.code
+                        .op(if is_left { op::I32_ROTL } else { op::I32_ROTR });
+                    return Ok(());
+                }
+                self.rotate_narrow(is_left, ty, a, b)?;
+            }
+            BinaryOp::ThreeWay => {
+                for number in [3, 2] {
+                    self.push(a)?;
+                    self.push(b)?;
+                    self.code.op(comparing(op::I32_EQ, number, ty.is_signed));
+                }
+                self.code.op(op::I32_SUB);
+            }
+            BinaryOp::BitDeposit | BinaryOp::BitExtract | BinaryOp::CarrylessMul => {
+                for operand in [a, b] {
+                    self.push_unsigned(ty, operand)?;
+                    self.code.op(op::I64_EXTEND_I32_U);
+                }
+                self.call_bits(op)?;
+                self.code.op(op::I32_WRAP_I64);
+                self.narrow(ty);
+            }
+            _ => return unsupported("this operator on integers"),
+        }
+        Ok(())
+    }
+
+    /// Calls the runtime for an operator that moves bits. The operands are `i64`s, and so is the result.
+    fn call_bits(&mut self, op: BinaryOp) -> Result<(), Stop> {
+        match op {
+            BinaryOp::BitDeposit => self.call_arithmetic("deposit_bits"),
+            BinaryOp::BitExtract => self.call_arithmetic("extract_bits"),
+            _ => {
+                self.call_arithmetic("carryless_multiply")?;
+                self.code.op(op::DROP);
+                Ok(())
+            }
+        }
+    }
+
+    /// Repeats the bits of 8 or 16, so that a shift finds the ones that a rotation brings in.
+    fn rotate_narrow(
+        &mut self,
+        is_left: bool,
+        ty: Integer,
+        a: Value,
+        b: Value,
+    ) -> Result<(), Stop> {
+        let it = self.temporary(ValType::I32);
+        self.push_unsigned(ty, a)?;
+        self.code.set(it);
+        self.code.get(it);
+        self.code.u32(ty.bits);
+        self.code.op(op::I32_SHL);
+        self.code.get(it);
+        self.code.op(op::I32_OR);
+        self.push_amount(b)?;
+        self.code.u32(ty.bits - 1);
+        self.code.op(op::I32_AND);
+        if is_left {
+            self.code.op(op::I32_SHL);
+            self.code.u32(ty.bits);
+        }
+        self.code.op(op::I32_SHR_U);
+        self.narrow(ty);
+        Ok(())
+    }
+
+    /// Computes in 64 bits, where a short result can't overflow, and stops at the ends of the range.
+    fn saturating_short(
+        &mut self,
+        op: BinaryOp,
+        ty: Integer,
+        a: Value,
+        b: Value,
+    ) -> Result<(), Stop> {
+        for operand in [a, b] {
+            self.push(operand)?;
+            self.lengthen(ty.is_signed);
+        }
+        self.code.op(match op {
+            BinaryOp::Add(_) => op::I64_ADD,
+            BinaryOp::Sub(_) => op::I64_SUB,
+            BinaryOp::Mul(_) => op::I64_MUL,
+            BinaryOp::Div(_) => op::I64_DIV_S,
+            _ => return unsupported("this operator with saturation"),
+        });
+        // Only a difference of unsigned numbers can be negative. A product may need all 64 bits.
+        let is_signed = ty.is_signed || matches!(op, BinaryOp::Sub(_));
+        self.clamp_long(ty, is_signed);
+        self.code.op(op::I32_WRAP_I64);
+        Ok(())
+    }
+
+    /// Stops an `i64` on the stack at the ends of a short type's range.
+    pub(crate) fn clamp_long(&mut self, to: Integer, is_signed: bool) {
+        let it = self.temporary(ValType::I64);
+        self.code.set(it);
+        self.code.i64(most(to));
+        self.code.get(it);
+        self.code.get(it);
+        self.code.i64(most(to));
+        self.code.op(if is_signed {
+            op::I64_GT_S
+        } else {
+            op::I64_GT_U
+        });
+        self.code.op(op::SELECT);
+        if is_signed {
+            self.code.set(it);
+            self.code.i64(least(to));
+            self.code.get(it);
+            self.code.get(it);
+            self.code.i64(least(to));
+            self.code.op(op::I64_LT_S);
+            self.code.op(op::SELECT);
+        }
+    }
+
+    fn long_binary(
+        &mut self,
+        op: BinaryOp,
+        own: Ty,
+        ty: Integer,
+        a: Value,
+        b: Value,
+    ) -> Result<(), Stop> {
+        if let Some(number) = comparison(op) {
+            self.push(a)?;
+            self.push(b)?;
+            self.code.op(comparing(op::I64_EQ, number, ty.is_signed));
+            return Ok(());
+        }
+        if mode_of(op) == Mode::Saturating {
+            return self.saturating_long(op, own, ty, a, b);
+        }
+
+        let opcode = match op {
+            BinaryOp::Add(_) => op::I64_ADD,
+            BinaryOp::Sub(_) => op::I64_SUB,
+            BinaryOp::Mul(_) => op::I64_MUL,
+            BinaryOp::BitAnd | BinaryOp::BitNand => op::I64_AND,
+            BinaryOp::BitOr => op::I64_OR,
+            BinaryOp::BitXor => op::I64_XOR,
+            BinaryOp::Div(_) if !ty.is_signed => op::I64_DIV_U,
+            BinaryOp::Div(Mode::Wrapping) => {
+                self.push(b)?;
+                self.code.i64(-1);
+                self.code.op(op::I64_EQ);
+                self.code.op(op::IF);
+                self.code.op(ValType::I64.byte());
+                self.code.i64(0);
+                self.push(a)?;
+                self.code.op(op::I64_SUB);
+                self.code.op(op::ELSE);
+                self.push(a)?;
+                self.push(b)?;
+                self.code.op(op::I64_DIV_S);
+                self.code.op(op::END);
+                return Ok(());
+            }
+            BinaryOp::Div(_) => op::I64_DIV_S,
+            BinaryOp::Rem(_) if ty.is_signed => op::I64_REM_S,
+            BinaryOp::Rem(_) => op::I64_REM_U,
+            BinaryOp::Shl(_) | BinaryOp::Shr(_) | BinaryOp::RotateLeft | BinaryOp::RotateRight => {
+                self.push(a)?;
+                self.push_long_amount(b)?;
+                self.code.op(match op {
+                    BinaryOp::Shl(_) => op::I64_SHL,
+                    BinaryOp::Shr(_) if ty.is_signed => op::I64_SHR_S,
+                    BinaryOp::Shr(_) => op::I64_SHR_U,
+                    BinaryOp::RotateLeft => op::I64_ROTL,
+                    _ => op::I64_ROTR,
+                });
+                return Ok(());
+            }
+            BinaryOp::Min(_) | BinaryOp::Max(_) => {
+                self.push(b)?;
+                self.push(a)?;
+                self.push(b)?;
+                self.push(a)?;
+                let number = if matches!(op, BinaryOp::Min(_)) { 2 } else { 3 };
+                self.code.op(comparing(op::I64_EQ, number, ty.is_signed));
+                self.code.op(op::SELECT);
+                return Ok(());
+            }
+            BinaryOp::ThreeWay => {
+                for number in [3, 2] {
+                    self.push(a)?;
+                    self.push(b)?;
+                    self.code.op(comparing(op::I64_EQ, number, ty.is_signed));
+                }
+                self.code.op(op::I32_SUB);
+                return Ok(());
+            }
+            BinaryOp::BitDeposit | BinaryOp::BitExtract | BinaryOp::CarrylessMul => {
+                self.push(a)?;
+                self.push(b)?;
+                return self.call_bits(op);
+            }
+            _ => return unsupported("this operator on integers"),
+        };
+        self.push(a)?;
+        self.push(b)?;
+        self.code.op(opcode);
+        if op == BinaryOp::BitNand {
+            self.code.i64(-1);
+            self.code.op(op::I64_XOR);
+        }
+        Ok(())
+    }
+
+    fn saturating_long(
+        &mut self,
+        op: BinaryOp,
+        own: Ty,
+        ty: Integer,
+        a: Value,
+        b: Value,
+    ) -> Result<(), Stop> {
+        let wide = match op {
+            BinaryOp::Add(_) => WideOp::OverflowingAdd,
+            BinaryOp::Sub(_) => WideOp::OverflowingSub,
+            BinaryOp::Mul(_) => WideOp::OverflowingMul,
+            BinaryOp::Div(_) if ty.is_signed => {
+                self.push(a)?;
+                self.push(b)?;
+                return self.call_arithmetic("saturating_divide");
+            }
+            BinaryOp::Div(_) => return self.long_binary(BinaryOp::Div(Mode::Strict), own, ty, a, b),
+            _ => return unsupported("this operator with saturation"),
+        };
+        let (result, overflows) = self.overflowing(wide, own, a, b, None)?;
+
+        // An overflow goes toward the end that has this sign.
+        match op {
+            _ if !ty.is_signed => {
+                self.code.i64(if matches!(op, BinaryOp::Sub(_)) {
+                    0
+                } else {
+                    -1
+                });
+            }
+            _ => {
+                self.push(a)?;
+                if let BinaryOp::Mul(_) = op {
+                    self.push(b)?;
+                    self.code.op(op::I64_XOR);
+                }
+                self.code.i64(63);
+                self.code.op(op::I64_SHR_S);
+                self.code.i64(i64::MAX);
+                self.code.op(op::I64_XOR);
+            }
+        }
+        self.push(result)?;
+        self.push(overflows)?;
+        self.code.op(op::SELECT);
+        Ok(())
+    }
+
+    pub(crate) fn double_binary(
+        &mut self,
+        op: BinaryOp,
+        ty: Integer,
+        a: Value,
+        b: Value,
+    ) -> Result<(), Stop> {
+        if comparison(op).is_some() {
+            return self.compare_doubles(op, ty.is_signed, a, b);
+        }
+        if mode_of(op) == Mode::Saturating {
+            self.push(a)?;
+            self.push(b)?;
+            return self.call_arithmetic(match (op, ty.is_signed) {
+                (BinaryOp::Add(_), false) => "saturating_add_unsigned",
+                (BinaryOp::Add(_), true) => "saturating_add_signed",
+                (BinaryOp::Sub(_), false) => "saturating_subtract_unsigned",
+                (BinaryOp::Sub(_), true) => "saturating_subtract_signed",
+                (BinaryOp::Mul(_), false) => "saturating_multiply_unsigned",
+                (BinaryOp::Mul(_), true) => "saturating_multiply_signed",
+                _ => return unsupported("this operator with saturation"),
+            });
+        }
+
+        match op {
+            BinaryOp::Add(_) => {
+                let low = self.temporary(ValType::I64);
+                self.push_half(a, 0)?;
+                self.push_half(b, 0)?;
+                self.code.op(op::I64_ADD);
+                self.code.tee(low);
+                self.push_half(a, 1)?;
+                self.push_half(b, 1)?;
+                self.code.op(op::I64_ADD);
+                self.code.get(low);
+                self.push_half(a, 0)?;
+                self.code.op(op::I64_LT_U);
+                self.code.op(op::I64_EXTEND_I32_U);
+                self.code.op(op::I64_ADD);
+            }
+            BinaryOp::Sub(_) => {
+                self.push_half(a, 0)?;
+                self.push_half(b, 0)?;
+                self.code.op(op::I64_SUB);
+                self.push_half(a, 1)?;
+                self.push_half(b, 1)?;
+                self.code.op(op::I64_SUB);
+                self.push_half(a, 0)?;
+                self.push_half(b, 0)?;
+                self.code.op(op::I64_LT_U);
+                self.code.op(op::I64_EXTEND_I32_U);
+                self.code.op(op::I64_SUB);
+            }
+            BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor | BinaryOp::BitNand => {
+                for index in 0..2 {
+                    self.push_half(a, index)?;
+                    self.push_half(b, index)?;
+                    self.code.op(match op {
+                        BinaryOp::BitOr => op::I64_OR,
+                        BinaryOp::BitXor => op::I64_XOR,
+                        _ => op::I64_AND,
+                    });
+                    if op == BinaryOp::BitNand {
+                        self.code.i64(-1);
+                        self.code.op(op::I64_XOR);
+                    }
+                }
+            }
+            BinaryOp::Shl(_) | BinaryOp::Shr(_) | BinaryOp::RotateLeft | BinaryOp::RotateRight => {
+                self.push(a)?;
+                self.push_amount(b)?;
+                self.call_arithmetic(match op {
+                    BinaryOp::Shl(_) => "shift_left",
+                    BinaryOp::Shr(_) if ty.is_signed => "shift_right_signed",
+                    BinaryOp::Shr(_) => "shift_right",
+                    BinaryOp::RotateLeft => "rotate_left",
+                    _ => "rotate_right",
+                })?;
+            }
+            BinaryOp::Min(_) | BinaryOp::Max(_) => {
+                let takes_second = self.temporary(ValType::I32);
+                let (less, more) = if matches!(op, BinaryOp::Min(_)) {
+                    (b, a)
+                } else {
+                    (a, b)
+                };
+                self.compare_doubles(BinaryOp::Lt, ty.is_signed, less, more)?;
+                self.code.set(takes_second);
+                for index in 0..2 {
+                    self.push_half(b, index)?;
+                    self.push_half(a, index)?;
+                    self.code.get(takes_second);
+                    self.code.op(op::SELECT);
+                }
+            }
+            BinaryOp::ThreeWay => {
+                self.compare_doubles(BinaryOp::Gt, ty.is_signed, a, b)?;
+                self.compare_doubles(BinaryOp::Lt, ty.is_signed, a, b)?;
+                self.code.op(op::I32_SUB);
+            }
+            BinaryOp::Mul(_) | BinaryOp::Div(_) | BinaryOp::Rem(_) => {
+                self.push(a)?;
+                self.push(b)?;
+                self.call_arithmetic(match op {
+                    BinaryOp::Mul(_) => "multiply",
+                    BinaryOp::Div(_) if ty.is_signed => "divide_signed",
+                    BinaryOp::Div(_) => "divide",
+                    _ if ty.is_signed => "remainder_signed",
+                    _ => "remainder",
+                })?;
+            }
+            _ => return unsupported("this operator on 128-bit integers"),
+        }
+        Ok(())
+    }
+
+    fn compare_doubles(
+        &mut self,
+        op: BinaryOp,
+        is_signed: bool,
+        a: Value,
+        b: Value,
+    ) -> Result<(), Stop> {
+        match op {
+            BinaryOp::Eq | BinaryOp::Ne => {
+                for index in 0..2 {
+                    self.push_half(a, index)?;
+                    self.push_half(b, index)?;
+                    self.code.op(op::I64_XOR);
+                }
+                self.code.op(op::I64_OR);
+                self.code.op(op::I64_EQZ);
+                if op == BinaryOp::Ne {
+                    self.code.op(op::I32_EQZ);
+                }
+            }
+            BinaryOp::Gt => self.compare_doubles(BinaryOp::Lt, is_signed, b, a)?,
+            BinaryOp::Le | BinaryOp::Ge => {
+                let (less, more) = if op == BinaryOp::Le { (b, a) } else { (a, b) };
+                self.compare_doubles(BinaryOp::Lt, is_signed, less, more)?;
+                self.code.op(op::I32_EQZ);
+            }
+            _ => {
+                self.push_half(a, 0)?;
+                self.push_half(b, 0)?;
+                self.code.op(op::I64_LT_U);
+                self.push_half(a, 1)?;
+                self.push_half(b, 1)?;
+                self.code.op(if is_signed {
+                    op::I64_LT_S
+                } else {
+                    op::I64_LT_U
+                });
+                self.push_half(a, 1)?;
+                self.push_half(b, 1)?;
+                self.code.op(op::I64_EQ);
+                self.code.op(op::SELECT);
+            }
+        }
+        Ok(())
+    }
+
+    fn float_binary(
+        &mut self,
+        op: BinaryOp,
+        format: Format,
+        a: Value,
+        b: Value,
+    ) -> Result<(), Stop> {
+        let is_single = format == Format::Binary32;
+        let pick = |single: u8, double: u8| if is_single { single } else { double };
+        if let BinaryOp::Min(_) | BinaryOp::Max(_) = op {
+            // The second if the first is a NaN, or if the second is nearer to the end that is wanted.
+            let (less, more) = if matches!(op, BinaryOp::Min(_)) {
+                (b, a)
+            } else {
+                (a, b)
+            };
+            self.push(b)?;
+            self.push(a)?;
+            self.push(a)?;
+            self.push(a)?;
+            self.code.op(pick(op::F32_NE, op::F64_NE));
+            self.push(less)?;
+            self.push(more)?;
+            self.code.op(pick(op::F32_LT, op::F64_LT));
+            self.code.op(op::I32_OR);
+            self.code.op(op::SELECT);
+            return Ok(());
+        }
+
+        self.push(a)?;
+        self.push(b)?;
+        if let Some(number) = comparison(op) {
+            self.code.op(pick(op::F32_EQ, op::F64_EQ) + number);
+            return Ok(());
+        }
+        self.code.op(match op {
+            BinaryOp::Add(_) => pick(op::F32_ADD, op::F64_ADD),
+            BinaryOp::Sub(_) => pick(op::F32_SUB, op::F64_SUB),
+            BinaryOp::Mul(_) => pick(op::F32_MUL, op::F64_MUL),
+            BinaryOp::Div(_) => pick(op::F32_DIV, op::F64_DIV),
+            BinaryOp::Minimum(_) => pick(op::F32_MIN, op::F64_MIN),
+            BinaryOp::Maximum(_) => pick(op::F32_MAX, op::F64_MAX),
+            BinaryOp::CopySign => pick(op::F32_COPYSIGN, op::F64_COPYSIGN),
+            BinaryOp::Rem(_) => {
+                return self.call_runtime(
+                    FLOATS,
+                    if is_single {
+                        "remainder_f32"
+                    } else {
+                        "remainder_f64"
+                    },
+                );
+            }
+            _ => return unsupported("this operator on floats"),
+        });
+        Ok(())
+    }
+
+    /// The product and the sum are rounded once.
+    pub(crate) fn mul_add(&mut self, ty: Ty, a: Value, b: Value, c: Value) -> Result<(), Stop> {
+        let ty = self.scalar(ty)?;
+        for operand in [a, b, c] {
+            self.push(operand)?;
+        }
+        match as_float(ty) {
+            Some(Format::Binary32) => self.call_runtime(FLOATS, "multiply_add_f32"),
+            Some(Format::Binary64) => self.call_runtime(FLOATS, "multiply_add_f64"),
+            None => unsupported("a fused product of integers"),
+        }
+    }
+
+    // Two results.
+
+    /// A sum, a difference or a product, wrapped, and whether it overflows. The first two may take a carry.
+    pub(crate) fn overflowing(
+        &mut self,
+        op: WideOp,
+        ty: Ty,
+        a: Value,
+        b: Value,
+        carry: Option<Value>,
+    ) -> Result<(Value, Value), Stop> {
+        let Some(integer) = as_integer(ty) else {
+            return unsupported("an overflow of a type that isn't an integer");
+        };
+        match integer.bits {
+            128 => self.overflowing_double(op, ty, integer, a, b, carry),
+            64 => self.overflowing_long(op, ty, integer, a, b, carry),
+            _ => self.overflowing_short(op, ty, integer, a, b, carry),
+        }
+    }
+
+    fn flag(&mut self) -> Value {
+        self.pop_value(Kind::Scalar(Ty::Bool))
+    }
+
+    fn overflowing_short(
+        &mut self,
+        op: WideOp,
+        own: Ty,
+        ty: Integer,
+        a: Value,
+        b: Value,
+        carry: Option<Value>,
+    ) -> Result<(Value, Value), Stop> {
+        let (exact, wrapped) = (self.temporary(ValType::I64), self.temporary(ValType::I32));
+        for operand in [a, b] {
+            self.push(operand)?;
+            self.lengthen(ty.is_signed);
+        }
+        let opcode = match op {
+            WideOp::OverflowingAdd => op::I64_ADD,
+            WideOp::OverflowingSub => op::I64_SUB,
+            _ => op::I64_MUL,
+        };
+        self.code.op(opcode);
+        if let Some(carry) = carry {
+            self.push(carry)?;
+            self.code.op(op::I64_EXTEND_I32_U);
+            self.code.op(opcode);
+        }
+        self.code.set(exact);
+        self.code.get(exact);
+        self.code.op(op::I32_WRAP_I64);
+        self.narrow(ty);
+        self.code.set(wrapped);
+        self.code.get(wrapped);
+        self.lengthen(ty.is_signed);
+        self.code.get(exact);
+        self.code.op(op::I64_NE);
+        let flag = self.flag();
+        Ok((Value::Locals(Kind::Scalar(own), wrapped), flag))
+    }
+
+    fn overflowing_long(
+        &mut self,
+        op: WideOp,
+        own: Ty,
+        ty: Integer,
+        a: Value,
+        b: Value,
+        carry: Option<Value>,
+    ) -> Result<(Value, Value), Stop> {
+        let result = self.temporary(ValType::I64);
+        let is_sum = match op {
+            WideOp::OverflowingAdd => true,
+            WideOp::OverflowingSub => false,
+            _ => {
+                let high = self.temporary(ValType::I64);
+                self.widening_long(ty.is_signed, a, b)?;
+                self.code.set(high);
+                self.code.set(result);
+                self.code.get(high);
+                if ty.is_signed {
+                    self.code.get(result);
+                    self.code.i64(63);
+                    self.code.op(op::I64_SHR_S);
+                } else {
+                    self.code.i64(0);
+                }
+                self.code.op(op::I64_NE);
+                let flag = self.flag();
+                return Ok((Value::Locals(Kind::Scalar(own), result), flag));
+            }
+        };
+
+        let opcode = if is_sum { op::I64_ADD } else { op::I64_SUB };
+        self.push(a)?;
+        self.push(b)?;
+        self.code.op(opcode);
+        if ty.is_signed {
+            if let Some(carry) = carry {
+                self.push(carry)?;
+                self.code.op(op::I64_EXTEND_I32_U);
+                self.code.op(opcode);
+            }
+            self.code.set(result);
+            self.push(a)?;
+            self.code.get(result);
+            self.code.op(op::I64_XOR);
+            // A sum overflows if both operands have the sign that it lacks, and a difference if only `a` has.
+            if is_sum {
+                self.push(b)?;
+                self.code.get(result);
+            } else {
+                self.push(a)?;
+                self.push(b)?;
+            }
+            self.code.op(op::I64_XOR);
+            self.code.op(op::I64_AND);
+            self.code.i64(0);
+            self.code.op(op::I64_LT_S);
+            let flag = self.flag();
+            return Ok((Value::Locals(Kind::Scalar(own), result), flag));
+        }
+
+        self.code.set(result);
+        // A sum that wraps is below each operand, and a difference wraps if the first is below the second.
+        if is_sum {
+            self.code.get(result);
+            self.push(a)?;
+        } else {
+            self.push(a)?;
+            self.push(b)?;
+        }
+        self.code.op(op::I64_LT_U);
+        if let Some(carry) = carry {
+            let before = self.temporary(ValType::I64);
+            self.code.get(result);
+            self.code.set(before);
+            self.code.get(before);
+            self.push(carry)?;
+            self.code.op(op::I64_EXTEND_I32_U);
+            self.code.op(opcode);
+            self.code.set(result);
+            let (less, more) = if is_sum {
+                (result, before)
+            } else {
+                (before, result)
+            };
+            self.code.get(less);
+            self.code.get(more);
+            self.code.op(op::I64_LT_U);
+            self.code.op(op::I32_OR);
+        }
+        let flag = self.flag();
+        Ok((Value::Locals(Kind::Scalar(own), result), flag))
+    }
+
+    fn overflowing_double(
+        &mut self,
+        op: WideOp,
+        own: Ty,
+        ty: Integer,
+        a: Value,
+        b: Value,
+        carry: Option<Value>,
+    ) -> Result<(Value, Value), Stop> {
+        self.push(a)?;
+        self.push(b)?;
+        let is_product = op == WideOp::OverflowingMul;
+        if !is_product {
+            match carry {
+                Some(carry) => self.push(carry)?,
+                None => self.code.i32(0),
+            }
+        }
+        // It gives a `u128`, and then a `bool` in the third word.
+        self.call_arithmetic(match (op, ty.is_signed) {
+            (WideOp::OverflowingAdd, false) => "add_carrying",
+            (WideOp::OverflowingAdd, true) => "add_carrying_signed",
+            (WideOp::OverflowingSub, false) => "subtract_borrowing",
+            (WideOp::OverflowingSub, true) => "subtract_borrowing_signed",
+            (_, false) => "overflowing_multiply",
+            (_, true) => "overflowing_multiply_signed",
+        })?;
+        self.code.op(op::I32_WRAP_I64);
+        let flag = self.flag();
+        let result = self.pop_value(Kind::Scalar(own));
+        Ok((result, flag))
+    }
+
+    /// Pushes the low half of a product, and then the high one.
+    fn widening_long(&mut self, is_signed: bool, a: Value, b: Value) -> Result<(), Stop> {
+        self.push(a)?;
+        self.push(b)?;
+        self.call_arithmetic(if is_signed {
+            "widening_multiply_signed"
+        } else {
+            "widening_multiply"
+        })
+    }
+
+    /// The low half of a product plus these numbers, which is unsigned, and the high one.
+    pub(crate) fn widening(
+        &mut self,
+        ty: Ty,
+        a: Value,
+        b: Value,
+        added: &[Value],
+    ) -> Result<(Value, Value), Stop> {
+        let Some(integer) = as_integer(ty) else {
+            return unsupported("a wide product of a type that isn't an integer");
+        };
+        let is_signed = integer.is_signed;
+        let low_kind = Kind::Scalar(unsigned(ty));
+        if integer.bits < 64 {
+            let exact = self.temporary(ValType::I64);
+            for operand in [a, b] {
+                self.push(operand)?;
+                self.lengthen(is_signed);
+            }
+            self.code.op(op::I64_MUL);
+            for operand in added {
+                self.push(*operand)?;
+                self.lengthen(is_signed);
+                self.code.op(op::I64_ADD);
+            }
+            self.code.set(exact);
+            self.code.get(exact);
+            self.code.op(op::I32_WRAP_I64);
+            self.narrow(Integer {
+                bits: integer.bits,
+                is_signed: false,
+            });
+            let low = self.pop_value(low_kind);
+            self.code.get(exact);
+            self.code.i64(integer.bits as i64);
+            self.code.op(if is_signed {
+                op::I64_SHR_S
+            } else {
+                op::I64_SHR_U
+            });
+            self.code.op(op::I32_WRAP_I64);
+            self.narrow(integer);
+            let high = self.pop_value(Kind::Scalar(ty));
+            return Ok((low, high));
+        }
+
+        if integer.bits == 64 {
+            let (low, high) = (self.temporary(ValType::I64), self.temporary(ValType::I64));
+            self.widening_long(is_signed, a, b)?;
+            self.code.set(high);
+            self.code.set(low);
+            for operand in added {
+                self.code.get(low);
+                self.push(*operand)?;
+                self.code.op(op::I64_ADD);
+                self.code.set(low);
+                self.code.get(high);
+                self.code.get(low);
+                self.push(*operand)?;
+                self.code.op(op::I64_LT_U);
+                self.code.op(op::I64_EXTEND_I32_U);
+                self.code.op(op::I64_ADD);
+                if is_signed {
+                    self.push(*operand)?;
+                    self.code.i64(63);
+                    self.code.op(op::I64_SHR_S);
+                    self.code.op(op::I64_ADD);
+                }
+                self.code.set(high);
+            }
+            return Ok((
+                Value::Locals(low_kind, low),
+                Value::Locals(Kind::Scalar(ty), high),
+            ));
+        }
+
+        // It gives the low half first, too.
+        for operand in [a, b] {
+            self.push(operand)?;
+        }
+        for index in 0..2 {
+            match added.get(index) {
+                Some(operand) => self.push(*operand)?,
+                None => {
+                    self.code.i64(0);
+                    self.code.i64(0);
+                }
+            }
+        }
+        self.call_arithmetic(if is_signed {
+            "widening_multiply_i128"
+        } else {
+            "widening_multiply_u128"
+        })?;
+        let high = self.pop_value(Kind::Scalar(ty));
+        let low = self.pop_value(low_kind);
+        Ok((low, high))
+    }
+
+    /// The halves of a product without carries.
+    pub(crate) fn widening_carryless(
+        &mut self,
+        ty: Ty,
+        a: Value,
+        b: Value,
+    ) -> Result<(Value, Value), Stop> {
+        let Some(integer) = as_integer(ty).filter(|it| it.bits <= 64) else {
+            return unsupported("a wide carryless product of this type");
+        };
+        for operand in [a, b] {
+            if integer.bits == 64 {
+                self.push(operand)?;
+            } else {
+                self.push_unsigned(integer, operand)?;
+                self.code.op(op::I64_EXTEND_I32_U);
+            }
+        }
+        self.call_arithmetic("carryless_multiply")?;
+        let halves = self.temporaries(ValType::I64, 2);
+        self.code.set(halves + 1);
+        self.code.set(halves);
+        if integer.bits == 64 {
+            return Ok((
+                Value::Locals(Kind::Scalar(unsigned(ty)), halves),
+                Value::Locals(Kind::Scalar(ty), halves + 1),
+            ));
+        }
+
+        let mut parts = Vec::new();
+        for (shift, part, own) in [
+            (
+                0,
+                Integer {
+                    bits: integer.bits,
+                    is_signed: false,
+                },
+                unsigned(ty),
+            ),
+            (integer.bits, integer, ty),
+        ] {
+            self.code.get(halves);
+            self.code.i64(shift as i64);
+            self.code.op(op::I64_SHR_U);
+            self.code.op(op::I32_WRAP_I64);
+            self.narrow(part);
+            parts.push(self.pop_value(Kind::Scalar(own)));
+        }
+        Ok((parts[0], parts[1]))
+    }
+
+    /// Pushes one half of two numbers side by side, after a shift by an amount modulo their width.
+    pub(crate) fn funnel(
+        &mut self,
+        is_left: bool,
+        ty: Ty,
+        high: Value,
+        low: Value,
+        amount: Value,
+    ) -> Result<(), Stop> {
+        let Some(integer) = as_integer(ty).filter(|it| it.bits <= 64) else {
+            return unsupported("a funnel shift of this type");
+        };
+        if integer.bits == 64 {
+            // The other number moves by one more bit than fits into a shift, so it takes two.
+            let (own, other) = if is_left { (high, low) } else { (low, high) };
+            let (there, back) = if is_left {
+                (op::I64_SHL, op::I64_SHR_U)
+            } else {
+                (op::I64_SHR_U, op::I64_SHL)
+            };
+            self.push(own)?;
+            self.push_long_amount(amount)?;
+            self.code.op(there);
+            self.push(other)?;
+            self.code.i64(1);
+            self.code.op(back);
+            self.push_long_amount(amount)?;
+            self.code.i64(-1);
+            self.code.op(op::I64_XOR);
+            self.code.op(back);
+            self.code.op(op::I64_OR);
+            return Ok(());
+        }
+
+        self.push_unsigned(integer, high)?;
+        self.code.op(op::I64_EXTEND_I32_U);
+        self.code.i64(integer.bits as i64);
+        self.code.op(op::I64_SHL);
+        self.push_unsigned(integer, low)?;
+        self.code.op(op::I64_EXTEND_I32_U);
+        self.code.op(op::I64_OR);
+        self.push_long_amount(amount)?;
+        self.code.i64(integer.bits as i64 - 1);
+        self.code.op(op::I64_AND);
+        self.code
+            .op(if is_left { op::I64_SHL } else { op::I64_SHR_U });
+        if is_left {
+            self.code.i64(integer.bits as i64);
+            self.code.op(op::I64_SHR_U);
+        }
+        self.code.op(op::I32_WRAP_I64);
+        self.narrow(integer);
+        Ok(())
+    }
+}
+
+/// The unsigned type of the same width.
+fn unsigned(ty: Ty) -> Ty {
+    match ty {
+        Ty::Int(IntTy::I8) => Ty::Int(IntTy::U8),
+        Ty::Int(IntTy::I16) => Ty::Int(IntTy::U16),
+        Ty::Int(IntTy::I32) => Ty::Int(IntTy::U32),
+        Ty::Int(IntTy::I64) => Ty::Int(IntTy::U64),
+        Ty::Int(IntTy::I128) => Ty::Int(IntTy::U128),
+        _ => ty,
+    }
+}

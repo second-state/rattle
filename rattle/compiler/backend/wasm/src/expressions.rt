@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! What assignments put into a local.
+
+use crate::function::{Emitter, Known, Spot, Value};
+use crate::generator::{Stop, unsupported};
+use crate::kind::{Kind, as_integer};
+use crate::op;
+use layout::{Concrete, View};
+use mir::{BinaryOp, FunctionRef, GenericArg, Local, Operand, Place, Rvalue, TermIndex};
+
+/// Where a type's table has its size and its alignment.
+const SIZE_OFFSET: u32 = 0;
+const ALIGN_OFFSET: u32 = 8;
+
+impl<'g, 'a> Emitter<'g, 'a> {
+    pub(crate) fn assign(&mut self, target: Local, value: &Rvalue<'_>) -> Result<(), Stop> {
+        match value {
+            Rvalue::Operand(a) => self.move_to(target, *a),
+            Rvalue::Load(place) => self.load_to(target, place),
+            Rvalue::Construct(ty, variant, fields) => {
+                let ty = self.concrete(*ty)?;
+                let mut values = Vec::new();
+                for field in fields.clone() {
+                    values.push(self.value_of(field)?);
+                }
+                self.construct_to(target, ty, *variant, &values)
+            }
+            Rvalue::Extract(a, variant, field) => self.extract_to(target, *a, *variant, *field),
+            Rvalue::Intrinsic(name, operands) => {
+                let operands: Vec<Operand> = operands.clone().collect();
+                self.intrinsic(target, name, &operands)
+            }
+
+            Rvalue::AddressOf(place) => {
+                if let Some(spot) = self.frame_place(place)?
+                    && self.know(target, Known::Address(spot))
+                {
+                    return Ok(());
+                }
+                self.push_pointer_to(place)?;
+                self.pop(target)
+            }
+            Rvalue::SizeOf(ty) => {
+                let ty = self.concrete(*ty)?;
+                let size = self.shared.types.layout(ty)?.size();
+                self.constant(target, size)
+            }
+            Rvalue::AlignOf(ty) => {
+                let ty = self.concrete(*ty)?;
+                let align = self.shared.types.layout(ty)?.align();
+                self.constant(target, align)
+            }
+            Rvalue::ConstValue(term) => {
+                let number = self.const_value(*term)?;
+                self.constant(target, number)
+            }
+            Rvalue::SizeFrom(argument) => self.layout_from(target, *argument, SIZE_OFFSET),
+            Rvalue::AlignFrom(argument) => self.layout_from(target, *argument, ALIGN_OFFSET),
+            Rvalue::IsSame(a, b) => {
+                if let (GenericArg::Known(a), GenericArg::Known(b)) = (*a, *b) {
+                    let is_same = self.environment.lookup(a)? == self.environment.lookup(b)?;
+                    return self.constant(target, is_same as u64);
+                }
+                self.push_table(*a)?;
+                self.push_table(*b)?;
+                self.code.op(op::I32_EQ);
+                self.pop(target)
+            }
+            Rvalue::FunctionPointer(FunctionRef::Function(id, arguments)) => {
+                let instance = self.instance_of(*id, arguments.clone())?;
+                let pointer = self.shared.pointer_to(instance);
+                self.constant(target, pointer as u64)
+            }
+            Rvalue::FunctionPointer(function) => {
+                self.push_function(function)?;
+                self.code.op(op::I64_EXTEND_I32_U);
+                self.pop(target)
+            }
+            Rvalue::CFunctionPointer(id) => {
+                let instance = self.shared.instance(*id, Vec::new())?;
+                let pointer = self.shared.pointer_to(instance);
+                self.constant(target, pointer as u64)
+            }
+            Rvalue::TablePointer(term) => {
+                let of = self.environment.lookup(*term)?;
+                let address = self.shared.table(of)?;
+                self.address(target, address)
+            }
+            Rvalue::StaticPointer(id) | Rvalue::ThreadLocalPointer(id) => {
+                let address = self.shared.static_address(*id)?;
+                self.address(target, address)
+            }
+
+            Rvalue::Binary(op, _, a, b) => {
+                if let Some(holds) = self.folded(*op, *a, *b)? {
+                    return self.constant(target, holds as u64);
+                }
+                self.push_operator(value)?;
+                self.pop(target)
+            }
+            _ => {
+                self.push_operator(value)?;
+                self.pop(target)
+            }
+        }
+    }
+
+    /// Pushes the result of what works on scalars, and so on each lane of a vector too.
+    pub(crate) fn push_operator(&mut self, value: &Rvalue<'_>) -> Result<(), Stop> {
+        let own = Value::Operand;
+        match value {
+            Rvalue::Operand(a) => self.push_operand(*a),
+            Rvalue::Unary(op, ty, a) => self.unary(*op, *ty, own(*a)),
+            Rvalue::Binary(op, ty, a, b) => self.binary(*op, *ty, own(*a), own(*b)),
+            Rvalue::MulAdd(_, ty, a, b, c) => self.mul_add(*ty, own(*a), own(*b), own(*c)),
+            // A float has its bits already.
+            Rvalue::ChooseBits(_, a) => self.push_operand(*a),
+            Rvalue::Cast(from, to, a) => self.cast(*from, *to, own(*a), false),
+            Rvalue::TruncatingCast(from, to, a) => self.cast(*from, *to, own(*a), false),
+            Rvalue::RoundingCast(_, from, to, a) => self.cast(*from, *to, own(*a), false),
+            Rvalue::SaturatingCast(from, to, a) => self.cast(*from, *to, own(*a), true),
+            Rvalue::BitCast(from, to, a) => self.bit_cast(*from, *to, own(*a)),
+            Rvalue::VariantOf(a) => {
+                let ty = self.type_of(*a)?;
+                let value = self.value_of(*a)?;
+                self.push_variant(value, ty)
+            }
+            Rvalue::VariantAt(place) => {
+                let located = self.locate(place)?;
+                let kind = self.shared.kind(located.ty)?;
+                let spot = self.settle(&located);
+                self.push_variant(Value::Memory(kind, spot, located.align), located.ty)
+            }
+            Rvalue::Intrinsic(name, operands) => {
+                let operands: Vec<Operand> = operands.clone().collect();
+                self.push_intrinsic(name, &operands)
+            }
+            _ => unsupported("this expression on vectors"),
+        }
+    }
+
+    // Constants.
+
+    /// Gives a local these bits, of a type that has at most 64.
+    pub(crate) fn constant(&mut self, target: Local, bits: u64) -> Result<(), Stop> {
+        if self.know(target, Known::Constant(bits)) {
+            return Ok(());
+        }
+        let kind = self.kind_of_local(target)?;
+        self.push_constant(kind, bits as u128, 0);
+        self.pop(target)
+    }
+
+    fn address(&mut self, target: Local, address: u32) -> Result<(), Stop> {
+        let spot = Spot::at(address);
+        if self.know(target, Known::Address(spot)) {
+            return Ok(());
+        }
+        self.push_pointer(spot);
+        self.pop(target)
+    }
+
+    pub(crate) fn const_value(&self, term: TermIndex) -> Result<u64, Stop> {
+        match self.shared.types.view(self.environment.lookup(term)?) {
+            View::Const(number) => Ok(number),
+            _ => unsupported("the value of a term that isn't a number"),
+        }
+    }
+
+    /// What a comparison of two known integers gives.
+    fn folded(&self, op: BinaryOp, a: Operand, b: Operand) -> Result<Option<bool>, Stop> {
+        let (Some(first), Some(second)) = (self.constant_of(a), self.constant_of(b)) else {
+            return Ok(None);
+        };
+        let View::Scalar(ty) = self.shared.types.view(self.type_of(a)?) else {
+            return Ok(None);
+        };
+        let Some(integer) = as_integer(ty) else {
+            return Ok(None);
+        };
+        if integer.is_signed {
+            return Ok(match op {
+                BinaryOp::Eq => Some(first == second),
+                BinaryOp::Ne => Some(first != second),
+                _ => None,
+            });
+        }
+        Ok(match op {
+            BinaryOp::Eq => Some(first == second),
+            BinaryOp::Ne => Some(first != second),
+            BinaryOp::Lt => Some(first < second),
+            BinaryOp::Le => Some(first <= second),
+            BinaryOp::Gt => Some(first > second),
+            BinaryOp::Ge => Some(first >= second),
+            _ => None,
+        })
+    }
+
+    // Whole values.
+
+    pub(crate) fn move_to(&mut self, target: Local, source: Operand) -> Result<(), Stop> {
+        if let Some(bits) = self.constant_of(source)
+            && let Kind::Scalar(_) = self.kind_of_local(target)?
+            && self.know(target, Known::Constant(bits))
+        {
+            return Ok(());
+        }
+        let value = self.value_of(source)?;
+        self.put(target, value)
+    }
+
+    /// Gives a local a value of its own kind.
+    pub(crate) fn put(&mut self, target: Local, value: Value) -> Result<(), Stop> {
+        if let Kind::Memory(_, align) = self.kind_of_local(target)? {
+            let to = self.spot_of(target)?;
+            return self.store(to, align as u32, value);
+        }
+        self.push(value)?;
+        self.pop(target)
+    }
+
+    fn load_to(&mut self, target: Local, place: &Place<'_>) -> Result<(), Stop> {
+        if let Kind::Memory(size, _) = self.kind_of_local(target)? {
+            let located = self.locate(place)?;
+            let from = self.settle(&located);
+            let to = self.spot_of(target)?;
+            self.copy(to, from, size, located.align);
+            return Ok(());
+        }
+        self.load_place(place)?;
+        self.pop(target)
+    }
+
+    pub(crate) fn construct_to(
+        &mut self,
+        target: Local,
+        ty: Concrete,
+        variant: u32,
+        fields: &[Value],
+    ) -> Result<(), Stop> {
+        let kind = self.kind_of_local(target)?;
+        if let Kind::Memory(_, align) = kind {
+            let to = self.spot_of(target)?;
+            return self.construct_at(to, align as u32, ty, variant, fields);
+        }
+        self.construct(ty, kind, variant, fields)?;
+        self.pop(target)
+    }
+
+    fn extract_to(
+        &mut self,
+        target: Local,
+        a: Operand,
+        variant: u32,
+        field: u32,
+    ) -> Result<(), Stop> {
+        let ty = self.type_of(a)?;
+        let (offset, own) = self.shared.field(ty, variant, field as u64)?;
+        let kind = self.shared.kind(own)?;
+        let value = self.value_of(a)?;
+        if let Kind::Memory(size, align) = kind {
+            let Value::Memory(_, from, _) = value else {
+                return unsupported("a field that is larger than its struct");
+            };
+            let to = self.spot_of(target)?;
+            self.copy(to, from.further(offset), size, align as u32);
+            return Ok(());
+        }
+        self.push_inner(value, offset, kind)?;
+        self.pop(target)
+    }
+
+    // Generic arguments.
+
+    /// Pushes the address of a type's or a witness's table.
+    pub(crate) fn push_table(&mut self, argument: GenericArg) -> Result<(), Stop> {
+        match argument {
+            GenericArg::Known(term) => {
+                let of = self.environment.lookup(term)?;
+                let address = self.shared.table(of)?;
+                self.code.u32(address);
+            }
+            GenericArg::FromTable(source) => {
+                self.push_operand(source)?;
+                self.code.op(op::I32_WRAP_I64);
+            }
+            GenericArg::TablePart(source, index) => {
+                self.shared.use_part(index);
+                self.push_operand(source)?;
+                self.code.op(op::I32_WRAP_I64);
+                self.code
+                    .access(op::I32_LOAD, 4, crate::generator::part_offset(index));
+            }
+        }
+        Ok(())
+    }
+
+    fn layout_from(
+        &mut self,
+        target: Local,
+        argument: GenericArg,
+        offset: u32,
+    ) -> Result<(), Stop> {
+        if let GenericArg::Known(term) = argument {
+            let ty = self.environment.lookup(term)?;
+            let layout = self.shared.types.layout(ty)?;
+            let number = if offset == SIZE_OFFSET {
+                layout.size()
+            } else {
+                layout.align()
+            };
+            return self.constant(target, number);
+        }
+        self.push_table(argument)?;
+        self.code.access(op::I64_LOAD, 8, offset);
+        self.pop(target)
+    }
+}
