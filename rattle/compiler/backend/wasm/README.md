@@ -57,6 +57,19 @@ Memory has nothing below 1024, then the stack, the statics and tables, and then 
 
 The last four are errors of the compiler, which name the function.
 
+## On another machine
+
+Rattle's compiler runs on x86-64 Linux. On another machine, such as a Mac, [`tests/wasm/container/run.sh`](../../../tests/wasm/container/run.sh) runs a command in a container for that, which Docker emulates. Its image has what the bootstrap needs, Bazel, and WasmEdge.
+
+```sh
+tests/wasm/container/run.sh ./bootstrap.sh                      # hours, once. Its first stage is enough for `setup`
+tests/wasm/container/run.sh ./wasm.sh setup build/rattle
+tests/wasm/container/run.sh ./wasm.sh examples/wasi_text:wasi_text build/wasi_text.wasm
+echo "some text" | wasmedge build/wasi_text.wasm reverse       # outside the container
+```
+
+The checkout is mounted, so what a command writes to `build/` is there afterwards. A module runs outside the container too, on any machine that has WasmEdge. For a server inside it, `PUBLISH=8080` lets a browser outside reach that port.
+
 ## Testing
 
 Run these commands from `rattle/`. The first three checks work before the compiler is built.
@@ -81,6 +94,12 @@ WASMEDGE="wasmedge --run-mode jit" tests/wasm/run.sh tests/main
 The runner validates each module with `wasmedge validate --wasm-2` and compares its output and status with the x86-64 test's expectations. It skips tests that need foreign code, signals, processor features, table limits or generated inputs and outputs. Pass `--include-manual` to include large manual tests. Two of these compile 80,000 functions each. `SECONDS_EACH` limits compilation, validation and execution separately to 600 seconds each by default.
 
 [`unsupported.txt`](../../../tests/wasm/unsupported.txt) records expected mismatches. An unexpected pass fails the run. Only entries marked `compile:` can accept a compiler rejection, and the diagnostic must match. Only `wait:` entries can accept an execution timeout. Check `build/wasm/tests/report` and the per-test logs in that directory for details.
+
+```sh
+tests/wasm/examples.sh
+```
+
+This compiles [the examples](../../../examples/WASM.md) and tests them on WasmEdge: the 49 cases of the calculator, the 125 checks of the web framework over TCP, the limits of the server in one file, and a command or a request for each of the others.
 
 ### How tests are found
 
