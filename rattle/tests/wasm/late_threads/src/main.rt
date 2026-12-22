@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Threads take a lock millions of times while another that needs it may not have started yet. On WebAssembly,
+//! that one starts in the middle of this, and then the lock has to be free.
+#![dialect(Rust)]
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
+
+const ROUNDS: u32 = 5_000_000;
+
+fn main() -> u8 {
+    let (count, others) = (Mutex::new(0u32), AtomicU32::new(0));
+    let add = |rounds: u32| {
+        for _ in 0..rounds {
+            *count.lock().unwrap() += 1;
+        }
+    };
+    thread::scope(|scope| {
+        scope.spawn(|| add(ROUNDS));
+        scope.spawn(|| {
+            // This shifts which of its atomic operations is the millionth.
+            others.fetch_add(1, Ordering::Relaxed);
+            add(ROUNDS);
+        });
+        scope.spawn(|| add(1));
+    });
+    if *count.lock().unwrap() == 2 * ROUNDS + 1 {
+        0
+    } else {
+        1
+    }
+}

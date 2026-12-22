@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Tests that can't pass on WebAssembly, each with the reason. `run.sh` fails if one does pass.
+
+# Generic code is compiled for each list of arguments, and for each type that an opened `dyn` may have.
+compiler/backend/abi/tables/tests/nested_openings:nested_openings opens 200 `dyn`s inside each other
+compiler/backend/abi/tables/tests/races:races measures tables, which there are none of
+
+# A thread runs to its end once it starts, so it can't wait for the one that it interrupts.
+tests/library/deferred:deferred has threads that take turns
+tests/library/io:standard has threads that take turns
+tests/library/threads:notices has threads that take turns
+tests/library/threads:orphans has threads that take turns
+tests/library/threads:turns has threads that take turns
+tests/library/threads/dialect:ending has threads that take turns
+tests/programs/keyed/counting:counting has threads that take turns
+
+# The first preview of WASI has neither pipes nor a way to copy a descriptor.
+library/std/tests/system/no_descriptors:no_descriptors copies descriptors
+tests/library/formatting:failed_impl copies descriptors
+tests/library/formatting:failed_print copies descriptors
+tests/library/io:descriptors copies descriptors
+tests/library/io:failed_writes uses pipes
+tests/library/io:pipes uses pipes
+tests/library/io:threads uses pipes
+tests/library/io:vectored uses pipes
+tests/programs/linux/others:others uses pipes
+tests/programs/linux/unclaimed:unclaimed copies descriptors
+
+# Nor does it have these.
+tests/buffer_lists/offsets:offsets reads the standard input at an offset
+tests/files:files sets permissions
+tests/library/io:extensions asks for a device's number
+tests/library/paths:attributes sets a time before 1970
+tests/library/paths:copies sets permissions
+tests/library/paths:tree sets permissions
+
+# An address has 32 bits.
+tests/arrays/patterns:patterns needs 5 GiB
