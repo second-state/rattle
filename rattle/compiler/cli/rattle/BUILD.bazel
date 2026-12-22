@@ -36,6 +36,7 @@ rattle_binary(
         "//compiler/backend/object",
         "//compiler/backend/profile",
         "//compiler/backend/runtime",
+        "//compiler/backend/wasm:wasm_backend",
         "//compiler/base",
         "//compiler/cli",
         "//compiler/cli/sparse:sparse_file",

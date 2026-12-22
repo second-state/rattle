@@ -1,0 +1,20 @@
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+
+load("//bazel:rules.bzl", "rattle_binary")
+
+# The `wasm` step of `rattle` as a program of its own, `rattle-wasm`, which links far less than that does.
+rattle_binary(
+    name = "wasm",
+    proves_on_build = False,
+    deps = [
+        "//compiler/backend/bodies:mir_library",
+        "//compiler/backend/codegen",
+        "//compiler/backend/wasm:wasm_backend",
+        "//compiler/base",
+        "//compiler/cli",
+        "//compiler/limits",
+        "//compiler/mir",
+        "//library/std",
+    ],
+)

@@ -22,7 +22,7 @@ name() {
 
 # The file of a crate's root module. A generated one is under build/.
 root() {
-  ls "${1%:*}"/src/{lib,main}.rt "build/${1%:*}/src/lib.rt" 2> /dev/null || true
+  ls "${1%:*}"/src/{lib,main}.{rt,rs} "build/${1%:*}/src/lib.rt" 2> /dev/null || true
 }
 
 dependencies() {

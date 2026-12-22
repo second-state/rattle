@@ -1,0 +1,17 @@
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+
+load("//bazel:rules.bzl", "rattle_library")
+
+# The WebAssembly backend, for WASI preview 1. See the `README.md`.
+rattle_library(
+    name = "wasm_backend",
+    proves_on_build = False,
+    deps = [
+        "//compiler/backend/abi/layout",
+        "//compiler/base",
+        "//compiler/limits",
+        "//compiler/mir",
+        "//library/std",
+    ],
+)

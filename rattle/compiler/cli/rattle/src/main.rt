@@ -24,6 +24,7 @@ mod proofs;
 mod proved;
 mod sources;
 mod testing;
+mod wasm;
 
 use cli::arguments::{Arguments, Level, Step, USAGE};
 use cli::disk;
@@ -103,6 +104,7 @@ fn run() -> Result<(), String>
         }
         Step::Verdict => proofs::verdict(&arguments, &pool),
         Step::Interpret => interpret::run(&arguments),
+        Step::Wasm => wasm::run(&arguments),
         Step::Build => {
             build::build(&arguments, &pool, &started, most)?;
             pool.end(started);

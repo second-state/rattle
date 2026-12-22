@@ -24,6 +24,8 @@ steps:
   imports OBJECT...       write an ELF object that names their foreign functions, for an image
   link OBJECT...          write an executable that runs the crate's main
   interpret MIR...        interpret the crate's main, print its output and write how it ended
+  wasm MIR...             write a WebAssembly module for WASI preview 1 that runs the crate's main,
+                          given the MIR of every crate below, `wasi` among them
   expand ROOT             write what the crate's macros write outside its bodies, for a reader
   logic                   check the logic into a folder, for the steps below
   contracts ROOT          check the crate's specs/, and write what other crates' proofs rely on
@@ -34,7 +36,7 @@ steps:
   test-list ROOT          write each test's id and name, and how it has to end
 
 options:
-  --unproved                allow an executable with no verdict; build and link require this
+  --unproved                allow an executable with no verdict; build, link and wasm require this
   --incremental             make build run again for each line of its standard input, redoing only
                             what has changed; it prints `ok` or `failed` after each build
   --watch                   the same, but each time that one of its files changes
@@ -161,6 +163,7 @@ pub enum Step {
     Export,
     Link,
     Interpret,
+    Wasm,
     Expand,
     Logic,
     Contracts,
@@ -515,6 +518,11 @@ impl<'a> Arguments<'a> {
             || matches!(self.profile, Some(it) if it == path)
     }
 
+    /// The stack's size in bytes, which `--stack-size` sets.
+    pub fn stack_size(&self) -> u64 {
+        self.stack_size
+    }
+
     pub fn level(&self) -> Level {
         self.level.unwrap_or(Level::Dev)
     }
@@ -660,7 +668,7 @@ fn check_unproved(step: Step, is_allowed: bool) -> Result<(), String> {
 /// Whether the step writes an executable with no verdict.
 fn writes_unproved(step: Step) -> bool {
     match step {
-        Step::Build | Step::Link => true,
+        Step::Build | Step::Link | Step::Wasm => true,
         Step::Interface
         | Step::CodegenInterface
         | Step::Shims
@@ -704,6 +712,7 @@ fn parse_step(word: &str) -> Result<Step, String> {
         "imports" => Ok(Step::Imports),
         "link" => Ok(Step::Link),
         "interpret" => Ok(Step::Interpret),
+        "wasm" => Ok(Step::Wasm),
         "expand" => Ok(Step::Expand),
         "logic" => Ok(Step::Logic),
         "contracts" => Ok(Step::Contracts),

@@ -1,0 +1,65 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The `wasm` step: a WebAssembly module for WASI preview 1, from the MIR of a whole program.
+
+use base::ItemId;
+use cli::arguments::Arguments;
+use cli::header::Kind;
+use cli::{disk, messages, steps};
+use codegen::Unit;
+use mir_library::Foreign;
+use std::io::Write;
+use wasm_backend::{Options, Program};
+
+#[unconfined]
+pub fn run(arguments: &Arguments<'_>) -> Result<(), String> {
+    let mut units = Vec::new();
+    for path in &arguments.inputs {
+        let (_, (unit, _)) = disk::read_with_limits::<(Unit, Foreign)>(
+            path,
+            Kind::Mir,
+            arguments.limits,
+        )?;
+        units.push(unit);
+    }
+    steps::check_ids(&units, arguments.crate_name)?;
+    let main = ItemId::root(arguments.crate_name).child("main");
+    let (mut program, mut has_main) = (Program::new(arguments.limits), false);
+    for unit in &units {
+        for function in unit.functions() {
+            has_main |= function.id() == main;
+            program.add_function(
+                function.id(),
+                function.name().as_str(),
+                function.item().clone(),
+            );
+        }
+        for declaration in unit.declarations() {
+            program.add_declaration(declaration.id(), declaration.item().clone());
+        }
+    }
+    if !has_main {
+        return Err(format!(
+            "error: {}",
+            messages::no_main(&format!("{}::main", arguments.crate_name))
+        ));
+    }
+    let mut options = Options::new();
+    options.stack_bytes = arguments.stack_size();
+    let built = wasm_backend::build(&program, main, &options).map_err(
+        |reason| format!("error: {reason}"),
+    )?;
+    for note in &built.notes {
+        let line = format!("warning: this aborts if the program reaches it: {note}\n");
+        let _ = std::io::stderr().write_all(line.as_bytes());
+    }
+    if !built.absent.is_empty() {
+        let line = format!(
+            "note: WASI has nothing for these system calls, which fail with ENOSYS: {}\n",
+            built.absent.join(" ")
+        );
+        let _ = std::io::stderr().write_all(line.as_bytes());
+    }
+    disk::write(arguments.output, &built.bytes)
+}
