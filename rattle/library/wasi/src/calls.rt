@@ -16,6 +16,7 @@ use crate::files::{write_extended, write_status};
 use crate::host;
 use crate::memory::{address_of, low, place_of, read as load, write as store};
 use crate::paths::{self, HERE, find, status_at};
+use crate::sockets;
 use crate::threads;
 
 const NO_FOLLOW: usize = 0x100;
@@ -549,6 +550,135 @@ pub fn getcwd(target: usize, size: usize) -> isize {
 
 pub fn chdir(path: usize, size: usize) -> isize {
     paths::go_to(path, size)
+}
+
+// ---- Sockets
+
+pub fn socket(family: usize, kind: usize) -> isize {
+    sockets::open(family, kind)
+}
+
+pub fn bind(file: usize, address: usize, size: usize) -> isize {
+    sockets::bind(file, address, size)
+}
+
+pub fn connect(file: usize, address: usize, size: usize) -> isize {
+    sockets::connect(file, address, size)
+}
+
+pub fn listen(file: usize, backlog: usize) -> isize {
+    sockets::listen(file, backlog)
+}
+
+pub fn accept(file: usize, address: usize, size_at: usize) -> isize {
+    sockets::accept(file, address, size_at, 0)
+}
+
+pub fn accept4(file: usize, address: usize, size_at: usize, flags: usize) -> isize {
+    sockets::accept(file, address, size_at, flags)
+}
+
+pub fn accept4_no_address(file: usize, _: usize, _: usize, flags: usize) -> isize {
+    sockets::accept(file, 0, 0, flags)
+}
+
+pub fn getsockname(file: usize, address: usize, size_at: usize) -> isize {
+    sockets::name(file, address, size_at, false)
+}
+
+pub fn getpeername(file: usize, address: usize, size_at: usize) -> isize {
+    sockets::name(file, address, size_at, true)
+}
+
+pub fn shutdown(file: usize, how: usize) -> isize {
+    sockets::shutdown(file, how)
+}
+
+pub fn recvfrom_no_address(file: usize, buffer: usize, size: usize, flags: usize) -> isize {
+    sockets::receive(file, buffer, size, flags)
+}
+
+pub fn recvfrom(
+    file: usize,
+    buffer: usize,
+    size: usize,
+    flags: usize,
+    address: usize,
+    size_at: usize,
+) -> isize {
+    let received = sockets::receive(file, buffer, size, flags);
+    if received >= 0
+        && address != 0
+        && size_at != 0
+        && sockets::name(file, address, size_at, true) != 0
+    {
+        store(size_at, 0u32);
+    }
+    received
+}
+
+pub fn sendto(
+    file: usize,
+    bytes: usize,
+    size: usize,
+    _: usize,
+    address: usize,
+    address_size: usize,
+) -> isize {
+    sockets::send(file, bytes, size, address, address_size)
+}
+
+pub fn setsockopt_reuseaddr(file: usize, _: usize, _: usize, value: usize, size: usize) -> isize {
+    sockets::set(file, sockets::REUSES_ADDRESS, value, size, 4)
+}
+
+pub fn setsockopt_broadcast(file: usize, _: usize, _: usize, value: usize, size: usize) -> isize {
+    sockets::set(file, sockets::BROADCASTS, value, size, 4)
+}
+
+pub fn setsockopt_keepalive(file: usize, _: usize, _: usize, value: usize, size: usize) -> isize {
+    sockets::set(file, sockets::KEEPS_ALIVE, value, size, 4)
+}
+
+pub fn setsockopt_rcvtimeo(file: usize, _: usize, _: usize, value: usize, size: usize) -> isize {
+    sockets::set(file, sockets::RECEIVE_TIMEOUT, value, size, 16)
+}
+
+pub fn setsockopt_sndtimeo(file: usize, _: usize, _: usize, value: usize, size: usize) -> isize {
+    sockets::set(file, sockets::SEND_TIMEOUT, value, size, 16)
+}
+
+/// The host has no option for these. Without the first, small writes are only delayed.
+pub fn setsockopt_nodelay() -> isize {
+    0
+}
+
+pub fn setsockopt_reuseport() -> isize {
+    0
+}
+
+pub fn getsockopt_error(file: usize, _: usize, _: usize, value: usize, size_at: usize) -> isize {
+    sockets::get(file, sockets::ERROR, value, size_at, 4)
+}
+
+pub fn getsockopt_broadcast(file: usize, _: usize, _: usize, value: usize, size_at: usize) -> isize {
+    sockets::get(file, sockets::BROADCASTS, value, size_at, 4)
+}
+
+pub fn getsockopt_rcvtimeo(file: usize, _: usize, _: usize, value: usize, size_at: usize) -> isize {
+    sockets::get(file, sockets::RECEIVE_TIMEOUT, value, size_at, 16)
+}
+
+pub fn getsockopt_sndtimeo(file: usize, _: usize, _: usize, value: usize, size_at: usize) -> isize {
+    sockets::get(file, sockets::SEND_TIMEOUT, value, size_at, 16)
+}
+
+pub fn ioctl_fionbio(file: usize, _: usize, value: usize) -> isize {
+    sockets::set_blocking(file, value)
+}
+
+pub fn poll(entries: usize, count: usize, timeout: usize) -> isize {
+    sockets::poll(entries, count, timeout)
 }
 
 // ---- Time

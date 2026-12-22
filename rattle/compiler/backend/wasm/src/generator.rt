@@ -150,7 +150,7 @@ pub(crate) struct Generator<'a> {
     pub(crate) counter: Option<u32>,
 }
 
-const HOST_FUNCTIONS: [&str; 45] = [
+const HOST_FUNCTIONS: [&str; 53] = [
     "args_get",
     "args_sizes_get",
     "environ_get",
@@ -196,6 +196,15 @@ const HOST_FUNCTIONS: [&str; 45] = [
     "sock_recv",
     "sock_send",
     "sock_shutdown",
+    // WasmEdge has these besides.
+    "sock_open",
+    "sock_bind",
+    "sock_listen",
+    "sock_connect",
+    "sock_getlocaladdr",
+    "sock_getpeeraddr",
+    "sock_setsockopt",
+    "sock_getsockopt",
 ];
 
 const MEMORY_SIZE: &str = "memory_size";
