@@ -117,6 +117,11 @@ END {
                 next_token()
                 continue
             }
+            # An argument without a name may start with a bracket, which `skip` has to count.
+            if (kind != "name") {
+                skip()
+                continue
+            }
             attribute = token
             next_token()
             if (token != "=") {
