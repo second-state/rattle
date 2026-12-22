@@ -55,6 +55,19 @@ Memory has nothing below 1024, then the stack, the statics and tables, and then 
 
 The last three are errors of the compiler, which name the function.
 
+## On another machine
+
+Rattle's compiler runs on x86-64 Linux. On another machine, such as a Mac, [`tests/wasm/container/run.sh`](../../../tests/wasm/container/run.sh) runs a command in a container for that, which Docker emulates. Its image has what the bootstrap needs, Bazel, and WasmEdge.
+
+```sh
+tests/wasm/container/run.sh ./bootstrap.sh                      # hours, once. Its first stage is enough for `setup`
+tests/wasm/container/run.sh ./wasm.sh setup build/rattle
+tests/wasm/container/run.sh ./wasm.sh examples/wasi_text:wasi_text build/wasi_text.wasm
+echo "some text" | wasmedge build/wasi_text.wasm reverse       # outside the container
+```
+
+The checkout is mounted, so what a command writes to `build/` is there afterwards. A module runs outside the container too, on any machine that has WasmEdge. For a server inside it, `PUBLISH=8080` lets a browser outside reach that port.
+
 ## Testing
 
 ```sh
@@ -62,3 +75,9 @@ tests/wasm/run.sh tests/first_programs/*/ tests/programs/*/
 ```
 
 This runs each `program_test` of those folders on WasmEdge, and expects the output and the status that it has on x86-64. It skips those with foreign code, signals or sockets, and [a list](../../../tests/wasm/unsupported.txt) has the ones that can't pass, with the reasons.
+
+```sh
+tests/wasm/examples.sh
+```
+
+This compiles [the examples](../../../examples/WASM.md) and tests them on WasmEdge: the 49 cases of the calculator, the 103 checks of the web framework over TCP, and a command or a request for each of the others.

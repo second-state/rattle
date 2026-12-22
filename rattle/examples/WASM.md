@@ -18,6 +18,8 @@ A proof is about the source, and about the x86-64 executable that Bazel links. N
 ./wasm.sh examples/wasi_http:wasi_http wasi_http.wasm
 ```
 
+[`tests/wasm/examples.sh`](../tests/wasm/examples.sh) compiles and tests all of them. On a machine that isn't x86-64 Linux, [a container](../compiler/backend/wasm/README.md#on-another-machine) runs these commands.
+
 ```sh
 wasmedge wasi_calc.wasm eval "2 * (3 + 4) ^ 2 - 10 / 4"      # 95.5
 wasmedge wasi_calc.wasm fib 150
