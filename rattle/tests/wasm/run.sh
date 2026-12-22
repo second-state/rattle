@@ -8,6 +8,9 @@
 #
 # `./wasm.sh setup` has to have run. WASMEDGE is the command to run a module with, by default `wasmedge`, and
 # SECONDS_EACH is how long one may take. The tests in unsupported.txt have to fail.
+#
+# This reads a BUILD.bazel without evaluating it, so it can't run a test whose name that computes, as a loop
+# does. Each call that makes such tests is reported once, as `FOLDER:? unseen`.
 
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -88,7 +91,15 @@ report() {
 jobs=0 most_jobs=$(nproc)
 for folder in "$@"; do
   folder=${folder%/}
-  for name in $(awk -f compiler/cli/wasm/targets.awk "$folder/BUILD.bazel" | sed -n 's/^program_test\t//p' | grep -v '?'); do
+  mapfile -t names < <(awk -f compiler/cli/wasm/targets.awk "$folder/BUILD.bazel" | sed -n 's/^program_test\t//p')
+  # No call may be left out without a word.
+  calls=$(awk '{ sub(/#.*/, ""); count += gsub(/program_test\(/, "") } END { print count + 0 }' "$folder/BUILD.bazel")
+  [ "$calls" = ${#names[@]} ] || echo "$folder:? failed: targets.awk reads ${#names[@]} of its $calls calls"
+  for name in "${names[@]}"; do
+    if [ "$name" = "?" ]; then
+      echo "$folder:? unseen: Bazel computes the names of its tests"
+      continue
+    fi
     if [ "$jobs" -ge "$most_jobs" ]; then
       wait -n || true
       jobs=$((jobs - 1))
@@ -101,6 +112,6 @@ wait
 
 sort "$work/report"
 awk '{ count[$2]++ } END {
-  printf "%d ok, %d failed, %d unsupported, %d skipped\n",
-    count["ok"], count["failed:"], count["unsupported:"], count["skipped:"]
+  printf "%d ok, %d failed, %d unsupported, %d skipped, %d unseen\n",
+    count["ok"], count["failed:"], count["unsupported:"], count["skipped:"], count["unseen:"]
   exit count["ok"] == 0 || count["failed:"] > 0 }' "$work/report"
