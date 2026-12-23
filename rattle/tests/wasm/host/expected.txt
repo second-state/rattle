@@ -69,8 +69,12 @@ sock_accept_v2: 0, flags 4
 sock_getpeeraddr_v2: 0, family 1, the listener's port: true
 sock_send_v2: 0, 6 bytes
 sock_recv_v2: 0, second
+full stream returned EAGAIN and stayed blocking
 sock_send_to_v2: 0, 8 bytes
 sock_recv_from_v2: 0, datagram from family 1, \u{7f}\0\0\u{1}, the sender's port: true
+one datagram for 65 and 1024 buffers, 1025 refused
+nonblocking calls respect descriptor rights and flags
+ppoll refused invalid times
 sock_open_v2 for a path: 0
 sock_bind_v2: 0
 sock_listen_v2: 0

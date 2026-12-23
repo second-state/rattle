@@ -22,10 +22,15 @@ scratch=$(mktemp -d /tmp/rattle.XXXXXX)
 trap 'rm -rf "$scratch"' EXIT
 
 status=0
-$WASMEDGE --allow-af-unix --env HOST_TEST=yes --env "HOST_SCRATCH=$scratch" --dir "/scratch:$scratch" \
+timeout -k 5 "${SECONDS_EACH:-60}" "$WASMEDGE" --log-level error --allow-af-unix --env HOST_TEST=yes \
+  --env "HOST_SCRATCH=$scratch" --dir "/scratch:$scratch" \
   "$work/host.wasm" one two > "$work/output" || status=$?
 
+[ "$status" != 124 ] || { echo "failed: the host test timed out" >&2; exit 1; }
 diff tests/wasm/host/expected.txt "$work/output" || { echo "failed: the output is different" >&2; exit 1; }
 [ "$status" = 42 ] || { echo "failed: it exited with $status, not with the 42 that it gave proc_exit" >&2; exit 1; }
-[ -z "$(ls -A "$scratch" | grep -v '^socket$')" ] || { echo "failed: it left files behind" >&2; exit 1; }
+shopt -s dotglob nullglob
+for file in "$scratch"/*; do
+  [[ $file == "$scratch/socket" && -S $file ]] || { echo "failed: it left $file behind" >&2; exit 1; }
+done
 echo "the host's functions pass: $(grep -c . "$work/output") lines"

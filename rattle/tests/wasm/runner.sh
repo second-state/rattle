@@ -8,8 +8,11 @@ cd "$(dirname "$0")/../.."
 
 runner=tests/wasm/run.sh
 reader=compiler/cli/wasm/targets.py
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+root=$(mktemp -d)
+trap 'rm -rf "$root"' EXIT
+# A checkout whose absolute path is too long for a Unix socket.
+work=$root/$(printf '%0110d' 0)
+mkdir "$work"
 
 # Real BUILD files exercise tuples, comprehensions with filters, nested loops, globs and dictionaries.
 "$runner" --list tests/config/BUILD.bazel tests/library/pointers tests/library/formatting > "$work/list"
@@ -87,6 +90,37 @@ for name in core wasi; do
 done
 "$runner" cases > report || { cat report; exit 1; }
 grep -Fxq '4 ok, 0 failed, 2 unsupported, 2 skipped' report
+
+# Inspect the runner's permissions independently of whether this host permits sockets.
+mkdir tests/wasm/sockets ordinary
+for folder in tests/wasm/sockets ordinary; do
+  echo 'program_test(name = "sockets", root = "normal.wat")' > "$folder/BUILD.bazel"
+  cp cases/normal.wat "$folder/"
+done
+cat > "check options" <<'SH'
+#!/usr/bin/env bash
+set -eu
+[ "$1" != validate ] || exit 0
+scratch=${!#}
+[ -d "$scratch" ]
+[[ " $* " == *" --dir $scratch "* ]]
+if [[ " $* " == *"/tests.wasm.sockets.sockets/sockets.wasm "* ]]; then
+  [[ " $* " == *" --allow-af-unix "* ]]
+  [ "${#scratch}" -lt 90 ]
+  touch "$scratch/socket"
+  echo "$scratch" >> paths
+else
+  [[ " $* " != *" --allow-af-unix "* ]]
+  [ "${#scratch}" -gt 107 ]
+fi
+SH
+chmod +x "check options"
+for _ in 1 2; do
+  WASMEDGE="$PWD/check options" "$runner" tests/wasm/sockets ordinary > report || { cat report; exit 1; }
+  grep -Fxq '2 ok, 0 failed, 0 unsupported, 0 skipped' report
+  [ ! -e "$(tail -1 paths)" ]
+done
+[ "$(sort -u paths | wc -l)" = 2 ]
 
 cat > failures/BUILD.bazel <<'BUILD'
 [program_test(name = name, root = "normal.wat") for name in ["unexpected", "unrelated"]]

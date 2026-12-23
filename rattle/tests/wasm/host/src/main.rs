@@ -6,7 +6,7 @@
 //! family.
 
 use std::io::Write;
-use wasi::host;
+use wasi::{calls, host};
 
 /// Memory that the host reads and writes, by offsets. A word keeps every offset that is a multiple of 8
 /// aligned.
@@ -26,7 +26,7 @@ const TEXT: usize = 512;
 const SECOND_TEXT: usize = 768;
 const DATA: usize = 1024;
 const LARGE: usize = 4096;
-const SIZE: usize = 16384;
+const SIZE: usize = LARGE + 1024 * 16;
 
 impl Memory {
     fn new() -> Memory {
@@ -433,6 +433,9 @@ fn second_sockets(memory: &mut Memory, family: u32, place: &[u8], label: &str) {
     let vector = memory.vector(b"", 16);
     let error = host::sock_recv_v2(accepted, vector, 1, 0, memory.at(OUT), memory.at(OUT + 4));
     say("sock_recv_v2", error, memory.text(DATA, memory.u32(OUT) as usize));
+    if family == INET {
+        full_stream(memory, client);
+    }
     for file in [client, accepted, listener] {
         host::fd_close(file);
     }
@@ -467,8 +470,103 @@ fn second_datagrams(memory: &mut Memory) {
         came.swap_bytes() as u32 == senders_port
     );
     say("sock_recv_from_v2", error, what);
+    messages(memory, from, to, port);
     host::fd_close(from);
     host::fd_close(to);
+}
+
+// Exercise the Linux wrappers as well as the raw imports above. A Linux header and
+// each of its buffers have 64-bit words even though the host takes 32-bit addresses.
+const DONTWAIT: usize = 0x40;
+
+fn message(memory: &mut Memory, count: usize, size: usize) -> usize {
+    memory.clear(TEXT, 56);
+    let vectors = memory.at(LARGE);
+    memory.set_number(TEXT + 16, 8, vectors as u64);
+    memory.set_number(TEXT + 24, 8, count as u64);
+    for index in 0..count {
+        let start = memory.at(DATA + index * size);
+        memory.set_number(LARGE + index * 16, 8, start as u64);
+        memory.set_number(LARGE + index * 16 + 8, 8, size as u64);
+    }
+    memory.at(TEXT) as usize
+}
+
+fn flags(memory: &Memory, file: u32) -> u64 {
+    assert_eq!(host::fd_fdstat_get(file, memory.at(OUT)), 0);
+    memory.number(OUT + 2, 2)
+}
+
+fn full_stream(memory: &mut Memory, client: u32) {
+    // The peer never reads. A lost MSG_DONTWAIT would hang here until host.sh's timeout.
+    memory.set_u32(DATA, 4096);
+    assert_eq!(host::sock_setsockopt(client, 0, 5, memory.at(DATA), 4), 0);
+    let header = message(memory, 1, 2048);
+    let mut sent = 0;
+    for _ in 0..4096 {
+        sent = calls::sendmsg(client as usize, header, DONTWAIT);
+        if sent <= 0 {
+            break;
+        }
+    }
+    assert_eq!(sent, -11);
+    assert_eq!(flags(memory, client), 0);
+    println!("full stream returned EAGAIN and stayed blocking");
+}
+
+fn messages(memory: &mut Memory, from: u32, to: u32, port: u32) {
+    let (sender, receiver) = (from as usize, to as usize);
+    memory.clear(STORAGE, 16);
+    memory.set_number(STORAGE, 2, 2);
+    memory.set_number(STORAGE + 2, 2, (port as u16).swap_bytes() as u64);
+    memory.put(STORAGE + 4, &LOOPBACK);
+    let address = memory.at(STORAGE) as usize;
+    for count in [65, 1024] {
+        let header = message(memory, count, 1);
+        memory.set_number(TEXT, 8, address as u64);
+        memory.set_number(TEXT + 8, 8, 16);
+        memory.set_byte(DATA + count - 1, 42);
+        assert_eq!(calls::sendmsg(sender, header, DONTWAIT), count as isize);
+        assert_eq!(flags(memory, from), 0);
+        memory.clear(TEXT, 16);
+        memory.set_byte(DATA + count - 1, 0);
+        assert_eq!(calls::recvmsg(receiver, header, DONTWAIT), count as isize);
+        assert_eq!(memory.byte(DATA + count - 1), 42);
+        assert_eq!(flags(memory, to), 0);
+        assert_eq!(calls::recvmsg(receiver, header, DONTWAIT), -11);
+        assert_eq!(flags(memory, to), 0);
+    }
+    let header = memory.at(TEXT) as usize;
+    memory.set_number(TEXT + 24, 8, 1025);
+    assert_eq!(calls::sendmsg(sender, header, 0), -90);
+    assert_eq!(calls::recvmsg(receiver, header, 0), -90);
+    println!("one datagram for 65 and 1024 buffers, 1025 refused");
+
+    // A failed mode change must leave a queued message untouched.
+    let data = memory.at(DATA) as usize;
+    assert_eq!(calls::sendto(sender, data, 1, DONTWAIT, address, 16), 1);
+    assert_eq!(flags(memory, from), 0);
+    assert_eq!(flags(memory, to), 0);
+    let rights = memory.number(OUT + 8, 8) & !8;
+    assert_eq!(host::fd_fdstat_set_rights(to, rights, 0), 0);
+    let header = message(memory, 1, 1);
+    assert_eq!(calls::recvmsg(receiver, header, DONTWAIT), -1);
+    assert_eq!(calls::sendto(receiver, data, 1, DONTWAIT, address, 16), -1);
+    assert_eq!(calls::recvmsg(receiver, header, 0), 1);
+    assert_eq!(host::fd_fdstat_set_flags(from, 4), 0);
+    assert_eq!(calls::recvmsg(sender, header, DONTWAIT), -11);
+    assert_eq!(flags(memory, from), 4);
+    println!("nonblocking calls respect descriptor rights and flags");
+
+    // A writable descriptor keeps even a broken timeout conversion from hanging.
+    memory.set_u32(VECTOR, from);
+    memory.set_u32(VECTOR + 4, 4);
+    for (seconds, nanos) in [(!0u64, 0), (0, !0u64), (0, 1_000_000_000)] {
+        memory.set_number(DATA, 8, seconds);
+        memory.set_number(DATA + 8, 8, nanos);
+        assert_eq!(calls::ppoll(memory.at(VECTOR) as usize, 1, data), -22);
+    }
+    println!("ppoll refused invalid times");
 }
 
 /// One result has room for an address and a name, which the host fills in.

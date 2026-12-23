@@ -57,9 +57,13 @@ def main():
     if missing := imports.keys() - allowed:
         sys.exit(f"missing WASI imports in the backend: {sorted(missing)}")
     if unused := allowed - imports.keys():
-        print("Backend names without a runtime declaration:", ", ".join(sorted(unused)))
+        sys.exit(f"backend names without a runtime declaration: {sorted(unused)}")
+    guest = (ROOT / "tests/wasm/host/src/main.rs").read_text()
+    if untested := allowed - set(re.findall(r"\bhost::(\w+)\s*\(", guest)):
+        sys.exit(f"imports missing from the host test: {sorted(untested)}")
 
-    engine = shlex.split(os.environ.get("WASMEDGE", "wasmedge"))
+    command = os.environ.get("WASMEDGE", "wasmedge")
+    engine = [command] if os.access(command, os.X_OK) else shlex.split(command)
     with tempfile.TemporaryDirectory() as work:
         path = Path(work) / "imports.wat"
         lines = [f'  (import "{module}" "{name}" (func {sig}))' for name, sig in imports.items()]

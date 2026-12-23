@@ -30,7 +30,11 @@ mapfile -t labels < <(grep -v $'^\t' "$targets")
 
 work=$PWD/build/wasm/tests
 mkdir -p "$work"
-read -r -a engine <<< "${WASMEDGE:-wasmedge}"
+if [ -x "${WASMEDGE:-}" ]; then
+  engine=("$WASMEDGE")
+else
+  read -r -a engine <<< "${WASMEDGE:-wasmedge}"
+fi
 limit=(timeout -k 5 "${SECONDS_EACH:-600}")
 
 # WasmEdge traps for a program that would die of a signal. Its own limit on call depth is in bytes.
@@ -60,7 +64,7 @@ run_test() (
 
   folder=$work/${1////.}.$2 module=$work/${1////.}.$2/$2.wasm
   rm -rf "$folder"
-  mkdir -p "$folder/scratch"
+  mkdir -p "$folder"
   "${limit[@]}" ./wasm.sh "$1:$2" "$module" > "$folder/compiler" 2>&1 || {
     got=$?
     if [ "$got" = 124 ]; then
@@ -79,8 +83,18 @@ run_test() (
     return
   }
 
-  options=(--dir ".:$PWD:readonly" --dir /dev --dir "$folder/scratch") arguments=("$folder/scratch")
-  if [ "$1:$2" = tests/wasm/sockets:sockets ]; then options+=(--allow-af-unix); fi
+  options=(--dir ".:$PWD:readonly" --dir /dev)
+  if [ "$1:$2" = tests/wasm/sockets:sockets ]; then
+    # AF_UNIX uses a short host path. WASI must see the same path to unlink it.
+    scratch=$(mktemp -d /tmp/rattle.XXXXXXXX)
+    trap 'rm -rf "$scratch"' EXIT
+    options+=(--allow-af-unix)
+  else
+    scratch=$folder/scratch
+    mkdir -p "$scratch"
+  fi
+  options+=(--dir "$scratch")
+  arguments=("$scratch")
   if [ "${values[arguments]+set}" ]; then
     mapfile -t -d $'\t' arguments < <(printf '%s\t' "${values[arguments]}")
   fi

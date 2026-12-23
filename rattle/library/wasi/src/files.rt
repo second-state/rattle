@@ -7,7 +7,7 @@ use crate::host;
 use crate::memory::{address_of, low, place_of, read, write};
 
 /// How many buffers one call passes on, as on Linux. It may move fewer bytes than it is asked to.
-const MOST_BUFFERS: usize = 1024;
+pub const MOST_BUFFERS: usize = 1024;
 
 /// A buffer's address and size, as the host wants them.
 type Buffer = [u32; 2];

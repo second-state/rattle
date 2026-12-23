@@ -627,15 +627,15 @@ pub fn sendto(
     file: usize,
     bytes: usize,
     size: usize,
-    _: usize,
+    flags: usize,
     address: usize,
     address_size: usize,
 ) -> isize {
-    sockets::send(file, bytes, size, address, address_size)
+    sockets::send(file, bytes, size, flags, address, address_size)
 }
 
-pub fn sendmsg(file: usize, header: usize) -> isize {
-    sockets::send_message(file, header)
+pub fn sendmsg(file: usize, header: usize, flags: usize) -> isize {
+    sockets::send_message(file, header, flags)
 }
 
 pub fn recvmsg(file: usize, header: usize, flags: usize) -> isize {
@@ -743,7 +743,9 @@ pub fn ppoll(entries: usize, count: usize, time: usize) -> isize {
     if time == 0 {
         return sockets::poll(entries, count, !0);
     }
-    let [seconds, nanoseconds]: [u64; 2] = load(time);
+    let Some([seconds, nanoseconds]) = clocks::wait_time(time) else {
+        return INVALID;
+    };
     let milliseconds = seconds
         .saturating_mul(1000)
         .saturating_add((nanoseconds + 999_999) / 1_000_000);

@@ -10,6 +10,7 @@
 //! comes 4 bytes later for IPv6, or the path.
 
 use crate::errors::{INVALID, answer, number};
+use crate::files::MOST_BUFFERS;
 use crate::host;
 use crate::memory::{address_of, copy, low, place_of, read, write};
 
@@ -61,7 +62,11 @@ pub fn open(family: usize, kind: usize) -> isize {
     }
     let file: u32 = read(address_of(&raw const file));
     if kind & NEVER_BLOCKS != 0 {
-        host::fd_fdstat_set_flags(file, HOST_NEVER_BLOCKS);
+        let error = host::fd_fdstat_set_flags(file, HOST_NEVER_BLOCKS);
+        if error != 0 {
+            host::fd_close(file);
+            return answer(error, 0);
+        }
     }
     file as isize
 }
@@ -227,6 +232,31 @@ const PEEKS: usize = 2;
 const WAITS_NOT: usize = 0x40;
 const WAITS_FOR_ALL: usize = 0x100;
 
+/// WasmEdge has no MSG_DONTWAIT. Change the descriptor only for this call and restore
+/// its flags even if the transfer fails. No other thread runs during a host call.
+fn with_flags<F: FnOnce() -> isize + Drop>(file: usize, flags: usize, transfer: F) -> isize {
+    if flags & WAITS_NOT == 0 {
+        return transfer();
+    }
+    let file = low(file);
+    let state = [0u64; 3];
+    let error = host::fd_fdstat_get(file, place_of(&raw const state));
+    if error != 0 {
+        return answer(error, 0);
+    }
+    let before = read::<u16>(address_of(&raw const state) + 2) as u32;
+    if before & HOST_NEVER_BLOCKS != 0 {
+        return transfer();
+    }
+    let error = host::fd_fdstat_set_flags(file, before | HOST_NEVER_BLOCKS);
+    if error != 0 {
+        return answer(error, 0);
+    }
+    let result = transfer();
+    let error = host::fd_fdstat_set_flags(file, before);
+    if error != 0 { answer(error, 0) } else { result }
+}
+
 /// Receives, and writes the `sockaddr` of where it came from if the caller wants that.
 pub fn receive(
     file: usize,
@@ -251,29 +281,20 @@ fn receive_each(
     size_at: usize,
     said_at: usize,
 ) -> isize {
-    // The host has no flag to receive without waiting, so the socket is one that never blocks meanwhile.
-    if flags & WAITS_NOT != 0 {
-        let state = [0u64; 3];
-        let error = host::fd_fdstat_get(low(file), place_of(&raw const state));
-        if error != 0 {
-            return answer(error, 0);
-        }
-        let before = read::<u16>(address_of(&raw const state) + 2) as u32;
-        if before & HOST_NEVER_BLOCKS == 0 {
-            host::fd_fdstat_set_flags(low(file), before | HOST_NEVER_BLOCKS);
-            let result = receive_each(
-                file,
-                vectors,
-                count,
-                flags & !WAITS_NOT,
-                address,
-                size_at,
-                said_at,
-            );
-            host::fd_fdstat_set_flags(low(file), before);
-            return result;
-        }
-    }
+    with_flags(file, flags, move || {
+        receive_from_host(file, vectors, count, flags, address, size_at, said_at)
+    })
+}
+
+fn receive_from_host(
+    file: usize,
+    vectors: u32,
+    count: u32,
+    flags: usize,
+    address: usize,
+    size_at: usize,
+    said_at: usize,
+) -> isize {
     let (received, said) = (0u32, 0u32);
     let host_flags = (if flags & PEEKS != 0 { 1 } else { 0 })
         | (if flags & WAITS_FOR_ALL != 0 { 2 } else { 0 });
@@ -325,12 +346,30 @@ fn receive_each(
     read::<u32>(address_of(&raw const received)) as isize
 }
 
-pub fn send(file: usize, bytes: usize, size: usize, address: usize, address_size: usize) -> isize {
+pub fn send(
+    file: usize,
+    bytes: usize,
+    size: usize,
+    flags: usize,
+    address: usize,
+    address_size: usize,
+) -> isize {
     let vector = [low(bytes), low(size)];
-    send_each(file, place_of(&raw const vector), 1, address, address_size)
+    send_each(file, place_of(&raw const vector), 1, flags, address, address_size)
 }
 
-fn send_each(file: usize, vectors: u32, count: u32, address: usize, address_size: usize) -> isize {
+fn send_each(
+    file: usize,
+    vectors: u32,
+    count: u32,
+    flags: usize,
+    address: usize,
+    address_size: usize,
+) -> isize {
+    with_flags(file, flags, move || send_to_host(file, vectors, count, address, address_size))
+}
+
+fn send_to_host(file: usize, vectors: u32, count: u32, address: usize, address_size: usize) -> isize {
     let sent = 0u32;
     if address == 0 || address_size == 0 {
         let error = host::sock_send_v2(
@@ -362,8 +401,6 @@ fn send_each(file: usize, vectors: u32, count: u32, address: usize, address_size
 
 // ---- Messages
 
-/// How many buffers a message may have.
-const MOST_BUFFERS: usize = 64;
 const MESSAGE_TOO_LONG: isize = -90;
 /// Linux's flag, and the host's, for a message that didn't fit.
 const CUT_SHORT: u32 = 0x20;
@@ -386,14 +423,14 @@ fn buffers_of(header: usize, passed: usize) -> Result<u32, isize> {
     Ok(count as u32)
 }
 
-pub fn send_message(file: usize, header: usize) -> isize {
+pub fn send_message(file: usize, header: usize, flags: usize) -> isize {
     let passed = [[0u32; 2]; MOST_BUFFERS];
     let count = match buffers_of(header, address_of(&raw const passed)) {
         Ok(count) => count,
         Err(error) => return error,
     };
     let (address, size): (usize, u32) = (read(header), read(header + 8));
-    send_each(file, place_of(&raw const passed), count, address, size as usize)
+    send_each(file, place_of(&raw const passed), count, flags, address, size as usize)
 }
 
 /// Nothing comes besides the bytes here, such as a file that the other end passes.

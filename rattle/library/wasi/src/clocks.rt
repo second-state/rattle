@@ -47,15 +47,24 @@ pub fn resolution(clock: usize, target: usize) -> isize {
     answer(error, 0)
 }
 
+/// Linux's timespec has two signed words. Both must be nonnegative for a wait.
+pub fn wait_time(time: usize) -> Option<[u64; 2]> {
+    let [seconds, nanoseconds]: [u64; 2] = read(time);
+    if nanoseconds >= SECOND || seconds >> 63 == 1 {
+        None
+    } else {
+        Some([seconds, nanoseconds])
+    }
+}
+
 /// Sleeps for a time that is given as Linux wants it, or until then.
 pub fn sleep(clock: usize, is_end: bool, time: usize, left: usize) -> isize {
     let Some(clock) = host_clock(clock) else {
         return INVALID;
     };
-    let [seconds, nanoseconds]: [u64; 2] = read(time);
-    if nanoseconds >= SECOND || seconds >> 63 == 1 {
+    let Some([seconds, nanoseconds]) = wait_time(time) else {
         return INVALID;
-    }
+    };
     let error = pause(
         clock,
         is_end,
