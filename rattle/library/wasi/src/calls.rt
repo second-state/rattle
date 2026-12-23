@@ -595,7 +595,7 @@ pub fn shutdown(file: usize, how: usize) -> isize {
 }
 
 pub fn recvfrom_no_address(file: usize, buffer: usize, size: usize, flags: usize) -> isize {
-    sockets::receive(file, buffer, size, flags)
+    sockets::receive(file, buffer, size, flags, 0, 0)
 }
 
 pub fn recvfrom(
@@ -606,15 +606,7 @@ pub fn recvfrom(
     address: usize,
     size_at: usize,
 ) -> isize {
-    let received = sockets::receive(file, buffer, size, flags);
-    if received >= 0
-        && address != 0
-        && size_at != 0
-        && sockets::name(file, address, size_at, true) != 0
-    {
-        store(size_at, 0u32);
-    }
-    received
+    sockets::receive(file, buffer, size, flags, address, size_at)
 }
 
 pub fn sendto(
@@ -648,13 +640,13 @@ pub fn setsockopt_sndtimeo(file: usize, _: usize, _: usize, value: usize, size: 
     sockets::set(file, sockets::SEND_TIMEOUT, value, size, 16)
 }
 
-/// The host has no option for these. Without the first, small writes are only delayed.
+/// The host has no option for these, and a program is told so: it would otherwise take the option for set.
 pub fn setsockopt_nodelay() -> isize {
-    0
+    NOT_SUPPORTED
 }
 
 pub fn setsockopt_reuseport() -> isize {
-    0
+    NOT_SUPPORTED
 }
 
 pub fn getsockopt_error(file: usize, _: usize, _: usize, value: usize, size_at: usize) -> isize {

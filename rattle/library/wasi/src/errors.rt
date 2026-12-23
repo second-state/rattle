@@ -21,13 +21,20 @@ static NUMBERS: [u8; 77] = [
     30, 29, 3, 116, 110, 26, 18, 1,
 ];
 
+/// Linux's number for one of the host's errors, which is 0 for none.
+pub fn number(error: u32) -> u32 {
+    if error < 77 {
+        NUMBERS[error as usize] as u32
+    } else {
+        22
+    }
+}
+
 /// What a call gives: this result, or the negated number of its error.
 pub fn answer(error: u32, result: usize) -> isize {
     if error == 0 {
         result as isize
-    } else if error < 77 {
-        0 - NUMBERS[error as usize] as isize
     } else {
-        INVALID
+        0 - number(error) as isize
     }
 }

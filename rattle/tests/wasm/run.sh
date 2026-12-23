@@ -46,7 +46,7 @@ run_test() (
   local reason=$3
   declare -A values
   while IFS= read -r line; do values[${line%%$'\t'*}]=${line#*$'\t'}; done < <(attributes_of "$1:$2")
-  for attribute in cc_deps rust_deps uses_core processor signal loopback table_space; do
+  for attribute in cc_deps rust_deps uses_core processor signal table_space; do
     [ -z "${values[$attribute]+set}" ] || { echo "skipped: it has $attribute"; return; }
   done
   if [[ $mode != --include-manual && $'\t'${values[tags]:-}$'\t' == *$'\tmanual\t'* ]]; then

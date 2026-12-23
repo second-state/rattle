@@ -49,7 +49,7 @@ Memory has nothing below 1024, then the stack, the statics and tables, and then 
 
 - **Threads that take turns.** A thread that waits for one that waits for it, such as over a full channel, ends the program with a message. If it waits in a loop of its own, it never ends.
 - **Stack sizes.** A thread runs on the stack of the one that waits for it, so the size that it asks for is ignored, even one that Linux would refuse. `wasm.sh` doesn't read a target's `stack_size` either, so pass `--stack-size` where that matters.
-- **What WASI's first preview has no calls for**: pipes, copying descriptors, signals and other processes. Of sockets, there is TCP and UDP over IPv4 and IPv6, with timeouts. There are no sockets of the `AF_UNIX` family, no names to look up, and few options. Files have no owners, and always seem to have the usual permissions.
+- **What WASI's first preview has no calls for**: pipes, copying descriptors, signals and other processes. Of sockets, there is TCP and UDP over IPv4 and IPv6, with timeouts. There are no sockets of the `AF_UNIX` family, no names to look up, and few options: setting one that the host lacks, like `TCP_NODELAY`, is an error. Files have no owners, and always seem to have the usual permissions.
 - **Many `dyn`s opened inside each other.** The innermost code is compiled for each combination of the types that they can have, and more than 4096 copies are refused.
 - The vector operations for SHA-256, `ShuffleBy`, and masked operations on 128-bit lanes.
 - Pointers to a generic method of a `dyn`, and an `await` inside code that opens a `dyn`.
@@ -78,7 +78,7 @@ tests/wasm/run.sh tests/first_programs/*/BUILD.bazel tests/programs/*/BUILD.baze
 WASMEDGE="wasmedge --run-mode jit" tests/wasm/run.sh tests/main
 ```
 
-The runner validates each module with `wasmedge validate --wasm-2` and compares its output and status with the x86-64 test's expectations. It skips tests that need foreign code, signals, sockets, processor features, table limits or generated inputs and outputs. Pass `--include-manual` to include large manual tests. Two of these compile 80,000 functions each. `SECONDS_EACH` limits compilation, validation and execution separately to 600 seconds each by default.
+The runner validates each module with `wasmedge validate --wasm-2` and compares its output and status with the x86-64 test's expectations. It skips tests that need foreign code, signals, processor features, table limits or generated inputs and outputs. Pass `--include-manual` to include large manual tests. Two of these compile 80,000 functions each. `SECONDS_EACH` limits compilation, validation and execution separately to 600 seconds each by default.
 
 [`unsupported.txt`](../../../tests/wasm/unsupported.txt) records expected mismatches. An unexpected pass fails the run. Only entries marked `compile:` can accept a compiler rejection, and the diagnostic must match. Only `wait:` entries can accept an execution timeout. Check `build/wasm/tests/report` and the per-test logs in that directory for details.
 

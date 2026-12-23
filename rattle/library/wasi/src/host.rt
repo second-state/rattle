@@ -68,6 +68,28 @@ unsafe extern "Rattle" {
     pub safe fn sock_setsockopt(file: u32, level: u32, option: u32, value: u32, size: u32) -> u32;
     pub safe fn sock_getsockopt(file: u32, level: u32, option: u32, value: u32, size: u32) -> u32;
 
+    /// These take an address of 128 bytes, whose first 16 bits are its family. A socket needs no peer for
+    /// them, and the first gives the port in the network's order.
+    pub safe fn sock_recv_from_v2(
+        file: u32,
+        vectors: u32,
+        count: u32,
+        address: u32,
+        flags: u32,
+        port: u32,
+        moved: u32,
+        said: u32,
+    ) -> u32;
+    pub safe fn sock_send_to_v2(
+        file: u32,
+        vectors: u32,
+        count: u32,
+        address: u32,
+        port: u32,
+        flags: u32,
+        moved: u32,
+    ) -> u32;
+
     pub safe fn path_create_directory(directory: u32, path: u32, size: u32) -> u32;
     pub safe fn path_filestat_get(
         directory: u32,
