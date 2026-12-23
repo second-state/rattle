@@ -9,7 +9,7 @@
 
 use std::cell::RefCell;
 use std::env;
-use std::io;
+use std::io::{self, Write};
 use std::net::TcpListener;
 use std::rc::Rc;
 use web::{Request, Response, Router, get, json, post};
@@ -153,5 +153,6 @@ fn main() -> io::Result<()> {
         });
     let listener = TcpListener::bind(("0.0.0.0", port))?;
     println!("listening on port {port}, with the files of {folder}");
+    io::stdout().flush()?;
     web::serve(listener, &app)
 }

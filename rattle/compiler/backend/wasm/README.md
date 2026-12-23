@@ -42,10 +42,12 @@ Memory has nothing below 1024, then the stack, the statics and tables, and then 
 - `calls.rt` has a function for each of Linux's system calls that the library makes and WASI can do. The other calls fail with `ENOSYS`.
 - `host.rt` declares WASI's functions. A call to one becomes an import.
 - `sockets.rt` has Linux's calls on sockets, over the ones that WasmEdge adds to WASI. Only a program that makes such a call imports them, and it then runs on no other host. [The examples](../../../examples/WASM.md) have HTTP servers.
-
-`host.rt` declares every function that WasmEdge 0.19.0 has in `wasi_snapshot_preview1`, which are 69. The library's calls reach most of them. A program gets at the others, such as `sock_getaddrinfo`, `fd_renumber` and `proc_raise`, by depending on `//library/wasi` and calling `wasi::host`, as [`tests/wasm/host`](../../../tests/wasm/host/src/main.rs) does for each of them.
 - `arithmetic.rt` and `floats.rt` do what no instruction does, such as 128-bit division and a fused multiply-add.
 - `threads.rt` runs threads one at a time. A new thread waits until another one waits for something, or seems to by its atomic operations. Then it runs to its end.
+
+`host.rt` declares all 69 functions that WasmEdge 0.19.0 has in `wasi_snapshot_preview1`. The library's calls reach most of them. A program gets at the others, such as `sock_getaddrinfo`, `fd_renumber` and `proc_raise`, by depending on `//library/wasi` and calling `wasi::host`, as [`tests/wasm/host`](../../../tests/wasm/host/src/main.rs) does for each of them.
+
+WasmEdge has no per-call `MSG_DONTWAIT`. On a blocking socket the runtime sets the descriptor to nonblocking for a single send or receive and restores its flags afterwards. This relies on running one thread at a time. If the descriptor lacks the right to change flags, the call fails before transferring bytes. A vectored message uses one host call for up to 1,024 buffers.
 
 ## What is missing
 
@@ -70,21 +72,23 @@ tests/wasm/container/run.sh ./wasm.sh examples/wasi_text:wasi_text build/wasi_te
 echo "some text" | wasmedge build/wasi_text.wasm reverse       # outside the container
 ```
 
-The checkout is mounted, so what a command writes to `build/` is there afterwards. A module runs outside the container too, on any machine that has WasmEdge. For a server inside it, `PUBLISH=8080` lets a browser outside reach that port.
+The checkout is mounted, so what a command writes to `build/` is there afterwards. The wrapper uses the caller's user and group IDs, or container root when rootless Docker maps it to the caller. Bazel and Cargo use a volume named `rattle-cache-UID-GID`. A module runs outside the container too, on any machine that has WasmEdge. For a server inside it, `PUBLISH=8080` lets a browser outside reach that port.
 
 ## Testing
 
-Run these commands from `rattle/`. The first three checks work before the compiler is built.
+Run these checks from `rattle/` before building the compiler.
 
 ```sh
 tests/wasm/run.sh --list tests/library/formatting tests/config
 python3 tests/wasm/imports.py
 tests/wasm/runner.sh
+python3 -B tests/wasm/scripts.py
 ```
 
 - `--list` prints one label per test, including skipped and manual tests. It needs no WasmEdge installation.
-- [`imports.py`](../../../tests/wasm/imports.py) builds a small WAT module with the signatures declared in `library/wasi/src/host.rt`. WasmEdge 0.19.0 links it and runs an empty entry point. This checks names and types. Calling the functions and checking the compiler's encoding require separate tests.
+- [`imports.py`](../../../tests/wasm/imports.py) checks that the backend and `host.rt` name the same functions and the host test calls each one. WasmEdge 0.19.0 links a small WAT module with the declared signatures and runs an empty entry point. Calling the functions and checking the compiler's encoding require separate tests.
 - [`runner.sh`](../../../tests/wasm/runner.sh) uses WABT's `wat2wasm` in place of the Rattle compiler. It checks the scripts against WasmEdge, including a trap, a missing import, an invalid module and an unrelated compilation failure for a test with a known limitation.
+- [`scripts.py`](../../../tests/wasm/scripts.py) checks that the web tests preserve existing files, that another listener cannot make a server test pass, and that the container wrapper selects the expected user and cache. It opens a loopback port and uses a stand-in for Docker.
 
 After `./wasm.sh setup`, run the programs themselves.
 
@@ -101,13 +105,16 @@ The runner validates each module with `wasmedge validate --wasm-2` and compares 
 tests/wasm/examples.sh
 ```
 
-This compiles [the examples](../../../examples/WASM.md) and tests them on WasmEdge: the 49 cases of the calculator, the 125 checks of the web framework over TCP, the limits of the server in one file, and a command or a request for each of the others.
+This compiles [the examples](../../../examples/WASM.md) and tests them on WasmEdge. It runs the calculator's 49 cases, 125 checks of the web framework over TCP, eight checks of the single-file server, and commands for the text and terminal programs. Both servers must report that they bound their port before the tests start. The web demo uses a temporary copy of its assets. Set `PORT` to choose the first of two consecutive ports, by default 18080 and 18081.
 
 ```sh
 tests/wasm/host.sh
+tests/wasm/run.sh tests/wasm/peers tests/wasm/sockets
 ```
 
-This runs a program that calls each of the host's 69 functions, and compares what they give with [what is expected](../../../tests/wasm/host/expected.txt). `run.sh` also runs [`tests/wasm/sockets`](../../../tests/wasm/sockets/src/main.rs), which uses the library's sockets of each kind.
+`host.sh` compares the results of all 69 imports with [the expected output](../../../tests/wasm/host/expected.txt). It also exercises the Linux wrappers with a full send buffer, restricted descriptor rights, large vectored datagrams and invalid `ppoll` timeouts. Its execution timeout defaults to 60 seconds. Set `WASMEDGE` to the executable path for `host.sh` and `examples.sh`.
+
+The second command exercises the standard library's sockets. WasmEdge resolves Unix socket paths directly on the host. Only `host.sh` and the `tests/wasm/sockets:sockets` program get `--allow-af-unix`. Each uses a fresh short directory under `/tmp` and removes it on exit.
 
 ### How tests are found
 
@@ -120,4 +127,4 @@ mapfile -t files < <(git grep -l 'program_test(' -- '**/BUILD.bazel')
 tests/wasm/run.sh --list "${files[@]}"
 ```
 
-The initial inventory has 1,088 distinct tests, including 191 produced by 31 comprehensions. Three calls to a different rule of the same name in `compiler/` take a prebuilt `program` and are excluded. The inventory measures discovery. Run the same command without `--list` to get execution results.
+The inventory has 1,090 distinct tests, including 191 produced by 31 comprehensions. Three calls to a different rule of the same name in `compiler/` take a prebuilt `program` and are excluded. The inventory measures discovery. Run the same command without `--list` to get execution results.

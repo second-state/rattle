@@ -216,6 +216,7 @@ fn main() -> io::Result<()> {
     let port = env::args().nth(1).and_then(|it| it.parse().ok()).unwrap_or(8080u16);
     let listener = TcpListener::bind(("0.0.0.0", port))?;
     println!("listening on port {port}");
+    io::stdout().flush()?;
     let mut served = 0;
     for stream in listener.incoming() {
         match stream.and_then(|stream| handle(stream, served)) {

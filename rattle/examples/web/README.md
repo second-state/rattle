@@ -78,10 +78,10 @@ For WasmEdge, `wasm.sh` compiles the demonstration with the crates below it:
 ```sh
 ./wasm.sh setup build/rattle    # once
 ./wasm.sh examples/web/demo:web_demo web_demo.wasm
-cd examples/web/demo && wasmedge --dir .:. web_demo.wasm 8080 public
 python3 examples/web/tests/e2e.py web_demo.wasm --runner wasmedge
+wasmedge --dir public:examples/web/demo/public web_demo.wasm 8080 public
 ```
 
-[`tests/e2e.py`](tests/e2e.py) starts the demonstration, sends it requests over TCP and checks each answer: 125 checks of routes, parameters, methods, state, hooks, files, paths that try to leave the folder, malformed and oversized requests, clients that stall, and 200 requests in a row. They pass on the Linux executable, and in WasmEdge 0.14.1 and 0.19.0.
+[`tests/e2e.py`](tests/e2e.py) starts the demonstration in a temporary directory with copies of the public assets. It waits for the server to bind its port and prints the server log on failure. Its 125 checks cover routes, parameters, methods, state, hooks, files, paths that try to leave the folder, malformed and oversized requests, clients that stall, and 200 requests in a row.
 
 The demonstration in [`demo`](demo/src/main.rs) has pages, a JSON API that keeps notes in memory, a guarded path, and a folder of files with a page that uses the API.

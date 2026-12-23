@@ -16,6 +16,8 @@ A proof is about the source, and about the x86-64 executable that Bazel links. N
 ./wasm.sh setup build/rattle    # once
 ./wasm.sh examples/wasi_calc:wasi_calc wasi_calc.wasm
 ./wasm.sh examples/wasi_http:wasi_http wasi_http.wasm
+./wasm.sh examples/wasi_text:wasi_text wasi_text.wasm
+./wasm.sh examples/wasi_tui:wasi_tui wasi_tui.wasm
 ```
 
 [`tests/wasm/examples.sh`](../tests/wasm/examples.sh) compiles and tests all of them. On a machine that isn't x86-64 Linux, [a container](../compiler/backend/wasm/README.md#on-another-machine) runs these commands.

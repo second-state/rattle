@@ -3,9 +3,10 @@
 """e2e.py MODULE [--runner wasmedge] [--port 18080]
 
 End-to-end tests of `web`: starts the demonstration (a WebAssembly module, run by WasmEdge) with
-`demo/` as its folder, sends it requests over TCP, and checks each answer. It exits with 1 if any
+a temporary copy of its files, sends it requests over TCP, and checks each answer. It exits with 1 if any
 check fails. Pass `--runner ""` to run MODULE as a native executable."""
-import http.client, json, os, socket, subprocess, sys, time
+import http.client, json, os, shutil, socket, subprocess, sys, tempfile, time
+from pathlib import Path
 
 ARGS = sys.argv[1:]
 def option(name, default):
@@ -13,8 +14,10 @@ def option(name, default):
 
 MODULE = os.path.abspath(ARGS[0])
 RUNNER = option("--runner", "wasmedge")
+if os.path.dirname(RUNNER):
+    RUNNER = os.path.abspath(RUNNER)
 PORT = int(option("--port", "18080"))
-DEMO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "demo")
+DEMO = Path(__file__).resolve().parents[1] / "demo"
 
 failures, passed = [], 0
 
@@ -56,7 +59,7 @@ def text(method, target, body=None, headers=None):
     status, _, got = request(method, target, body, headers)
     return status, got.decode()
 
-def run():
+def run(folder):
     # ---- Functions ----
     check("a literal route", text("GET", "/hello"), (200, "Hello, you!\n"))
     check("a parameter", text("GET", "/hello/Ada"), (200, "Hello, Ada!\n"))
@@ -143,7 +146,7 @@ def run():
 
     # ---- Files ----
     def file(name):
-        return open(os.path.join(DEMO, "public", name), "rb").read()
+        return (folder / "public" / name).read_bytes()
     status, headers, body = request("GET", "/")
     check("the folder's index", (status, headers.get("content-type"), body), (200, "text/html; charset=utf-8", file("index.html")))
     status, headers, body = request("GET", "/css/site.css")
@@ -170,7 +173,7 @@ def run():
                    "/css//../../secret.txt", "/notes.txt%00.html", "/css/..%2F..%2Fsecret.txt"]:
         answer = raw(f"GET {target} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
         check(f"no way out by {target}", (status_of(answer), secret in answer), (404, False))
-    check("the file outside is there", open(os.path.join(DEMO, "secret.txt"), "rb").read().strip(), secret)
+    check("the file outside is there", (folder / "secret.txt").read_bytes().strip(), secret)
     check("two dots in a name are fine", request("GET", "/notes..txt")[0], 404)
     check("a dot part is fine", request("GET", "/./notes.txt")[2], file("notes.txt"))
 
@@ -234,38 +237,47 @@ def run():
         check("200 requests in a row", True, True)
     check("the notes are still there", len(json.loads(request("GET", "/api/notes")[2])), 2)
 
-def main():
-    with open(os.path.join(DEMO, "public", "binary.bin"), "wb") as made:
-        made.write(bytes(range(256)) * 40)
-    with open(os.path.join(DEMO, "secret.txt"), "w") as made:
-        made.write("outside the folder\n")
+def exercise(folder):
+    # Stage only the assets we check. In particular, never open a local binary.bin for writing.
+    for name in ["index.html", "notes.txt", "css/site.css", "js/app.js", "docs/index.html"]:
+        target = folder / "public" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(DEMO / "public" / name, target)
+    (folder / "public/binary.bin").write_bytes(bytes(range(256)) * 40)
+    (folder / "secret.txt").write_text("outside the folder\n")
     command = ([RUNNER, "--dir", ".:."] if RUNNER else []) + [MODULE, str(PORT), "public"]
-    log = open(os.path.join(DEMO, "server.log"), "w")
-    server = subprocess.Popen(command, cwd=DEMO, stdout=log, stderr=subprocess.STDOUT)
+    log = folder / "server.log"
+    with log.open("wb") as output:
+        server = subprocess.Popen(command, cwd=folder, stdout=output, stderr=subprocess.STDOUT)
     try:
-        for _ in range(100):
-            try:
-                socket.create_connection(("127.0.0.1", PORT), timeout=1).close()
+        ready = f"listening on port {PORT}, with the files of public"
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if server.poll() is not None:
+                raise RuntimeError(f"server exited with {server.returncode} before listening")
+            if ready in log.read_text(errors="replace").splitlines():
                 break
-            except OSError:
-                time.sleep(0.1)
+            time.sleep(0.1)
         else:
-            print("the server didn't start; see demo/server.log")
-            return 1
-        try:
-            run()
-        except Exception as error:
-            failures.append(f"the tests stopped: {error!r}")
-            print(f"FAIL the tests stopped: {error!r}")
+            raise RuntimeError("server did not start within 10 seconds")
+        run(folder)
         if server.poll() is not None:
-            failures.append("the server exited")
-            print(f"FAIL the server exited with {server.returncode}")
+            raise RuntimeError(f"server exited with {server.returncode}")
     finally:
         server.kill()
         server.wait()
-        log.close()
-        for name in ["public/binary.bin", "secret.txt"]:
-            os.remove(os.path.join(DEMO, name))
+
+def main():
+    with tempfile.TemporaryDirectory() as work:
+        folder = Path(work)
+        try:
+            exercise(folder)
+        except Exception as error:
+            failures.append(f"the tests stopped: {error!r}")
+            print(f"FAIL {failures[-1]}")
+        log = folder / "server.log"
+        if failures and log.exists():
+            print(log.read_text(errors="replace"), file=sys.stderr)
     print(f"{passed} passed, {len(failures)} failed")
     return 1 if failures else 0
 
