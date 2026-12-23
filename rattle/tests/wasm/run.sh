@@ -80,6 +80,7 @@ run_test() (
   }
 
   options=(--dir ".:$PWD:readonly" --dir /dev --dir "$folder/scratch") arguments=("$folder/scratch")
+  if [ "$1:$2" = tests/wasm/sockets:sockets ]; then options+=(--allow-af-unix); fi
   if [ "${values[arguments]+set}" ]; then
     mapfile -t -d $'\t' arguments < <(printf '%s\t' "${values[arguments]}")
   fi

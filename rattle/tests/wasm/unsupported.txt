@@ -60,12 +60,11 @@ tests/library/threads/dialect:downgrading wait: has threads that take turns
 tests/library/threads/dialect:locking wait: has threads that take turns
 tests/library/threads/dialect:refused asks for a stack that Linux refuses
 
-# WasmEdge's sockets have options of the socket alone, and no pairs.
+# WasmEdge's sockets have options of the socket alone, no pairs, and numbers for descriptors that aren't small.
 library/std/tests/system/dns:server wait: has threads that take turns
-tests/buffer_lists/messages:messages sends a message of several buffers
+tests/buffer_lists/messages:messages needs descriptors below 100
 tests/library/net:options sets options of IP
-tests/library/net:sockets sets an option of TCP, and makes a pair of sockets
+tests/library/net:sockets reads an option of TCP, and makes a pair of sockets
 tests/library/net:threads makes a pair of sockets
 tests/programs/linux/options:options sets options of TCP and IP
 tests/programs/linux/tcp:tcp sets options of TCP
-tests/programs/linux/sockets:sockets asks for a socket's type, and writes an address into too little room

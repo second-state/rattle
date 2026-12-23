@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+
+load("//bazel:rules.bzl", "rattle_binary")
+
+# It calls the host of WebAssembly, so `tests/wasm/host.sh` builds and runs it, and Bazel doesn't.
+rattle_binary(
+    name = "host",
+    proved = False,
+    tags = ["manual"],
+    deps = [
+        "//library/std",
+        "//library/wasi",
+    ],
+)

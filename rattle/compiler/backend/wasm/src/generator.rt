@@ -150,7 +150,7 @@ pub(crate) struct Generator<'a> {
     pub(crate) counter: Option<u32>,
 }
 
-const HOST_FUNCTIONS: [&str; 55] = [
+const HOST_FUNCTIONS: [&str; 69] = [
     "args_get",
     "args_sizes_get",
     "environ_get",
@@ -205,8 +205,22 @@ const HOST_FUNCTIONS: [&str; 55] = [
     "sock_getpeeraddr",
     "sock_setsockopt",
     "sock_getsockopt",
+    "sock_open_v2",
+    "sock_bind_v2",
+    "sock_listen_v2",
+    "sock_accept_v2",
+    "sock_connect_v2",
+    "sock_recv_v2",
+    "sock_recv_from",
     "sock_recv_from_v2",
+    "sock_send_v2",
+    "sock_send_to",
     "sock_send_to_v2",
+    "sock_getlocaladdr_v2",
+    "sock_getpeeraddr_v2",
+    "sock_getaddrinfo",
+    "epoll_oneoff",
+    "proc_raise",
 ];
 
 const MEMORY_SIZE: &str = "memory_size";
