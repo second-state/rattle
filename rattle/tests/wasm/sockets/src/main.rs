@@ -55,7 +55,11 @@ fn datagrams() -> io::Result<()> {
 }
 
 fn paths(folder: &str) -> io::Result<()> {
-    let path = format!("{folder}/socket");
+    // The address of a socket has room for a path of 107 bytes, and a test's directory can be longer.
+    let mut path = format!("{folder}/socket");
+    if path.len() > 100 {
+        path = format!("/tmp/rattle-sockets-{}", std::process::id());
+    }
     let listener = UnixListener::bind(&path)?;
     let mut client = UnixStream::connect(&path)?;
     let (mut server, _) = listener.accept()?;
