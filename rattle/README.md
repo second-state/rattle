@@ -52,7 +52,7 @@ build/bank
 
 ## WebAssembly
 
-`wasm.sh` compiles programs to WebAssembly modules, which [WasmEdge](https://wasmedge.org) can run. No theorem covers them. [The backend's README](compiler/backend/wasm/README.md) says what is missing.
+`wasm.sh` compiles programs to WebAssembly modules, which [WasmEdge](https://wasmedge.org) can run. Setup and builds by label need Python 3.10 or later. No theorem covers these modules. [The backend's README](compiler/backend/wasm/README.md) describes the limits and [checks you can run before bootstrapping](compiler/backend/wasm/README.md#testing).
 
 ```sh
 ./wasm.sh setup build/rattle    # once

@@ -10,7 +10,7 @@ This turns the MIR of a whole program into one WebAssembly module, which imports
 wasmedge build/hello.wasm
 ```
 
-`setup` takes any stage of the compiler, and needs the sources that `bootstrap.sh` generates in `build/`. `wasm.sh` also takes the label of a program that a `BUILD.bazel` has, such as `examples/zlib/compress:compress` or `examples/ray_tracer/demo:demo`.
+`setup` takes any stage of the compiler and needs the sources that `bootstrap.sh` generates in `build/`. Setup and builds by label use Python 3.10 or later with only its standard library. `wasm.sh` also takes the label of a program that a `BUILD.bazel` has, such as `examples/zlib/compress:compress` or `examples/ray_tracer/demo:demo`.
 
 What it runs is `//compiler/cli/wasm:wasm_compiler`, which has the bootstrap compiler's steps and `wasm`. That is a program of its own because `rattle` has a verdict, and so can't depend on a crate without proofs.
 
@@ -58,10 +58,38 @@ The last four are errors of the compiler, which name the function.
 
 ## Testing
 
+Run these commands from `rattle/`. The first three checks work before the compiler is built.
+
 ```sh
-tests/wasm/run.sh tests/first_programs/*/ tests/programs/*/
+tests/wasm/run.sh --list tests/library/formatting tests/config
+python3 tests/wasm/imports.py
+tests/wasm/runner.sh
 ```
 
-This runs each `program_test` of those folders on WasmEdge, and expects the output and the status that it has on x86-64. It skips those with foreign code, signals or sockets, and [a list](../../../tests/wasm/unsupported.txt) has the ones that can't pass, with the reasons.
+- `--list` prints one label per test, including skipped and manual tests. It needs no WasmEdge installation.
+- [`imports.py`](../../../tests/wasm/imports.py) builds a small WAT module with the signatures declared in `library/wasi/src/host.rt`. WasmEdge 0.19.0 links it and runs an empty entry point. This checks names and types. Calling the functions and checking the compiler's encoding require separate tests.
+- [`runner.sh`](../../../tests/wasm/runner.sh) uses WABT's `wat2wasm` in place of the Rattle compiler. It checks the scripts against WasmEdge, including a trap, a missing import, an invalid module and an unrelated compilation failure for a test with a known limitation.
 
-It can't run a test whose name the `BUILD.bazel` computes, as a loop does, and reports each call that makes such tests as `unseen`. The repository has 31 of those calls, for 191 tests. We ran them once with their names written out: 142 passed, 29 were skipped, and 18 failed, which the list has too. The other two have 80,000 functions each, and we stopped compiling them after 45 minutes.
+After `./wasm.sh setup`, run the programs themselves.
+
+```sh
+tests/wasm/run.sh tests/first_programs/*/BUILD.bazel tests/programs/*/BUILD.bazel
+WASMEDGE="wasmedge --run-mode jit" tests/wasm/run.sh tests/main
+```
+
+The runner validates each module with `wasmedge validate --wasm-2` and compares its output and status with the x86-64 test's expectations. It skips tests that need foreign code, signals, sockets, processor features, table limits or generated inputs and outputs. Pass `--include-manual` to include large manual tests. Two of these compile 80,000 functions each. `SECONDS_EACH` limits compilation, validation and execution separately to 600 seconds each by default.
+
+[`unsupported.txt`](../../../tests/wasm/unsupported.txt) records expected mismatches. An unexpected pass fails the run. Only entries marked `compile:` can accept a compiler rejection, and the diagnostic must match. Only `wait:` entries can accept an execution timeout. Check `build/wasm/tests/report` and the per-test logs in that directory for details.
+
+### How tests are found
+
+The compiler and the runner share [`targets.py`](../../cli/wasm/targets.py). It reads the subset of BUILD syntax used here, including comprehensions, package-local file globs, aliases and the default arm of `select`. It never executes a BUILD file or loads a Starlark macro. Unsupported expressions in the required attributes cause an error. Tests hidden inside other macros need Bazel to enumerate them.
+
+To list all direct `program_test` calls, including those in comprehensions, use Bash from `rattle/`.
+
+```sh
+mapfile -t files < <(git grep -l 'program_test(' -- '**/BUILD.bazel')
+tests/wasm/run.sh --list "${files[@]}"
+```
+
+The initial inventory has 1,088 distinct tests, including 191 produced by 31 comprehensions. Three calls to a different rule of the same name in `compiler/` take a prebuilt `program` and are excluded. The inventory measures discovery. Run the same command without `--list` to get execution results.

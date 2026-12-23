@@ -1,45 +1,58 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 
-# Compiles programs to WebAssembly and runs them on WasmEdge. The programs are those that other tests
-# compile for x86-64: each `program_test` in these folders, with its input, arguments, output and status.
+# Compiles program_test targets to WebAssembly and checks their output and status on WasmEdge.
 #
-#   tests/wasm/run.sh [FOLDER]..
+#   tests/wasm/run.sh [--list | --include-manual] [FOLDER|BUILD.bazel]..
 #
-# `./wasm.sh setup` has to have run. WASMEDGE is the command to run a module with, by default `wasmedge`, and
-# SECONDS_EACH is how long one may take. The tests in unsupported.txt have to fail.
-#
-# This reads a BUILD.bazel without evaluating it, so it can't run a test whose name that computes, as a loop
-# does. Each call that makes such tests is reported once, as `FOLDER:? unseen`.
+# --list needs only Python. To run the tests, first run ./wasm.sh setup.
+# WASMEDGE is the command to run a module with. SECONDS_EACH bounds each step.
 
 set -euo pipefail
+shopt -s inherit_errexit
 cd "$(dirname "$0")/../.."
 
-[ $# -gt 0 ] || set -- tests/first_programs/*/
+mode=run
+case ${1:-} in
+  --list | --include-manual) mode=$1; shift ;;
+esac
+[ $# -gt 0 ] || set -- tests/first_programs/*/BUILD.bazel
+
+# Resolve every call before starting any jobs, so a discovery error fails the run.
+targets=$(mktemp)
+trap 'rm -f "$targets"' EXIT
+python3 compiler/cli/wasm/targets.py --tests "$@" > "$targets"
+if [ "$mode" = --list ]; then
+  awk '!/^\t/' "$targets"
+  exit
+fi
+mapfile -t labels < <(grep -v $'^\t' "$targets")
 
 work=$PWD/build/wasm/tests
 mkdir -p "$work"
-WASMEDGE=${WASMEDGE:-wasmedge}
+read -r -a engine <<< "${WASMEDGE:-wasmedge}"
+limit=(timeout -k 5 "${SECONDS_EACH:-600}")
 
-# What WasmEdge exits with when a module traps. A program that would die of a signal does that here.
+# WasmEdge traps for a program that would die of a signal. Its own limit on call depth is in bytes.
 TRAPPED=134
-
-# WasmEdge has a limit on how deep calls nest, in bytes. Some of these programs ask for a stack this large.
 CALL_BYTES=$((1 << 30))
 
 attributes_of() {
-  awk -f compiler/cli/wasm/targets.awk "$1/BUILD.bazel" |
-    awk -v name="$2" -F '\t' '!/^\t/ { on = $1 == "program_test" && $2 == name; next } on { print substr($0, 2) }'
+  awk -v label="$1" '!/^\t/ { on = $0 == label; next } on { print substr($0, 2) }' "$targets"
 }
 
-# run_test FOLDER NAME: prints `ok`, or else what went wrong.
+# run_test FOLDER NAME REASON: distinguish failures of the tools from program mismatches.
 run_test() (
-  set +e
+  local reason=$3
   declare -A values
-  while IFS= read -r line; do values[${line%%$'\t'*}]=${line#*$'\t'}; done < <(attributes_of "$1" "$2")
-  for attribute in cc_deps rust_deps uses_core processor signal loopback table_space program; do
-    [ -z "${values[$attribute]:-}" ] || { echo "skipped: it has $attribute"; return; }
+  while IFS= read -r line; do values[${line%%$'\t'*}]=${line#*$'\t'}; done < <(attributes_of "$1:$2")
+  for attribute in cc_deps rust_deps uses_core processor signal loopback table_space; do
+    [ -z "${values[$attribute]+set}" ] || { echo "skipped: it has $attribute"; return; }
   done
+  if [[ $mode != --include-manual && $'\t'${values[tags]:-}$'\t' == *$'\tmanual\t'* ]]; then
+    echo "skipped: manual test"
+    return
+  fi
   input=/dev/null output=/dev/null
   [ -z "${values[input]:-}" ] || input=$1/${values[input]}
   [ -z "${values[output]:-}" ] || output=$1/${values[output]}
@@ -48,11 +61,26 @@ run_test() (
   folder=$work/${1////.}.$2 module=$work/${1////.}.$2/$2.wasm
   rm -rf "$folder"
   mkdir -p "$folder/scratch"
-  ./wasm.sh "$1:$2" "$module" > "$folder/compiler" 2>&1 ||
-    { echo "failed: it doesn't compile: $(grep -m 1 error "$folder/compiler" || tail -n 1 "$folder/compiler")"; return; }
+  "${limit[@]}" ./wasm.sh "$1:$2" "$module" > "$folder/compiler" 2>&1 || {
+    got=$?
+    if [ "$got" = 124 ]; then
+      echo "failed: compilation timed out"
+    elif [ "$got" = 1 ] && [[ $reason == compile:* ]] && grep -Fq -- "${reason#compile: }" "$folder/compiler"; then
+      echo "unsupported: $reason"
+    else
+      echo "failed: compilation exited with $got: $(grep -m 1 error "$folder/compiler" || tail -n 1 "$folder/compiler")"
+    fi
+    return
+  }
+
+  # An invalid module can give the same exit status as a successful test.
+  "${limit[@]}" "${engine[@]}" validate --wasm-2 "$module" > "$folder/validation" 2>&1 || {
+    echo "failed: validation exited with $?: $(head -n 1 "$folder/validation")"
+    return
+  }
 
   options=(--dir ".:$PWD:readonly" --dir /dev --dir "$folder/scratch") arguments=("$folder/scratch")
-  if [ "${values[arguments]:-}" ]; then
+  if [ "${values[arguments]+set}" ]; then
     mapfile -t -d $'\t' arguments < <(printf '%s\t' "${values[arguments]}")
   fi
   if [ "${values[variables]:-}" ]; then
@@ -63,14 +91,25 @@ run_test() (
   status=${values[status]:-0}
   case $status in PANICKED | OVERFLOWED) status=$TRAPPED ;; esac
 
-  # WasmEdge's log goes to the standard output, after the program's own.
-  timeout "${SECONDS_EACH:-600}" $WASMEDGE --log-level off --stack-size-limit "$CALL_BYTES" "${options[@]}" \
-    "$module" "${arguments[@]}" < "$input" > "$folder/output" 2> "$folder/errors"
-  got=$?
-  if [ $got != "$status" ]; then
-    echo "failed: it exited with $got, not $status: $(grep -v '^$' "$folder/errors" | head -n 1)"
+  # WasmEdge logs errors on stdout, including for traps that some programs expect.
+  log=error
+  [ "$status" != "$TRAPPED" ] || log=off
+  # A guest can return any byte, including timeout's own 124. Collect its status separately.
+  got=$("${limit[@]}" bash -c '"$@" >&3; echo $?' _ "${engine[@]}" --log-level "$log" \
+    --stack-size-limit "$CALL_BYTES" "${options[@]}" "$module" "${arguments[@]}" \
+    < "$input" 3> "$folder/output" 2> "$folder/errors") || {
+    case $? in
+      124) echo "timeout: execution timed out" ;;
+      *) echo "failed: could not run WasmEdge" ;;
+    esac
+    return
+  }
+  if [ "$got" = 1 ] && grep -aqF '[error] instantiation failed:' "$folder/output"; then
+    echo "failed: WasmEdge could not instantiate the module"
+  elif [ "$got" != "$status" ]; then
+    echo "mismatch: it exited with $got, expected $status: $(grep -m 1 . "$folder/errors" || true)"
   elif ! cmp -s "$output" "$folder/output"; then
-    echo "failed: its output is different: $(cmp "$output" "$folder/output" 2>&1)"
+    echo "mismatch: its output is different: $(cmp "$output" "$folder/output" 2>&1 || true)"
   else
     echo ok
   fi
@@ -78,40 +117,34 @@ run_test() (
 
 report() {
   local outcome reason
-  outcome=$(run_test "$1" "$2")
-  reason=$(sed -n "s|^$1:$2 ||p" tests/wasm/unsupported.txt)
-  case $reason,$outcome in
-  ,* | *,skipped:*) ;;
-  *,ok) outcome="failed: it passes, but unsupported.txt has it" ;;
-  *) outcome="unsupported: it $reason" ;;
+  reason=$(awk -v label="$1:$2" '$1 == label { print substr($0, length(label) + 2) }' tests/wasm/unsupported.txt)
+  outcome=$(run_test "$1" "$2" "$reason")
+  case $outcome in
+    ok) [ -z "$reason" ] || outcome="failed: it passes, but unsupported.txt has it" ;;
+    mismatch:* | timeout:*)
+      if [[ $outcome == timeout:* && $reason != wait:* || -z $reason || $reason == compile:* ]]; then
+        outcome="failed:${outcome#*:}"
+      else
+        outcome="unsupported: it ${reason#wait: } ($outcome)"
+      fi ;;
   esac
   printf '%s:%s %s\n' "$1" "$2" "$outcome"
 }
 
 jobs=0 most_jobs=$(nproc)
-for folder in "$@"; do
-  folder=${folder%/}
-  mapfile -t names < <(awk -f compiler/cli/wasm/targets.awk "$folder/BUILD.bazel" | sed -n 's/^program_test\t//p')
-  # No call may be left out without a word.
-  calls=$(awk '{ sub(/#.*/, ""); count += gsub(/program_test\(/, "") } END { print count + 0 }' "$folder/BUILD.bazel")
-  [ "$calls" = ${#names[@]} ] || echo "$folder:? failed: targets.awk reads ${#names[@]} of its $calls calls"
-  for name in "${names[@]}"; do
-    if [ "$name" = "?" ]; then
-      echo "$folder:? unseen: Bazel computes the names of its tests"
-      continue
-    fi
-    if [ "$jobs" -ge "$most_jobs" ]; then
-      wait -n || true
-      jobs=$((jobs - 1))
-    fi
-    report "$folder" "$name" &
-    jobs=$((jobs + 1))
-  done
+for label in "${labels[@]}"; do
+  if [ "$jobs" -ge "$most_jobs" ]; then
+    wait -n || true  # A missing result also fails the count below.
+    jobs=$((jobs - 1))
+  fi
+  report "${label%:*}" "${label#*:}" &
+  jobs=$((jobs + 1))
 done > "$work/report"
 wait
 
 sort "$work/report"
-awk '{ count[$2]++ } END {
-  printf "%d ok, %d failed, %d unsupported, %d skipped, %d unseen\n",
-    count["ok"], count["failed:"], count["unsupported:"], count["skipped:"], count["unseen:"]
+awk -v expected="${#labels[@]}" '{ count[$2]++ } END {
+  printf "%d ok, %d failed, %d unsupported, %d skipped\n",
+    count["ok"], count["failed:"], count["unsupported:"], count["skipped:"]
+  if (NR != expected) { print "incomplete report"; exit 1 }
   exit count["ok"] == 0 || count["failed:"] > 0 }' "$work/report"

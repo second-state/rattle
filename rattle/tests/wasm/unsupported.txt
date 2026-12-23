@@ -1,19 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# Tests that can't pass on WebAssembly, each with the reason. `run.sh` fails if one does pass.
+# Tests that can't pass on WebAssembly. A plain reason expects a mismatch during execution.
+# "wait:" also allows an execution timeout. "compile:" requires the given compiler diagnostic.
+# An unexpected pass or an unrelated failure of the tools fails the run.
 
 # Generic code is compiled for each list of arguments, and for each type that an opened `dyn` may have.
-compiler/backend/abi/tables/tests/nested_openings:nested_openings opens 200 `dyn`s inside each other
+compiler/backend/abi/tables/tests/nested_openings:nested_openings compile: WebAssembly code can't have this many opened `dyn`s inside each other yet
 compiler/backend/abi/tables/tests/races:races measures tables, which there are none of
 
 # A thread runs to its end once it starts, so it can't wait for the one that it interrupts.
-tests/library/deferred:deferred has threads that take turns
-tests/library/io:standard has threads that take turns
-tests/library/threads:notices has threads that take turns
-tests/library/threads:orphans has threads that take turns
-tests/library/threads:turns has threads that take turns
-tests/library/threads/dialect:ending has threads that take turns
-tests/programs/keyed/counting:counting has threads that take turns
+tests/library/deferred:deferred wait: has threads that take turns
+tests/library/io:standard wait: has threads that take turns
+tests/library/threads:notices wait: has threads that take turns
+tests/library/threads:orphans wait: has threads that take turns
+tests/library/threads:turns wait: has threads that take turns
+tests/library/threads/dialect:ending wait: has threads that take turns
+tests/programs/keyed/counting:counting wait: has threads that take turns
 
 # The first preview of WASI has neither pipes nor a way to copy a descriptor.
 library/std/tests/system/no_descriptors:no_descriptors copies descriptors
@@ -38,7 +40,6 @@ tests/library/paths:tree sets permissions
 # An address has 32 bits.
 tests/arrays/patterns:patterns needs 5 GiB
 
-# `run.sh` can't see these, since Bazel computes their names. They failed when we wrote those out.
 # The host limits how deep calls nest, and a thread has no stack of its own.
 tests/config:deeper_overflows needs a limit on the stack
 tests/config:huge_scoped_thread asks for a stack that Linux refuses
@@ -47,14 +48,14 @@ tests/config:in_main_overflows needs a limit on the stack
 tests/config:in_main_overflows_the_default needs a limit on the stack
 tests/config:in_thread_overflows needs a limit on the stack
 tests/config:in_thread_overflows_the_default needs a limit on the stack
-tests/config:large_data has 8 GB of statics
-tests/config:large_data_optimized has 8 GB of statics
+tests/config:large_data compile: WebAssembly code can't have statics this large yet
+tests/config:large_data_optimized compile: WebAssembly code can't have statics this large yet
 tests/config:refused_builder asks for a stack that Linux refuses
 tests/config:small_thread gives a thread a small stack
-tests/library/formatting:printing has threads that take turns
-tests/library/pointers/heap:unclaimed has threads that take turns
-tests/library/threads:locks has threads that take turns
-tests/library/threads/dialect:channels has threads that take turns
-tests/library/threads/dialect:downgrading has threads that take turns
-tests/library/threads/dialect:locking has threads that take turns
+tests/library/formatting:printing wait: has threads that take turns
+tests/library/pointers/heap:unclaimed wait: has threads that take turns
+tests/library/threads:locks wait: has threads that take turns
+tests/library/threads/dialect:channels wait: has threads that take turns
+tests/library/threads/dialect:downgrading wait: has threads that take turns
+tests/library/threads/dialect:locking wait: has threads that take turns
 tests/library/threads/dialect:refused asks for a stack that Linux refuses

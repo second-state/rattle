@@ -33,30 +33,18 @@ absolute() {
   esac
 }
 
-# Lists the attributes of a target, as `ATTRIBUTE VALUE..` with tabs between the words.
-attributes_of() {
-  awk -f compiler/cli/wasm/targets.awk "${1%:*}/BUILD.bazel" |
-    awk -v name="${1#*:}" -F '\t' '!/^\t/ { on = $2 == name; next } on { print substr($0, 2) }'
+# Read the graph once, before starting any jobs. Labels come after their dependencies.
+read_crates() {
+  python3 compiler/cli/wasm/targets.py --crates "$@" > "$scratch/targets"
+  mapfile -t labels < <(grep -v $'^\t' "$scratch/targets")
 }
 
 # attribute LABEL NAME: its words, one a line.
 attribute() {
-  attributes_of "$1" | awk -v name="$2" -F '\t' '$1 == name { for (i = 2; i <= NF; i++) print $i }'
-}
-
-# Turns a label into FOLDER:NAME. One that starts with a colon is in this folder. An alias is what it stands for.
-resolve() {
-  local label text actual=
-  case $2 in
-  //*:*) label=${2#//} ;;
-  //*) label=${2#//}:${2##*/} ;;
-  :*) label=$1$2 ;;
-  *:*) label=$2 ;;
-  *) label=$2:${2##*/} ;;
-  esac
-  read -r -d '' text < "${label%:*}/BUILD.bazel" || true
-  [[ $text != *$'\nalias('* ]] || actual=$(attribute "$label" actual)
-  if [ "$actual" ]; then resolve "${label%:*}" "$actual"; else echo "$label"; fi
+  awk -v label="$1" -v name="$2" -F '\t' '
+    !/^\t/ { on = $0 == label; next }
+    on && $2 == name { for (i = 3; i <= NF; i++) print $i }
+  ' "$scratch/targets"
 }
 
 # A crate's name. What follows a dot tells apart targets that build it in different ways.
@@ -73,26 +61,6 @@ root_of() {
   done
   fail "$1 has no root module"
 }
-
-dependencies_of() {
-  local label
-  [ "$1" = library/core:core ] || echo library/core:core
-  for label in $(attribute "$1" deps); do resolve "${1%:*}" "$label"; done
-}
-
-# Lists a crate and all those below it, each after its dependencies.
-crates_of() (
-  declare -A seen
-  visit() {
-    local dependency
-    seen[$1]=yes
-    for dependency in $(dependencies_of "$1"); do
-      [ "${seen[$dependency]:-}" ] || visit "$dependency"
-    done
-    echo "$1"
-  }
-  visit "$1"
-)
 
 # step COMPILER STEP NAME OUTPUT ARGUMENT..
 step() {
@@ -125,16 +93,17 @@ options_of() {
 
 # compile_crates COMPILER FOLDER STEP LABEL..: writes each crate's interfaces, and this step's output.
 compile_crates() {
-  local label stem below job options jobs=()
+  local label stem below job root options jobs=()
   for label in "${@:4}"; do
     stem=$(stem_of "$label" "$2")
     [ "${stem%/*}" = "$2" ] || continue
     mapfile -t options < <(options_of "$label")
-    for below in $(dependencies_of "$label"); do
+    for below in $(attribute "$label" deps); do
       below=$(stem_of "$below" "$2")
       options+=(--interface "$below.rti" --codegen-interface "$below.rtc")
     done
-    compile_crate "$1" "$3" "$(name_of "$label")" "$stem" "$(root_of "$label")"
+    root=$(root_of "$label")
+    compile_crate "$1" "$3" "$(name_of "$label")" "$stem" "$root"
     echo "$label" > "$stem.label"
   done
   for job in "${jobs[@]}"; do wait "$job"; done
@@ -156,24 +125,29 @@ compile_crate() {
 setup() {
   local given labels folder=${compiler%/*}
   given=$(absolute "$1")
+  read_crates compiler/cli/wasm:wasm_compiler
   rm -rf "$folder" "$libraries"
   mkdir -p "$folder" "$libraries"
-  mapfile -t labels < <(crates_of compiler/cli/wasm:wasm_compiler)
   compile_crates "$given" "$folder" object "${labels[@]}"
   step "$given" link wasm_compiler "$compiler" --unproved "$folder"/*.object
   chmod +x "$compiler"
 
-  mapfile -t labels < <(for it in "${standard[@]}" library/wasi; do echo "$it:${it##*/}"; done)
+  local it roots=()
+  for it in "${standard[@]}" library/wasi; do roots+=("$it:${it##*/}"); done
+  read_crates "${roots[@]}"
   compile_crates "$compiler" "$libraries" mir "${labels[@]}"
 }
 
 # program LABEL OUTPUT OPTION..: the crates that setup hasn't built go to a folder of their own.
 program() {
   local label labels stems=()
-  mapfile -t labels < <(crates_of "$1")
+  read_crates "$1"
   compile_crates "$compiler" "$scratch" mir "${labels[@]}"
-  for label in "${labels[@]}" library/wasi:wasi; do stems+=("$(stem_of "$label" "$scratch").mir"); done
-  write_module "$(name_of "$1")" "$2" "${@:3}" "${stems[@]}"
+  for label in "${labels[@]}"; do
+    [ "$label" = library/wasi:wasi ] || stems+=("$(stem_of "$label" "$scratch").mir")
+  done
+  stems+=("$libraries/wasi.mir")
+  write_module "$(name_of "${labels[-1]}")" "$2" "${@:3}" "${stems[@]}"
 }
 
 # source_file SOURCE OUTPUT OPTION..
@@ -195,13 +169,13 @@ write_module() {
 }
 
 [ $# -ge 2 ] || fail "usage: ./wasm.sh setup COMPILER | ./wasm.sh SOURCE.rt|FOLDER:NAME OUTPUT.wasm [OPTION]..."
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
 if [ "$1" = setup ]; then
   setup "$2"
   exit
 fi
 [ -x "$compiler" ] || fail "there is no $compiler yet, so run ./wasm.sh setup first"
-scratch=$(mktemp -d)
-trap 'rm -rf "$scratch"' EXIT
 output=$(absolute "$2")
 case $1 in
 *:*) program "$1" "$output" "${@:3}" ;;
