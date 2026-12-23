@@ -10,7 +10,7 @@ This turns the MIR of a whole program into one WebAssembly module, which imports
 wasmedge build/hello.wasm
 ```
 
-`setup` takes any stage of the compiler and needs the sources that `bootstrap.sh` generates in `build/`. Setup and builds by label use Python 3.10 or later with only its standard library. `wasm.sh` also takes the label of a program that a `BUILD.bazel` has, such as `examples/zlib/compress:compress` or `examples/ray_tracer/demo:demo`.
+`setup` takes any stage of the compiler and needs the sources that `bootstrap.sh` generates in `build/`. On a fresh checkout, follow the [bootstrap prerequisites](../../../README.md#building-from-source) and use `./bootstrap.sh --stage1` followed by `./wasm.sh setup build/stage1/bootstrap`. This still takes hours. Setup and builds by label use Python 3.10 or later with only its standard library. `wasm.sh` also takes the label of a program that a `BUILD.bazel` has, such as `examples/zlib/compress:compress` or `examples/ray_tracer/demo:demo`.
 
 What it runs is `//compiler/cli/wasm:wasm_compiler`, which has the bootstrap compiler's steps and `wasm`. That is a program of its own because `rattle` has a verdict, and so can't depend on a crate without proofs.
 
@@ -52,7 +52,7 @@ WasmEdge has no per-call `MSG_DONTWAIT`. On a blocking socket the runtime sets t
 ## What is missing
 
 - **Threads that take turns.** A thread that waits for one that waits for it, such as over a full channel, ends the program with a message. If it waits in a loop of its own, it never ends.
-- **Stack sizes.** A thread runs on the stack of the one that waits for it, so the size that it asks for is ignored, even one that Linux would refuse. `wasm.sh` doesn't read a target's `stack_size` either, so pass `--stack-size` where that matters.
+- **Stack sizes.** A thread runs on the stack of the one that waits for it. A request exceeding the runtime's linear memory limit fails at spawn. Smaller requests still have no private stack. `wasm.sh` doesn't read a target's `stack_size` either, so pass `--stack-size` where that matters.
 - **What WASI's first preview has no calls for**: pipes, copying descriptors, signals and other processes. Of sockets, there are streams and datagrams over IPv4, IPv6 and paths, with `--allow-af-unix` for the last. There are no pairs of sockets, and only the options of a socket itself: none of TCP or IP, and setting one of those, like `TCP_NODELAY`, is an error. A descriptor's number isn't small. Files have no owners, and always seem to have the usual permissions.
 - **Many `dyn`s opened inside each other.** The innermost code is compiled for each combination of the types that they can have, and more than 4096 copies are refused.
 - The vector operations for SHA-256, `ShuffleBy`, and masked operations on 128-bit lanes.
@@ -66,8 +66,8 @@ The last four are errors of the compiler, which name the function.
 Rattle's compiler runs on x86-64 Linux. On another machine, such as a Mac, [`tests/wasm/container/run.sh`](../../../tests/wasm/container/run.sh) runs a command in a container for that, which Docker emulates. Its image has what the bootstrap needs, Bazel, and WasmEdge.
 
 ```sh
-tests/wasm/container/run.sh ./bootstrap.sh                      # hours, once. Its first stage is enough for `setup`
-tests/wasm/container/run.sh ./wasm.sh setup build/rattle
+tests/wasm/container/run.sh ./bootstrap.sh --stage1
+tests/wasm/container/run.sh ./wasm.sh setup build/stage1/bootstrap
 tests/wasm/container/run.sh ./wasm.sh examples/wasi_text:wasi_text build/wasi_text.wasm
 echo "some text" | wasmedge build/wasi_text.wasm reverse       # outside the container
 ```
@@ -76,7 +76,13 @@ The checkout is mounted, so what a command writes to `build/` is there afterward
 
 ## Testing
 
-Run these checks from `rattle/` before building the compiler.
+Run `tests/wasm/check.sh --quick` from `rattle/` to check the scripts, the inventory and the imports without a compiler. It needs Git, Python 3.10+, WABT, WasmEdge 0.19.0 and a loopback interface. Set `WASMEDGE` to the executable path if it isn't on `PATH`.
+
+After `./wasm.sh setup`, run `tests/wasm/check.sh` for the same checks plus the compiled programs and examples. The host test, a small program, both socket tests and four thread stack refusal cases must pass in both interpreter and JIT modes. The reports are in `build/wasm/tests/report.interpreter` and `report.jit`. WABT inspects the generated modules to check that the host test imports every declared function and `hello` needs no sockets. The examples run once in the default mode.
+
+The [GitHub Actions workflow](../../../../.github/workflows/wasmedge.yml) runs the quick checks for pull requests and pushes to `main` affecting Rattle. Start it manually with a Linux x86-64 runner label to also build from source and run the compiled tests. That runner needs Docker and at least 32 GiB of RAM.
+
+To run individual checks before building the compiler, use these commands.
 
 ```sh
 tests/wasm/run.sh --list tests/library/formatting tests/config
@@ -85,7 +91,7 @@ tests/wasm/runner.sh
 python3 -B tests/wasm/scripts.py
 ```
 
-- `--list` prints one label per test, including skipped and manual tests. It needs no WasmEdge installation.
+- `--list` prints one label per test, including skipped and manual tests. It needs no WasmEdge installation. The runner accepts folders, BUILD files and individual test labels together. Repeated selections of the same test run once.
 - [`imports.py`](../../../tests/wasm/imports.py) checks that the backend and `host.rt` name the same functions and the host test calls each one. WasmEdge 0.19.0 links a small WAT module with the declared signatures and runs an empty entry point. Calling the functions and checking the compiler's encoding require separate tests.
 - [`runner.sh`](../../../tests/wasm/runner.sh) uses WABT's `wat2wasm` in place of the Rattle compiler. It checks the scripts against WasmEdge, including a trap, a missing import, an invalid module and an unrelated compilation failure for a test with a known limitation.
 - [`scripts.py`](../../../tests/wasm/scripts.py) checks that the web tests preserve existing files, that another listener cannot make a server test pass, and that the container wrapper selects the expected user and cache. It opens a loopback port and uses a stand-in for Docker.
@@ -94,7 +100,7 @@ After `./wasm.sh setup`, run the programs themselves.
 
 ```sh
 tests/wasm/run.sh tests/first_programs/*/BUILD.bazel tests/programs/*/BUILD.bazel
-WASMEDGE="wasmedge --run-mode jit" tests/wasm/run.sh tests/main
+WASMEDGE_MODE=jit tests/wasm/run.sh tests/main tests/config:huge_thread
 ```
 
 The runner validates each module with `wasmedge validate --wasm-2` and compares its output and status with the x86-64 test's expectations. It skips tests that need foreign code, signals, processor features, table limits or generated inputs and outputs. Pass `--include-manual` to include large manual tests. Two of these compile 80,000 functions each. `SECONDS_EACH` limits compilation, validation and execution separately to 600 seconds each by default.

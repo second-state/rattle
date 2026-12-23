@@ -13,16 +13,38 @@
 #
 # Given a compiler, as in `./bootstrap.sh build/rattle`, it has that build stage 1, which is much faster.
 # That compiler is then trusted, and no stage has a theorem.
+# With --stage1, stop at build/stage1/bootstrap, which is enough for wasm.sh setup.
 
 set -euo pipefail
 
+stage1_only=false
+if [ "${1:-}" = --stage1 ]; then
+  stage1_only=true
+  shift
+fi
+[ "$#" -le 1 ] || { echo "usage: ./bootstrap.sh [--stage1] [COMPILER]" >&2; exit 2; }
 given=${1:+$(realpath "$1")}
 cd "$(dirname "$0")"
 source bootstrap/steps.sh
 
-rm -rf build/stage{1..5}
-[ "$given" ] || rm -f build/rattle
-mkdir -p build/stage{1..5}
+# Only compile_with_antt uses these. Check before discarding a stage or building AnTT.
+if [ -z "$given" ]; then
+  # Let compile_with_antt choose the largest count that fits both memory and the CPU.
+  if [ "${JOBS:-}" = max ]; then unset JOBS; fi
+  if [[ ! ${JOBS:-1} =~ ^[1-9][0-9]*$ || ! ${JOB_MEMORY:-4} =~ ^[1-9][0-9]*$ ]]; then
+    echo "error: JOBS and JOB_MEMORY must be positive integers, or set JOBS=max for automatic sizing" >&2
+    exit 2
+  fi
+fi
+
+if "$stage1_only"; then
+  rm -rf build/stage1
+  mkdir -p build/stage1
+else
+  rm -rf build/stage{1..5}
+  [ "$given" ] || rm -f build/rattle
+  mkdir -p build/stage{1..5}
+fi
 
 # antt trusts its cache, and two builds that share one overwrite each other's modules.
 export ANTT_CACHE_DIR=$PWD/build/stage1/antt-cache
@@ -39,6 +61,11 @@ if [ "$given" ]; then
   link "$given" build/stage1 bootstrap
 else
   compile_with_antt build/stage1/bootstrap
+fi
+
+if "$stage1_only"; then
+  echo "The stage 1 compiler is build/stage1/bootstrap. It has no prover."
+  exit 0
 fi
 
 echo "Stage 2"

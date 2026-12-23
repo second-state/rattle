@@ -3,10 +3,11 @@
 
 # Compiles program_test targets to WebAssembly and checks their output and status on WasmEdge.
 #
-#   tests/wasm/run.sh [--list | --include-manual] [FOLDER|BUILD.bazel]..
+#   tests/wasm/run.sh [--list | --include-manual] [FOLDER|BUILD.bazel|FOLDER:NAME]..
 #
 # --list needs only Python. To run the tests, first run ./wasm.sh setup.
-# WASMEDGE is the command to run a module with. SECONDS_EACH bounds each step.
+# WASMEDGE is the command to run a module with. WASMEDGE_MODE selects the run mode.
+# SECONDS_EACH bounds each step.
 
 set -euo pipefail
 shopt -s inherit_errexit
@@ -84,6 +85,7 @@ run_test() (
   }
 
   options=(--dir ".:$PWD:readonly" --dir /dev)
+  if [ -n "${WASMEDGE_MODE:-}" ]; then options+=(--run-mode "$WASMEDGE_MODE"); fi
   if [ "$1:$2" = tests/wasm/sockets:sockets ]; then
     # AF_UNIX uses a short host path. WASI must see the same path to unlink it.
     scratch=$(mktemp -d /tmp/rattle.XXXXXXXX)

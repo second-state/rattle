@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+
+# The same checks locally and in CI. --quick works before building the compiler.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+
+case "$*" in
+  --quick) quick=true ;;
+  "") quick=false ;;
+  *) echo "usage: tests/wasm/check.sh [--quick]" >&2; exit 2 ;;
+esac
+if ! "$quick"; then
+  if [ ! -x build/wasm/compiler/wasm_compiler ] || [ ! -f build/wasm/libraries/wasi.mir ]; then
+    echo "Run ./wasm.sh setup COMPILER first, or use tests/wasm/check.sh --quick." >&2
+    exit 1
+  fi
+  # Never leave a passing report from an earlier run if this one stops early.
+  mkdir -p build/wasm/tests
+  rm -f build/wasm/tests/report.{interpreter,jit}
+fi
+
+"${WASMEDGE:-wasmedge}" --version
+python3 -B tests/wasm/scripts.py
+for mode in interpreter jit; do
+  echo "Checking imports and runner in $mode mode"
+  WASMEDGE_MODE=$mode python3 tests/wasm/imports.py
+  WASMEDGE_MODE=$mode tests/wasm/runner.sh
+done
+if "$quick"; then exit 0; fi
+
+# A skipped socket test must not be hidden by a passing hello.
+targets=(
+  tests/programs/hello:hello tests/wasm/peers:peers tests/wasm/sockets:sockets
+  tests/config:huge_thread tests/config:huge_scoped_thread tests/config:refused_builder
+  tests/library/threads/dialect:refused
+)
+for mode in interpreter jit; do
+  echo "Checking Rattle programs in $mode mode"
+  WASMEDGE_MODE=$mode tests/wasm/host.sh
+  report=build/wasm/tests/report.$mode
+  WASMEDGE_MODE=$mode tests/wasm/run.sh "${targets[@]}" | tee "$report"
+  for target in "${targets[@]}"; do
+    grep -Fxq "$target ok" "$report" || { echo "missing pass for $target" >&2; exit 1; }
+  done
+done
+python3 tests/wasm/imports.py --compiled build/wasm/host/host.wasm \
+  build/wasm/tests/tests.programs.hello.hello/hello.wasm
+tests/wasm/examples.sh

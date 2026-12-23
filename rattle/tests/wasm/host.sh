@@ -14,15 +14,18 @@ cd "$(dirname "$0")/../.."
 work=$PWD/build/wasm/host
 mkdir -p "$work"
 WASMEDGE=${WASMEDGE:-wasmedge}
+options=()
+if [ -n "${WASMEDGE_MODE:-}" ]; then options+=(--run-mode "$WASMEDGE_MODE"); fi
 
 ./wasm.sh tests/wasm/host:host "$work/host.wasm"
+timeout -k 5 "${SECONDS_EACH:-60}" "$WASMEDGE" validate --wasm-2 "$work/host.wasm"
 
 # A socket of the `AF_UNIX` family gets a path on the host, which has to be short.
 scratch=$(mktemp -d /tmp/rattle.XXXXXX)
 trap 'rm -rf "$scratch"' EXIT
 
 status=0
-timeout -k 5 "${SECONDS_EACH:-60}" "$WASMEDGE" --log-level error --allow-af-unix --env HOST_TEST=yes \
+timeout -k 5 "${SECONDS_EACH:-60}" "$WASMEDGE" "${options[@]}" --log-level error --allow-af-unix --env HOST_TEST=yes \
   --env "HOST_SCRATCH=$scratch" --dir "/scratch:$scratch" \
   "$work/host.wasm" one two > "$work/output" || status=$?
 

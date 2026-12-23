@@ -189,17 +189,32 @@ def emit(key, attrs, wanted):
         print("", name, *words, sep="\t")
 
 
+def tests(args):
+    seen = set()
+    for arg in args:
+        path, colon, selected = arg.partition(":")
+        folder = Path(path)
+        if folder.name == "BUILD.bazel":
+            folder = folder.parent
+        targets = package(str(folder))
+        for name in [selected] if colon else targets:
+            rule, attrs = targets.get(name, (None, {}))
+            # compiler/typeck/tests defines a different program_test that takes a program.
+            if rule != "program_test" or "program" in attrs:
+                if colon:
+                    raise ValueError(f"no program test {arg}")
+                continue
+            label = f"{folder}:{name}"
+            if label not in seen:
+                seen.add(label)
+                emit(label, attrs, TEST)
+
+
 def main(mode, *args):
     if mode == "--crates":
         crates(args)
     elif mode == "--tests":
-        paths = (Path(arg) for arg in args)
-        folders = dict.fromkeys(p.parent if p.name == "BUILD.bazel" else p for p in paths)
-        for folder in folders:
-            for name, (rule, attrs) in package(str(folder)).items():
-                # compiler/typeck/tests defines a different program_test that takes a program.
-                if rule == "program_test" and "program" not in attrs:
-                    emit(f"{folder}:{name}", attrs, TEST)
+        tests(args)
     else:
         raise ValueError("expected --crates LABEL... or --tests FOLDER...")
 

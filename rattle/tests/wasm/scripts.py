@@ -28,6 +28,86 @@ class Scripts(unittest.TestCase):
         self.addCleanup(work.cleanup)
         self.root = Path(work.name)
 
+    def test_inventory(self):
+        def lines(*args):
+            return subprocess.check_output(args, cwd=ROOT, text=True).splitlines()
+
+        files = lines("git", "grep", "-l", "program_test(", "--", "**/BUILD.bazel")
+        labels = lines("tests/wasm/run.sh", "--list", *files)
+        self.assertTrue(labels)
+        self.assertEqual(len(labels), len(set(labels)))
+        graph = lines(sys.executable, "compiler/cli/wasm/targets.py", "--crates", *labels)
+        crates = {line for line in graph if not line.startswith("\t")}
+        self.assertFalse(set(labels) - crates)
+        known = set()
+        for line in (ROOT / "tests/wasm/unsupported.txt").read_text().splitlines():
+            if not line or line.startswith("#"):
+                continue
+            label, _, reason = line.partition(" ")
+            self.assertTrue(reason.strip(), line)
+            self.assertNotIn(label, known)
+            known.add(label)
+        self.assertFalse(known - set(labels), "stale entries in unsupported.txt")
+        print(f"Found {len(labels)} tests, {len(crates)} crates, {len(known)} known limitations.")
+
+    def test_stage1_only(self):
+        # A Wasm-only bootstrap must leave the full compiler and the later stages intact.
+        shutil.copy(ROOT / "bootstrap.sh", self.root)
+        (self.root / "bootstrap/mounts").mkdir(parents=True)
+        executable(self.root / "bootstrap/mounts/generate.sh", "#!/bin/sh\nexit 0\n")
+        (self.root / "bootstrap/steps.sh").write_text("""
+build_antt() { :; }
+generate_sources() { :; }
+compile_with_antt() { echo "${JOBS:-automatic}" > "$1"; }
+""")
+        build = self.root / "build"
+        (build / "stage2").mkdir(parents=True)
+        saved = [build / "rattle", build / "stage2/rattle"]
+        for path in saved:
+            path.write_text("keep")
+        compiler = build / "stage1/bootstrap"
+
+        def bootstrap(jobs, memory="4"):
+            env = dict(os.environ, JOBS=jobs, JOB_MEMORY=memory)
+            return subprocess.run(["./bootstrap.sh", "--stage1"], cwd=self.root, env=env,
+                                  capture_output=True, text=True)
+
+        for jobs, expected in [("max", "automatic"), ("3", "3")]:
+            bootstrap(jobs).check_returncode()
+            self.assertEqual(compiler.read_text().strip(), expected)
+        for jobs, memory in [("bogus", "4"), ("0", "4"), ("max", "0")]:
+            result = bootstrap(jobs, memory)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("JOBS and JOB_MEMORY", result.stderr)
+            self.assertEqual(compiler.read_text().strip(), "3")
+        for path in saved:
+            self.assertEqual(path.read_text(), "keep")
+
+    def test_module_imports(self):
+        import imports
+
+        def assemble(name, functions):
+            wat = self.root / f"{name}.wat"
+            wasm = wat.with_suffix(".wasm")
+            lines = [f'(import "wasi_snapshot_preview1" "{f}" (func))' for f in functions]
+            wat.write_text("(module " + " ".join(lines) + ")")
+            subprocess.run(["wat2wasm", wat, "-o", wasm], check=True)
+            return wasm
+
+        expected = {"fd_write", "sock_open_v2"}
+        host = assemble("host", expected)
+        hello = assemble("hello", ["fd_write"])
+        module = "wasi_snapshot_preview1"
+        with patch("builtins.print"):
+            imports.check_modules(host, hello, module, expected)
+        with self.assertRaisesRegex(SystemExit, "imports differ"):
+            imports.check_modules(hello, hello, module, expected)
+        with self.assertRaisesRegex(SystemExit, "unexpected imports"):
+            imports.check_modules(host, host, module, expected)
+        duplicate = assemble("duplicate", ["fd_write", "fd_write"])
+        with self.assertRaisesRegex(SystemExit, "distinct function imports"):
+            imports.module_imports(duplicate, module)
+
     def test_web_fixtures(self):
         # Substitute the requests only. Exercise the real staging, child startup and cleanup.
         runner = executable(self.root / "web demo", """#!/usr/bin/env python3

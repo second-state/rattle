@@ -55,9 +55,11 @@ build/bank
 `wasm.sh` compiles programs to WebAssembly modules, which [WasmEdge](https://wasmedge.org) can run. Setup and builds by label need Python 3.10 or later. No theorem covers these modules. [The backend's README](compiler/backend/wasm/README.md) describes the limits and [checks you can run before bootstrapping](compiler/backend/wasm/README.md#testing).
 
 ```sh
-./wasm.sh setup build/rattle    # once
+./bootstrap.sh --stage1        # omit if build/rattle is already available
+./wasm.sh setup build/stage1/bootstrap    # or ./wasm.sh setup build/rattle
 ./wasm.sh tests/programs/hello/src/main.rt build/hello.wasm
 wasmedge build/hello.wasm
+tests/wasm/check.sh
 ```
 
 ## Building from source
@@ -70,6 +72,10 @@ Bootstrapping the compiler takes four to six hours on 12 cores with 32 GiB of me
 ```
 
 This builds AnTT with Cargo, uses AnTT to build a first compiler, and then rebuilds the compiler with itself four times, checking that the last two builds match byte for byte. The result is in `build/rattle`. A healthy run can be silent for an hour, and it prints a harmless note that some functions aren't compiled. After editing the compiler or the logic, run `./bootstrap.sh build/rattle` to rebuild from your existing compiler in about 45 minutes.
+
+For WebAssembly alone, `./bootstrap.sh --stage1` stops after the first compiler. It uses the same prerequisites and leaves a previous `build/rattle` in place. The first compiler has no prover. Use the full bootstrap for Bazel and proofs.
+
+When building the first compiler from source, leave `JOBS` unset or use `JOBS=max` to choose the number of AnTT jobs from available memory and CPU count. Set `JOBS` to a positive integer to choose the count yourself.
 
 ## Testing
 

@@ -22,6 +22,13 @@ grep -Fxq tests/library/pointers:locked_objects "$work/list"
 grep -Fxq tests/library/formatting:panics "$work/list"
 [ "$(grep -c '^tests/library/pointers:raw_owners$' "$work/list")" = 1 ]
 if grep -Fxq tests/config:hosted_in_thread_ignores_a_limit_above_memory "$work/list"; then exit 1; fi
+"$runner" --list tests/config:huge_thread tests/config:huge_thread tests/wasm/peers:peers > "$work/selected"
+printf '%s\n' tests/config:huge_thread tests/wasm/peers:peers | diff -u - "$work/selected"
+for target in tests/config:absent tests/wasm/host:host; do
+  if "$runner" --list tests/config:huge_thread "$target" > "$work/list" 2> "$work/error"; then exit 1; fi
+  grep -Fq "no program test $target" "$work/error"
+  [ ! -s "$work/list" ]
+done
 
 mkdir -p "$work"/{tests/wasm,compiler/cli/wasm,build/wasm/compiler,cases,failures}
 cp "$runner" "$work/tests/wasm/"
@@ -90,6 +97,8 @@ for name in core wasi; do
 done
 "$runner" cases > report || { cat report; exit 1; }
 grep -Fxq '4 ok, 0 failed, 2 unsupported, 2 skipped' report
+"$runner" cases:one cases:limit > report || { cat report; exit 1; }
+grep -Fxq '2 ok, 0 failed, 0 unsupported, 0 skipped' report
 
 # Inspect the runner's permissions independently of whether this host permits sockets.
 mkdir tests/wasm/sockets ordinary
@@ -101,6 +110,7 @@ cat > "check options" <<'SH'
 #!/usr/bin/env bash
 set -eu
 [ "$1" != validate ] || exit 0
+if [ -n "${WASMEDGE_MODE:-}" ]; then [[ " $* " == *" --run-mode $WASMEDGE_MODE "* ]]; fi
 scratch=${!#}
 [ -d "$scratch" ]
 [[ " $* " == *" --dir $scratch "* ]]

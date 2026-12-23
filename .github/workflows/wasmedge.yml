@@ -1,0 +1,58 @@
+name: WasmEdge
+
+on:
+  pull_request:
+    paths:
+      - 'rattle/**'
+      - '.github/workflows/wasmedge.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'rattle/**'
+      - '.github/workflows/wasmedge.yml'
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: Linux x86-64 runner label with Docker and at least 32 GiB of RAM
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  quick:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build the WasmEdge test image
+        run: docker build --target checks --tag rattle-checks rattle/tests/wasm/container
+      - name: Check imports, scripts and test discovery
+        run: |
+          docker run --rm --network none --user "$(id -u):$(id -g)" \
+            --volume "$GITHUB_WORKSPACE:/work:ro" --workdir /work/rattle \
+            rattle-checks bash -ec '
+              shellcheck -x bootstrap.sh wasm.sh tests/wasm/*.sh tests/wasm/container/run.sh
+              tests/wasm/check.sh --quick
+            '
+
+  integration:
+    if: github.event_name == 'workflow_dispatch'
+    needs: quick
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Bootstrap Rattle and build the WebAssembly compiler
+        run: |
+          rattle/tests/wasm/container/run.sh bash -ec '
+            ./bootstrap.sh --stage1
+            ./wasm.sh setup build/stage1/bootstrap
+          '
+      - name: Run Rattle programs and examples on WasmEdge
+        run: rattle/tests/wasm/container/run.sh tests/wasm/check.sh
