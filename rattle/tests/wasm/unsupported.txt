@@ -42,15 +42,12 @@ tests/arrays/patterns:patterns needs 5 GiB
 
 # The host limits how deep calls nest, and a thread has no stack of its own.
 tests/config:deeper_overflows needs a limit on the stack
-tests/config:huge_scoped_thread asks for a stack that Linux refuses
-tests/config:huge_thread asks for a stack that Linux refuses
 tests/config:in_main_overflows needs a limit on the stack
 tests/config:in_main_overflows_the_default needs a limit on the stack
 tests/config:in_thread_overflows needs a limit on the stack
 tests/config:in_thread_overflows_the_default needs a limit on the stack
 tests/config:large_data compile: WebAssembly code can't have statics this large yet
 tests/config:large_data_optimized compile: WebAssembly code can't have statics this large yet
-tests/config:refused_builder asks for a stack that Linux refuses
 tests/config:small_thread gives a thread a small stack
 tests/library/formatting:printing wait: has threads that take turns
 tests/library/pointers/heap:unclaimed wait: has threads that take turns
@@ -58,7 +55,6 @@ tests/library/threads:locks wait: has threads that take turns
 tests/library/threads/dialect:channels wait: has threads that take turns
 tests/library/threads/dialect:downgrading wait: has threads that take turns
 tests/library/threads/dialect:locking wait: has threads that take turns
-tests/library/threads/dialect:refused asks for a stack that Linux refuses
 
 # WasmEdge's sockets have options of the socket alone, no pairs, and numbers for descriptors that aren't small.
 library/std/tests/system/dns:server wait: has threads that take turns

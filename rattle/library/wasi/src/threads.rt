@@ -41,7 +41,12 @@ fn set(word: *const usize, value: usize) {
 }
 
 /// Gives whether there is room for one more.
-pub fn spawn(entry: usize, argument: usize, _: u64) -> bool {
+pub fn spawn(entry: usize, argument: usize, stack_size: u64) -> bool {
+    // Threads still share a stack, but a request larger than linear memory can
+    // never succeed. Refuse it before queuing the closure, which the caller keeps.
+    if stack_size > pages::MOST as u64 {
+        return false;
+    }
     let noted = get(&raw const NOTED);
     if THREAD_BYTES * noted == get(&raw const ROOM) {
         let room = get(&raw const ROOM);
