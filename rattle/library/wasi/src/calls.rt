@@ -117,9 +117,23 @@ pub fn fallocate(file: usize, mode: usize, offset: usize, size: usize) -> isize 
     }
 }
 
-/// Advice may be ignored.
-pub fn fadvise64() -> isize {
-    0
+/// Linux numbers random access before sequential access, and the host the other way around.
+pub fn fadvise64(file: usize, offset: usize, size: usize, advice: usize) -> isize {
+    let advice = match advice {
+        1 => 2,
+        2 => 1,
+        advice if advice <= 5 => low(advice),
+        _ => return INVALID,
+    };
+    answer(
+        host::fd_advise(low(file), offset as u64, size as u64, advice),
+        0,
+    )
+}
+
+/// The same as advice that the bytes will be needed.
+pub fn readahead(file: usize, offset: usize, size: usize) -> isize {
+    answer(host::fd_advise(low(file), offset as u64, size as u64, 3), 0)
 }
 
 pub fn getdents64(file: usize, target: usize, size: usize) -> isize {
@@ -595,7 +609,7 @@ pub fn shutdown(file: usize, how: usize) -> isize {
 }
 
 pub fn recvfrom_no_address(file: usize, buffer: usize, size: usize, flags: usize) -> isize {
-    sockets::receive(file, buffer, size, flags)
+    sockets::receive(file, buffer, size, flags, 0, 0)
 }
 
 pub fn recvfrom(
@@ -606,15 +620,7 @@ pub fn recvfrom(
     address: usize,
     size_at: usize,
 ) -> isize {
-    let received = sockets::receive(file, buffer, size, flags);
-    if received >= 0
-        && address != 0
-        && size_at != 0
-        && sockets::name(file, address, size_at, true) != 0
-    {
-        store(size_at, 0u32);
-    }
-    received
+    sockets::receive(file, buffer, size, flags, address, size_at)
 }
 
 pub fn sendto(
@@ -626,6 +632,14 @@ pub fn sendto(
     address_size: usize,
 ) -> isize {
     sockets::send(file, bytes, size, address, address_size)
+}
+
+pub fn sendmsg(file: usize, header: usize) -> isize {
+    sockets::send_message(file, header)
+}
+
+pub fn recvmsg(file: usize, header: usize, flags: usize) -> isize {
+    sockets::receive_message(file, header, flags)
 }
 
 pub fn setsockopt_reuseaddr(file: usize, _: usize, _: usize, value: usize, size: usize) -> isize {
@@ -648,6 +662,19 @@ pub fn setsockopt_sndtimeo(file: usize, _: usize, _: usize, value: usize, size: 
     sockets::set(file, sockets::SEND_TIMEOUT, value, size, 16)
 }
 
+pub fn setsockopt_sndbuf(file: usize, _: usize, _: usize, value: usize, size: usize) -> isize {
+    sockets::set(file, sockets::SEND_BUFFER, value, size, 4)
+}
+
+pub fn setsockopt_rcvbuf(file: usize, _: usize, _: usize, value: usize, size: usize) -> isize {
+    sockets::set(file, sockets::RECEIVE_BUFFER, value, size, 4)
+}
+
+/// Whether to wait as the socket closes, and for how many seconds, as two `int`s.
+pub fn setsockopt_linger(file: usize, _: usize, _: usize, value: usize, size: usize) -> isize {
+    sockets::set(file, sockets::LINGERS, value, size, 8)
+}
+
 /// The host has no option for these. Without the first, small writes are only delayed.
 pub fn setsockopt_nodelay() -> isize {
     0
@@ -659,6 +686,35 @@ pub fn setsockopt_reuseport() -> isize {
 
 pub fn getsockopt_error(file: usize, _: usize, _: usize, value: usize, size_at: usize) -> isize {
     sockets::get(file, sockets::ERROR, value, size_at, 4)
+}
+
+pub fn getsockopt_reuseaddr(file: usize, _: usize, _: usize, value: usize, size_at: usize) -> isize {
+    sockets::get(file, sockets::REUSES_ADDRESS, value, size_at, 4)
+}
+
+pub fn getsockopt_keepalive(file: usize, _: usize, _: usize, value: usize, size_at: usize) -> isize {
+    sockets::get(file, sockets::KEEPS_ALIVE, value, size_at, 4)
+}
+
+pub fn getsockopt_sndbuf(file: usize, _: usize, _: usize, value: usize, size_at: usize) -> isize {
+    sockets::get(file, sockets::SEND_BUFFER, value, size_at, 4)
+}
+
+pub fn getsockopt_rcvbuf(file: usize, _: usize, _: usize, value: usize, size_at: usize) -> isize {
+    sockets::get(file, sockets::RECEIVE_BUFFER, value, size_at, 4)
+}
+
+pub fn getsockopt_linger(file: usize, _: usize, _: usize, value: usize, size_at: usize) -> isize {
+    sockets::get(file, sockets::LINGERS, value, size_at, 8)
+}
+
+/// A stream or datagrams, by Linux's numbers, which are the host's the other way around.
+pub fn getsockopt_type(file: usize, _: usize, _: usize, value: usize, size_at: usize) -> isize {
+    let result = sockets::get(file, sockets::KIND, value, size_at, 4);
+    if result == 0 {
+        store(value, 3 - load::<u32>(value));
+    }
+    result
 }
 
 pub fn getsockopt_broadcast(file: usize, _: usize, _: usize, value: usize, size_at: usize) -> isize {
@@ -679,6 +735,27 @@ pub fn ioctl_fionbio(file: usize, _: usize, value: usize) -> isize {
 
 pub fn poll(entries: usize, count: usize, timeout: usize) -> isize {
     sockets::poll(entries, count, timeout)
+}
+
+/// The same with a time of seconds and nanoseconds, or with none to wait forever. No signal comes here, so
+/// the set of them to wait with is left out.
+pub fn ppoll(entries: usize, count: usize, time: usize) -> isize {
+    if time == 0 {
+        return sockets::poll(entries, count, !0);
+    }
+    let [seconds, nanoseconds]: [u64; 2] = load(time);
+    let milliseconds = seconds
+        .saturating_mul(1000)
+        .saturating_add((nanoseconds + 999_999) / 1_000_000);
+    sockets::poll(
+        entries,
+        count,
+        if milliseconds > 0x7fff_ffff {
+            0x7fff_ffff
+        } else {
+            milliseconds as usize
+        },
+    )
 }
 
 // ---- Time
@@ -727,6 +804,7 @@ pub fn getpid() -> isize {
 
 pub fn sched_yield() -> isize {
     threads::give_way();
+    host::sched_yield();
     0
 }
 

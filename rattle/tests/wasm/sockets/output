@@ -1,0 +1,14 @@
+a stream's ends know each other: true true
+peeked: over
+read: over a stream
+nothing more: true
+after the other end closed: 0
+no error is kept: true
+sent: 10
+peeked: a datagram from its sender: true
+received: a datagram from its sender: true
+received: an answer from its sender: true
+broadcasts: false
+broadcasts: true
+read: over a path
+read: and back

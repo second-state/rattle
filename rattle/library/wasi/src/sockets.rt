@@ -3,9 +3,11 @@
 //! Linux's calls on sockets, over the sockets that WasmEdge adds to the first preview of WASI. A program
 //! that makes one of these calls imports functions that other hosts lack, so it runs only on WasmEdge.
 //!
-//! The host takes an address as its 4 or 16 bytes, and the port apart from it. Linux has both in one
-//! `sockaddr`: the family, the port in the network's order, and then the address, which comes 4 bytes later
-//! for IPv6.
+//! These use the second version of the host's functions, where an address is 128 bytes: the family in 16
+//! bits, and then the 4 or 16 bytes of an address of the Internet, or the path of a socket of the `AF_UNIX`
+//! family, which WasmEdge has to be started with `--allow-af-unix` for. The port is apart from it. Linux has
+//! all of them in one `sockaddr`: the family, and then the port in the network's order and the address, which
+//! comes 4 bytes later for IPv6, or the path.
 
 use crate::errors::{INVALID, answer};
 use crate::host;
@@ -13,29 +15,37 @@ use crate::memory::{address_of, copy, low, place_of, read, write};
 
 const NO_SUCH_FAMILY: isize = -97;
 
+const UNIX: usize = 1;
 const INET: usize = 2;
 const INET6: usize = 10;
-/// How long a `sockaddr` of each family is.
+/// How long a `sockaddr` of each family is, and the longest path of one of the `AF_UNIX` family.
 const INET_SIZE: usize = 16;
 const INET6_SIZE: usize = 28;
+const MOST_PATH: usize = 108;
+
+/// The host's numbers for the families.
+const HOST_INET: u16 = 1;
+const HOST_INET6: u16 = 2;
+const HOST_UNIX: u16 = 3;
 
 /// Linux's flag on a new socket, and the host's flag on a file, for one that never blocks.
 const NEVER_BLOCKS: usize = 0o4000;
 const HOST_NEVER_BLOCKS: u32 = 4;
 
-/// Where an address's bytes are and how many there are, as the host wants them.
+/// An address for the host: its family, and then its bytes. The words keep it aligned.
+type Storage = [u16; 64];
+/// Where a `Storage` is and how long it is, as the host wants them.
 type Address = [u32; 2];
 
-fn never_block(file: u32, flags: usize) {
-    if flags & NEVER_BLOCKS != 0 {
-        host::fd_fdstat_set_flags(file, HOST_NEVER_BLOCKS);
-    }
+fn given(storage: *const Storage) -> Address {
+    [place_of(storage), 128]
 }
 
 pub fn open(family: usize, kind: usize) -> isize {
     let family = match family {
-        INET => 1,
-        INET6 => 2,
+        INET => HOST_INET,
+        INET6 => HOST_INET6,
+        UNIX => HOST_UNIX,
         _ => return NO_SUCH_FAMILY,
     };
     // The host numbers datagrams before streams.
@@ -45,109 +55,159 @@ pub fn open(family: usize, kind: usize) -> isize {
         _ => return INVALID,
     };
     let file = 0u32;
-    let error = host::sock_open(family, host_kind, place_of(&raw const file));
+    let error = host::sock_open_v2(family as u32, host_kind, place_of(&raw const file));
     if error != 0 {
         return answer(error, 0);
     }
     let file: u32 = read(address_of(&raw const file));
-    never_block(file, kind);
+    if kind & NEVER_BLOCKS != 0 {
+        host::fd_fdstat_set_flags(file, HOST_NEVER_BLOCKS);
+    }
     file as isize
 }
 
-/// The host's address and the port of a `sockaddr`.
-fn from_linux(address: usize, size: usize) -> Result<(Address, u32), isize> {
-    if size < INET_SIZE {
+/// Fills an address for the host from a `sockaddr`, and gives the port.
+fn from_linux(address: usize, size: usize, storage: *const Storage) -> Result<u32, isize> {
+    if size < 2 {
         return Err(INVALID);
     }
-    let family = read::<u16>(address) as usize;
-    let port = ((read::<u8>(address + 2) as u32) << 8) | read::<u8>(address + 3) as u32;
-    if family == INET {
-        Ok(([low(address + 4), 4], port))
+    let (family, to) = (read::<u16>(address) as usize, address_of(storage));
+    let port = if size >= 4 {
+        ((read::<u8>(address + 2) as u32) << 8) | read::<u8>(address + 3) as u32
+    } else {
+        0
+    };
+    if family == INET && size >= INET_SIZE {
+        write(to, HOST_INET);
+        copy(to + 2, address + 4, 4);
+        Ok(port)
     } else if family == INET6 && size >= INET6_SIZE {
-        Ok(([low(address + 8), 16], port))
+        write(to, HOST_INET6);
+        copy(to + 2, address + 8, 16);
+        Ok(port)
+    } else if family == UNIX {
+        // The host takes a path that ends with a zero, which leaves no room for the names that start with one.
+        let length = if size - 2 < MOST_PATH { size - 2 } else { MOST_PATH - 1 };
+        write(to, HOST_UNIX);
+        copy(to + 2, address + 2, length);
+        Ok(0)
+    } else if family == INET || family == INET6 {
+        Err(INVALID)
     } else {
         Err(NO_SUCH_FAMILY)
     }
 }
 
+/// Writes the `sockaddr` of an address of the host's, as far as the caller gave room for one. `size_at` has
+/// the room, and gets the size of the whole.
+fn to_linux(storage: *const Storage, port: u32, address: usize, size_at: usize) {
+    if address == 0 || size_at == 0 {
+        return;
+    }
+    let (from, made) = (address_of(storage), [0u8; 128]);
+    let to = address_of(&raw const made);
+    let size = match read::<u16>(from) {
+        HOST_INET => {
+            write(to, INET as u16);
+            write(to + 2, (port >> 8) as u8);
+            write(to + 3, port as u8);
+            copy(to + 4, from + 2, 4);
+            INET_SIZE
+        }
+        HOST_INET6 => {
+            write(to, INET6 as u16);
+            write(to + 2, (port >> 8) as u8);
+            write(to + 3, port as u8);
+            copy(to + 8, from + 2, 16);
+            INET6_SIZE
+        }
+        HOST_UNIX => {
+            write(to, UNIX as u16);
+            let mut length = 0;
+            while length < MOST_PATH - 1 && read::<u8>(from + 2 + length) != 0 {
+                length += 1;
+            }
+            copy(to + 2, from + 2, length);
+            // A socket with no name has only its family.
+            if length == 0 { 2 } else { 2 + length + 1 }
+        }
+        _ => 0,
+    };
+    let room = read::<u32>(size_at) as usize;
+    copy(address, to, if room < size { room } else { size });
+    write(size_at, size as u32);
+}
+
 pub fn bind(file: usize, address: usize, size: usize) -> isize {
-    match from_linux(address, size) {
-        Ok((bytes, port)) => answer(
-            host::sock_bind(low(file), place_of(&raw const bytes), port),
-            0,
-        ),
+    let storage: Storage = [0; 64];
+    match from_linux(address, size, &raw const storage) {
+        Ok(port) => {
+            let passed = given(&raw const storage);
+            answer(
+                host::sock_bind_v2(low(file), place_of(&raw const passed), port),
+                0,
+            )
+        }
         Err(error) => error,
     }
 }
 
 pub fn connect(file: usize, address: usize, size: usize) -> isize {
-    match from_linux(address, size) {
-        Ok((bytes, port)) => answer(
-            host::sock_connect(low(file), place_of(&raw const bytes), port),
-            0,
-        ),
+    let storage: Storage = [0; 64];
+    match from_linux(address, size, &raw const storage) {
+        Ok(port) => {
+            let passed = given(&raw const storage);
+            answer(
+                host::sock_connect_v2(low(file), place_of(&raw const passed), port),
+                0,
+            )
+        }
         Err(error) => error,
     }
 }
 
 pub fn listen(file: usize, backlog: usize) -> isize {
-    answer(host::sock_listen(low(file), low(backlog)), 0)
+    answer(host::sock_listen_v2(low(file), low(backlog)), 0)
 }
 
-/// Writes the `sockaddr` of a socket's own end or of its peer's, if the caller gave room for one. `size_at`
-/// has the room, and gets the size.
+/// Writes the `sockaddr` of a socket's own end or of its peer's.
 pub fn name(file: usize, address: usize, size_at: usize, of_peer: bool) -> isize {
-    let bytes = [0u8; 16];
-    let (given, kind, port): (Address, u32, u32) = ([place_of(&raw const bytes), 16], 0, 0);
-    let (file, given_at, kind_at, port_at) = (
+    let (storage, port): (Storage, u32) = ([0; 64], 0);
+    let passed = given(&raw const storage);
+    let (file, passed_at, port_at) = (
         low(file),
-        place_of(&raw const given),
-        place_of(&raw const kind),
+        place_of(&raw const passed),
         place_of(&raw const port),
     );
     let error = if of_peer {
-        host::sock_getpeeraddr(file, given_at, kind_at, port_at)
+        host::sock_getpeeraddr_v2(file, passed_at, port_at)
     } else {
-        host::sock_getlocaladdr(file, given_at, kind_at, port_at)
+        host::sock_getlocaladdr_v2(file, passed_at, port_at)
     };
     if error != 0 {
         return answer(error, 0);
     }
-    if address == 0 || size_at == 0 {
-        return 0;
-    }
-    let kind: u32 = read(address_of(&raw const kind));
-    let port: u32 = read(address_of(&raw const port));
-    // The host calls IPv4 4 in one version and 1 in another.
-    let is_narrow = kind == 4 || kind == 1;
-    let size = if is_narrow { INET_SIZE } else { INET6_SIZE };
-    if read::<u32>(size_at) as usize >= size {
-        let mut index = 0;
-        while index < size {
-            write(address + index, 0u8);
-            index += 1;
-        }
-        write(address, if is_narrow { INET as u16 } else { INET6 as u16 });
-        write(address + 2, (port >> 8) as u8);
-        write(address + 3, port as u8);
-        if is_narrow {
-            copy(address + 4, address_of(&raw const bytes), 4);
-        } else {
-            copy(address + 8, address_of(&raw const bytes), 16);
-        }
-    }
-    write(size_at, size as u32);
+    to_linux(
+        &raw const storage,
+        read(address_of(&raw const port)),
+        address,
+        size_at,
+    );
     0
 }
 
 pub fn accept(file: usize, address: usize, size_at: usize, flags: usize) -> isize {
     let accepted = 0u32;
-    let error = host::sock_accept(low(file), place_of(&raw const accepted));
+    let host_flags = if flags & NEVER_BLOCKS != 0 {
+        HOST_NEVER_BLOCKS
+    } else {
+        0
+    };
+    let error = host::sock_accept_v2(low(file), host_flags, place_of(&raw const accepted));
     if error != 0 {
         return answer(error, 0);
     }
     let accepted: u32 = read(address_of(&raw const accepted));
-    never_block(accepted, flags);
     if address != 0 && size_at != 0 && name(accepted as usize, address, size_at, true) != 0 {
         // The peer may be gone already, which leaves its address unknown.
         write(size_at, 0u32);
@@ -164,50 +224,216 @@ pub fn shutdown(file: usize, how: usize) -> isize {
 }
 
 const PEEKS: usize = 2;
+const WAITS_NOT: usize = 0x40;
 const WAITS_FOR_ALL: usize = 0x100;
 
-pub fn receive(file: usize, buffer: usize, size: usize, flags: usize) -> isize {
+/// Receives, and writes the `sockaddr` of where it came from if the caller wants that.
+pub fn receive(
+    file: usize,
+    buffer: usize,
+    size: usize,
+    flags: usize,
+    address: usize,
+    size_at: usize,
+) -> isize {
     let vector = [low(buffer), low(size)];
+    receive_each(file, place_of(&raw const vector), 1, flags, address, size_at, 0)
+}
+
+/// The same into some buffers, as the host wants them. `said_at` gets what the host says of the message,
+/// if it isn't 0.
+fn receive_each(
+    file: usize,
+    vectors: u32,
+    count: u32,
+    flags: usize,
+    address: usize,
+    size_at: usize,
+    said_at: usize,
+) -> isize {
+    // The host has no flag to receive without waiting, so the socket is one that never blocks meanwhile.
+    if flags & WAITS_NOT != 0 {
+        let state = [0u64; 3];
+        let error = host::fd_fdstat_get(low(file), place_of(&raw const state));
+        if error != 0 {
+            return answer(error, 0);
+        }
+        let before = read::<u16>(address_of(&raw const state) + 2) as u32;
+        if before & HOST_NEVER_BLOCKS == 0 {
+            host::fd_fdstat_set_flags(low(file), before | HOST_NEVER_BLOCKS);
+            let result = receive_each(
+                file,
+                vectors,
+                count,
+                flags & !WAITS_NOT,
+                address,
+                size_at,
+                said_at,
+            );
+            host::fd_fdstat_set_flags(low(file), before);
+            return result;
+        }
+    }
     let (received, said) = (0u32, 0u32);
     let host_flags = (if flags & PEEKS != 0 { 1 } else { 0 })
         | (if flags & WAITS_FOR_ALL != 0 { 2 } else { 0 });
-    let error = host::sock_recv(
+    if address == 0 || size_at == 0 {
+        let error = host::sock_recv_v2(
+            low(file),
+            vectors,
+            count,
+            host_flags,
+            place_of(&raw const received),
+            place_of(&raw const said),
+        );
+        if said_at != 0 {
+            write(said_at, read::<u32>(address_of(&raw const said)));
+        }
+        return answer(error, read::<u32>(address_of(&raw const received)) as usize);
+    }
+    let (storage, port): (Storage, u32) = ([0; 64], 0);
+    let passed = given(&raw const storage);
+    let error = host::sock_recv_from_v2(
         low(file),
-        place_of(&raw const vector),
-        1,
+        vectors,
+        count,
+        place_of(&raw const passed),
         host_flags,
+        place_of(&raw const port),
         place_of(&raw const received),
         place_of(&raw const said),
     );
-    answer(error, read::<u32>(address_of(&raw const received)) as usize)
+    if error != 0 {
+        return answer(error, 0);
+    }
+    if said_at != 0 {
+        write(said_at, read::<u32>(address_of(&raw const said)));
+    }
+    if read::<u16>(address_of(&raw const storage)) == 0 {
+        // A stream doesn't say where its bytes come from.
+        write(size_at, 0u32);
+    } else {
+        // The host leaves this port in the network's order.
+        let port: u32 = read(address_of(&raw const port));
+        to_linux(
+            &raw const storage,
+            ((port & 0xff) << 8) | ((port >> 8) & 0xff),
+            address,
+            size_at,
+        );
+    }
+    read::<u32>(address_of(&raw const received)) as isize
 }
 
 pub fn send(file: usize, bytes: usize, size: usize, address: usize, address_size: usize) -> isize {
-    if address != 0 && address_size != 0 {
-        // Only a connected socket sends, so a datagram's socket is first connected to where it goes.
-        let error = connect(file, address, address_size);
-        if error != 0 {
-            return error;
-        }
-    }
     let vector = [low(bytes), low(size)];
+    send_each(file, place_of(&raw const vector), 1, address, address_size)
+}
+
+fn send_each(file: usize, vectors: u32, count: u32, address: usize, address_size: usize) -> isize {
     let sent = 0u32;
-    let error = host::sock_send(
+    if address == 0 || address_size == 0 {
+        let error = host::sock_send_v2(
+            low(file),
+            vectors,
+            count,
+            0,
+            place_of(&raw const sent),
+        );
+        return answer(error, read::<u32>(address_of(&raw const sent)) as usize);
+    }
+    let storage: Storage = [0; 64];
+    let port = match from_linux(address, address_size, &raw const storage) {
+        Ok(port) => port,
+        Err(error) => return error,
+    };
+    let passed = given(&raw const storage);
+    let error = host::sock_send_to_v2(
         low(file),
-        place_of(&raw const vector),
-        1,
+        vectors,
+        count,
+        place_of(&raw const passed),
+        port,
         0,
         place_of(&raw const sent),
     );
     answer(error, read::<u32>(address_of(&raw const sent)) as usize)
 }
 
+// ---- Messages
+
+/// How many buffers a message may have.
+const MOST_BUFFERS: usize = 64;
+const MESSAGE_TOO_LONG: isize = -90;
+/// Linux's flag, and the host's, for a message that didn't fit.
+const CUT_SHORT: u32 = 0x20;
+const HOST_CUT_SHORT: u32 = 1;
+
+/// A message's header is seven words: where the `sockaddr` is and its size, the buffers and their count,
+/// what comes besides the bytes and its size, and flags. Each buffer is an address and a size of 64 bits.
+/// This gives them as the host wants them.
+fn buffers_of(header: usize, passed: usize) -> Result<u32, isize> {
+    let (buffers, count): (usize, usize) = (read(header + 16), read(header + 24));
+    if count > MOST_BUFFERS {
+        return Err(MESSAGE_TOO_LONG);
+    }
+    let mut index = 0;
+    while index < count {
+        let [start, size]: [usize; 2] = read(buffers + 16 * index);
+        write(passed + 8 * index, [low(start), low(size)]);
+        index += 1;
+    }
+    Ok(count as u32)
+}
+
+pub fn send_message(file: usize, header: usize) -> isize {
+    let passed = [[0u32; 2]; MOST_BUFFERS];
+    let count = match buffers_of(header, address_of(&raw const passed)) {
+        Ok(count) => count,
+        Err(error) => return error,
+    };
+    let (address, size): (usize, u32) = (read(header), read(header + 8));
+    send_each(file, place_of(&raw const passed), count, address, size as usize)
+}
+
+/// Nothing comes besides the bytes here, such as a file that the other end passes.
+pub fn receive_message(file: usize, header: usize, flags: usize) -> isize {
+    let passed = [[0u32; 2]; MOST_BUFFERS];
+    let count = match buffers_of(header, address_of(&raw const passed)) {
+        Ok(count) => count,
+        Err(error) => return error,
+    };
+    let (address, said) = (read::<usize>(header), 0u32);
+    let received = receive_each(
+        file,
+        place_of(&raw const passed),
+        count,
+        flags,
+        address,
+        if address == 0 { 0 } else { header + 8 },
+        address_of(&raw const said),
+    );
+    if received >= 0 {
+        write(header + 40, 0usize);
+        let said: u32 = read(address_of(&raw const said));
+        write(
+            header + 48,
+            if said & HOST_CUT_SHORT != 0 { CUT_SHORT } else { 0 },
+        );
+    }
+    received
+}
+
 // ---- Options, by the host's numbers for them
 
 pub const REUSES_ADDRESS: u32 = 0;
+pub const KIND: u32 = 1;
 pub const ERROR: u32 = 2;
 pub const BROADCASTS: u32 = 4;
+pub const SEND_BUFFER: u32 = 5;
+pub const RECEIVE_BUFFER: u32 = 6;
 pub const KEEPS_ALIVE: u32 = 7;
+pub const LINGERS: u32 = 9;
 pub const RECEIVE_TIMEOUT: u32 = 11;
 pub const SEND_TIMEOUT: u32 = 12;
 

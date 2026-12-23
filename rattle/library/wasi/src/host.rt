@@ -27,12 +27,17 @@ unsafe extern "Rattle" {
     pub safe fn sched_yield() -> u32;
     /// It doesn't return.
     pub safe fn proc_exit(status: u32);
+    pub safe fn proc_raise(signal: u32) -> u32;
+    /// WasmEdge's `poll_oneoff` that tells of a change only once.
+    pub safe fn epoll_oneoff(subscriptions: u32, events: u32, count: u32, happened: u32) -> u32;
 
+    pub safe fn fd_advise(file: u32, offset: u64, size: u64, advice: u32) -> u32;
     pub safe fn fd_allocate(file: u32, offset: u64, size: u64) -> u32;
     pub safe fn fd_close(file: u32) -> u32;
     pub safe fn fd_datasync(file: u32) -> u32;
     pub safe fn fd_fdstat_get(file: u32, status: u32) -> u32;
     pub safe fn fd_fdstat_set_flags(file: u32, flags: u32) -> u32;
+    pub safe fn fd_fdstat_set_rights(file: u32, rights: u64, inherited_rights: u64) -> u32;
     pub safe fn fd_filestat_get(file: u32, status: u32) -> u32;
     pub safe fn fd_filestat_set_size(file: u32, size: u64) -> u32;
     pub safe fn fd_filestat_set_times(file: u32, accessed: u64, modified: u64, flags: u32) -> u32;
@@ -44,6 +49,7 @@ unsafe extern "Rattle" {
     pub safe fn fd_readdir(file: u32, buffer: u32, size: u32, position: u64, used: u32) -> u32;
     pub safe fn fd_renumber(file: u32, to: u32) -> u32;
     pub safe fn fd_seek(file: u32, offset: u64, origin: u32, position: u32) -> u32;
+    pub safe fn fd_tell(file: u32, position: u32) -> u32;
     pub safe fn fd_sync(file: u32) -> u32;
     pub safe fn fd_write(file: u32, vectors: u32, count: u32, moved: u32) -> u32;
 
@@ -67,6 +73,77 @@ unsafe extern "Rattle" {
     pub safe fn sock_getpeeraddr(file: u32, address: u32, kind: u32, port: u32) -> u32;
     pub safe fn sock_setsockopt(file: u32, level: u32, option: u32, value: u32, size: u32) -> u32;
     pub safe fn sock_getsockopt(file: u32, level: u32, option: u32, value: u32, size: u32) -> u32;
+
+    // The second version of them. An address may also be 128 bytes: the family in 16 bits, and then the
+    // address, or the path of a socket of the `AF_UNIX` family.
+    pub safe fn sock_open_v2(family: u32, kind: u32, file: u32) -> u32;
+    pub safe fn sock_bind_v2(file: u32, address: u32, port: u32) -> u32;
+    pub safe fn sock_listen_v2(file: u32, backlog: u32) -> u32;
+    pub safe fn sock_accept_v2(file: u32, flags: u32, accepted: u32) -> u32;
+    pub safe fn sock_connect_v2(file: u32, address: u32, port: u32) -> u32;
+    pub safe fn sock_recv_v2(
+        file: u32,
+        vectors: u32,
+        count: u32,
+        flags: u32,
+        moved: u32,
+        said: u32,
+    ) -> u32;
+    pub safe fn sock_send_v2(file: u32, vectors: u32, count: u32, flags: u32, moved: u32) -> u32;
+    pub safe fn sock_getlocaladdr_v2(file: u32, address: u32, port: u32) -> u32;
+    pub safe fn sock_getpeeraddr_v2(file: u32, address: u32, port: u32) -> u32;
+
+    // To and from an address, in both versions.
+    pub safe fn sock_recv_from(
+        file: u32,
+        vectors: u32,
+        count: u32,
+        address: u32,
+        flags: u32,
+        moved: u32,
+        said: u32,
+    ) -> u32;
+    pub safe fn sock_recv_from_v2(
+        file: u32,
+        vectors: u32,
+        count: u32,
+        address: u32,
+        flags: u32,
+        port: u32,
+        moved: u32,
+        said: u32,
+    ) -> u32;
+    pub safe fn sock_send_to(
+        file: u32,
+        vectors: u32,
+        count: u32,
+        address: u32,
+        port: u32,
+        flags: u32,
+        moved: u32,
+    ) -> u32;
+    pub safe fn sock_send_to_v2(
+        file: u32,
+        vectors: u32,
+        count: u32,
+        address: u32,
+        port: u32,
+        flags: u32,
+        moved: u32,
+    ) -> u32;
+
+    /// Looks up a name and a service. It writes at most `room` results where `results` points to, and how
+    /// many there are.
+    pub safe fn sock_getaddrinfo(
+        node: u32,
+        node_size: u32,
+        service: u32,
+        service_size: u32,
+        hints: u32,
+        results: u32,
+        room: u32,
+        count: u32,
+    ) -> u32;
 
     pub safe fn path_create_directory(directory: u32, path: u32, size: u32) -> u32;
     pub safe fn path_filestat_get(

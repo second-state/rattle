@@ -34,7 +34,7 @@ run_test() (
   set +e
   declare -A values
   while IFS= read -r line; do values[${line%%$'\t'*}]=${line#*$'\t'}; done < <(attributes_of "$1" "$2")
-  for attribute in cc_deps rust_deps uses_core processor signal loopback table_space program; do
+  for attribute in cc_deps rust_deps uses_core processor signal table_space program; do
     [ -z "${values[$attribute]:-}" ] || { echo "skipped: it has $attribute"; return; }
   done
   input=/dev/null output=/dev/null
@@ -61,7 +61,7 @@ run_test() (
   case $status in PANICKED | OVERFLOWED) status=$TRAPPED ;; esac
 
   # WasmEdge's log goes to the standard output, after the program's own.
-  timeout "${SECONDS_EACH:-600}" $WASMEDGE --log-level off --stack-size-limit "$CALL_BYTES" "${options[@]}" \
+  timeout "${SECONDS_EACH:-600}" $WASMEDGE --log-level off --allow-af-unix --stack-size-limit "$CALL_BYTES" "${options[@]}" \
     "$module" "${arguments[@]}" < "$input" > "$folder/output" 2> "$folder/errors"
   got=$?
   if [ $got != "$status" ]; then

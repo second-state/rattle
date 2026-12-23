@@ -91,12 +91,17 @@ pub fn seek(file: usize, offset: usize, origin: usize) -> isize {
         return INVALID;
     }
     let position = 0u64;
-    let error = host::fd_seek(
-        low(file),
-        offset as u64,
-        low(origin),
-        place_of(&raw const position),
-    );
+    // Where the cursor is, which the host has a function of its own for.
+    let error = if origin == 1 && offset == 0 {
+        host::fd_tell(low(file), place_of(&raw const position))
+    } else {
+        host::fd_seek(
+            low(file),
+            offset as u64,
+            low(origin),
+            place_of(&raw const position),
+        )
+    };
     answer(error, read(address_of(&raw const position)))
 }
 

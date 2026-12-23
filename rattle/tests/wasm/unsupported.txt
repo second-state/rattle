@@ -37,3 +37,12 @@ tests/library/paths:tree sets permissions
 
 # An address has 32 bits.
 tests/arrays/patterns:patterns needs 5 GiB
+
+# WasmEdge's sockets have options of the socket alone, no pairs, and numbers for descriptors that aren't small.
+library/std/tests/system/dns:server has threads that take turns
+tests/buffer_lists/messages:messages needs descriptors below 100
+tests/library/net:options sets options of IP
+tests/library/net:sockets reads an option of TCP, and makes a pair of sockets
+tests/library/net:threads makes a pair of sockets
+tests/programs/linux/options:options sets options of TCP and IP
+tests/programs/linux/tcp:tcp sets options of TCP

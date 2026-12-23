@@ -1,0 +1,86 @@
+args_sizes_get: 0, 3 arguments
+args_get: 0, one two
+environ_sizes_get: 0, true
+environ_get: 0, true
+clock_res_get: 0, true
+clock_time_get: 0, true
+random_get: 0, true
+sched_yield: 0
+fd_prestat_get: 0, kind 0, 7 bytes
+fd_prestat_dir_name: 0, scratch
+path_create_directory: 0
+path_open: 0, true
+fd_write: 0, 11 bytes
+fd_tell: 0, at 11
+fd_seek: 0, at 0
+fd_read: 0, hello
+fd_pread: 0, world
+fd_pwrite: 0, 5 bytes
+fd_sync: 0
+fd_datasync: 0
+fd_filestat_get: 0, kind 4, 11 bytes
+fd_filestat_set_size: 0, 20 bytes
+fd_filestat_set_times: 0, read at 1000000000, written at 2000000000
+fd_allocate: 0, 64 bytes
+fd_advise: 0
+fd_fdstat_get: 0, kind 4, flags 0
+fd_fdstat_set_flags: 0, flags 1
+fd_fdstat_set_rights: 0, rights 6
+fd_write without the right: 76
+fd_renumber: 0, HELLO
+fd_read of the old number: 8
+fd_close: 0
+path_filestat_get: 0, kind 4, 64 bytes
+path_filestat_set_times: 0, read at 3000000000, written at 4000000000
+path_link: 0, 2 links
+path_rename: 0
+path_symlink: 0
+path_readlink: 0, file
+fd_readdir: 0, file moved other symbolic
+path_unlink_file: 0
+path_unlink_file: 0
+path_unlink_file: 0
+path_unlink_file: 0
+path_remove_directory: 0
+path_filestat_get of what is gone: 44
+poll_oneoff: 0, 1 event, of number 77 and kind 0
+epoll_oneoff: 0, 1 event, of number 77 and kind 0
+sock_open: 0
+sock_setsockopt: 0
+sock_getsockopt: 0, reuses its address: true
+sock_bind: 0
+sock_listen: 0
+sock_getlocaladdr: 0, kind 4, \u{7f}\0\0\u{1}, a port: true
+sock_connect: 0
+sock_accept: 0
+sock_getpeeraddr: 0, the listener's port: true
+sock_send: 0, 4 bytes
+sock_recv: 0, ping
+sock_shutdown: 0
+sock_recv after that: 0, 0 bytes
+sock_send_to: 0, 8 bytes
+sock_recv_from: 0, datagram from \u{7f}\0\0\u{1}
+sock_open_v2 for IPv4: 0
+sock_bind_v2: 0
+sock_listen_v2: 0
+sock_getlocaladdr_v2: 0, family 1, a port: true
+sock_connect_v2: 0
+sock_accept_v2: 0, flags 4
+sock_getpeeraddr_v2: 0, family 1, the listener's port: true
+sock_send_v2: 0, 6 bytes
+sock_recv_v2: 0, second
+sock_send_to_v2: 0, 8 bytes
+sock_recv_from_v2: 0, datagram from family 1, \u{7f}\0\0\u{1}, the sender's port: true
+sock_open_v2 for a path: 0
+sock_bind_v2: 0
+sock_listen_v2: 0
+sock_getlocaladdr_v2: 0, family 3, its path: true
+sock_connect_v2: 0
+sock_accept_v2: 0, flags 4
+sock_getpeeraddr_v2: 0, family 3, the listener's port: true
+sock_send_v2: 0, 6 bytes
+sock_recv_v2: 0, second
+sock_getaddrinfo: 0, 1 result, of family 1, port 8080, \u{7f}\0\0\u{1}
+proc_raise: 28
+proc_raise of no signal: 0
+proc_exit: 42 is the status

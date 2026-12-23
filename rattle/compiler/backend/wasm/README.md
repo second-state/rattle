@@ -42,13 +42,15 @@ Memory has nothing below 1024, then the stack, the statics and tables, and then 
 - `calls.rt` has a function for each of Linux's system calls that the library makes and WASI can do. The other calls fail with `ENOSYS`.
 - `host.rt` declares WASI's functions. A call to one becomes an import.
 - `sockets.rt` has Linux's calls on sockets, over the ones that WasmEdge adds to WASI. Only a program that makes such a call imports them, and it then runs on no other host. [The examples](../../../examples/WASM.md) have HTTP servers.
+
+`host.rt` declares every function that WasmEdge 0.19.0 has in `wasi_snapshot_preview1`, which are 69. The library's calls reach most of them. A program gets at the others, such as `sock_getaddrinfo`, `fd_renumber` and `proc_raise`, by depending on `//library/wasi` and calling `wasi::host`, as [`tests/wasm/host`](../../../tests/wasm/host/src/main.rs) does for each of them.
 - `arithmetic.rt` and `floats.rt` do what no instruction does, such as 128-bit division and a fused multiply-add.
 - `threads.rt` runs threads one at a time. A new thread waits until another one waits for something, or seems to by its atomic operations. Then it runs to its end.
 
 ## What is missing
 
 - **Threads that take turns.** A thread that waits for one that waits for it, such as over a full channel, ends the program with a message. If it waits in a loop of its own, it never ends.
-- **What WASI's first preview has no calls for**: pipes, copying descriptors, signals and other processes. Of sockets, there is TCP and UDP over IPv4 and IPv6, with timeouts. There are no sockets of the `AF_UNIX` family, no names to look up, and few options. Files have no owners, and always seem to have the usual permissions.
+- **What WASI's first preview has no calls for**: pipes, copying descriptors, signals and other processes. Of sockets, there are streams and datagrams over IPv4, IPv6 and paths, with `--allow-af-unix` for the last. There are no pairs of sockets, and only the options of a socket itself: none of TCP or IP, but for `TCP_NODELAY`, which is taken and ignored. A descriptor's number isn't small. Files have no owners, and always seem to have the usual permissions.
 - **Many `dyn`s opened inside each other.** The innermost code is compiled for each combination of the types that they can have, and more than 4096 copies are refused.
 - The vector operations for SHA-256, `ShuffleBy`, and masked operations on 128-bit lanes.
 - Pointers to a generic method of a `dyn`, and an `await` inside code that opens a `dyn`.
@@ -74,10 +76,16 @@ The checkout is mounted, so what a command writes to `build/` is there afterward
 tests/wasm/run.sh tests/first_programs/*/ tests/programs/*/
 ```
 
-This runs each `program_test` of those folders on WasmEdge, and expects the output and the status that it has on x86-64. It skips those with foreign code, signals or sockets, and [a list](../../../tests/wasm/unsupported.txt) has the ones that can't pass, with the reasons.
+This runs each `program_test` of those folders on WasmEdge, and expects the output and the status that it has on x86-64. It skips those with foreign code or signals, and [a list](../../../tests/wasm/unsupported.txt) has the ones that can't pass, with the reasons.
 
 ```sh
 tests/wasm/examples.sh
 ```
 
 This compiles [the examples](../../../examples/WASM.md) and tests them on WasmEdge: the 49 cases of the calculator, the 103 checks of the web framework over TCP, and a command or a request for each of the others.
+
+```sh
+tests/wasm/host.sh
+```
+
+This runs a program that calls each of the host's 69 functions, and compares what they give with [what is expected](../../../tests/wasm/host/expected.txt). `run.sh` also runs [`tests/wasm/sockets`](../../../tests/wasm/sockets/src/main.rs), which uses the library's sockets of each kind.

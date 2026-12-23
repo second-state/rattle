@@ -5,6 +5,7 @@
 # can run. No theorem covers them.
 #
 #   ./wasm.sh setup COMPILER           builds what the other two need, with build/rattle or an earlier stage
+#   ./wasm.sh runtime library/wasi     builds only that again, after a change to it
 #   ./wasm.sh SOURCE.rt OUTPUT.wasm    compiles a program that needs only the standard library
 #   ./wasm.sh FOLDER:NAME OUTPUT.wasm  compiles the program that a BUILD.bazel calls so
 #
@@ -167,6 +168,11 @@ setup() {
   compile_crates "$compiler" "$libraries" mir "${labels[@]}"
 }
 
+# Compiles the runtime again, which is enough after a change to library/wasi alone.
+runtime() {
+  compile_crates "$compiler" "$libraries" mir library/wasi:wasi
+}
+
 # program LABEL OUTPUT OPTION..: the crates that setup hasn't built go to a folder of their own.
 program() {
   local label labels stems=()
@@ -194,12 +200,16 @@ write_module() {
   step "$compiler" wasm "$1" "$2" --unproved "${@:3}"
 }
 
-[ $# -ge 2 ] || fail "usage: ./wasm.sh setup COMPILER | ./wasm.sh SOURCE.rt|FOLDER:NAME OUTPUT.wasm [OPTION]..."
+[ $# -ge 2 ] || fail "usage: ./wasm.sh setup COMPILER | ./wasm.sh runtime library/wasi | ./wasm.sh SOURCE.rt|FOLDER:NAME OUTPUT.wasm [OPTION]..."
 if [ "$1" = setup ]; then
   setup "$2"
   exit
 fi
 [ -x "$compiler" ] || fail "there is no $compiler yet, so run ./wasm.sh setup first"
+if [ "$1" = runtime ]; then
+  runtime
+  exit
+fi
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 output=$(absolute "$2")
