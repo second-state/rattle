@@ -30,7 +30,7 @@ fn main() -> std::io::Result<()> {
 | Requests | `param`, `query`, `header`, `text`, `form` and the `body`. The path and the query are percent-decoded. |
 | Responses | `Response::text`, `html`, `json`, `bytes`, `redirect` and `not_found`, then `.status(..)` and `.header(..)`. `json::string`, `object` and `array` write JSON. |
 | Files | `files(prefix, folder)` serves a folder: the type by the file's extension, `index.html` for a folder, `GET` and `HEAD` only. |
-| Hooks | `before` can answer a request before it is routed, as a guard does. `after` sees every answer, to log it or to add a header. |
+| Hooks | `before` can answer a request before it is routed, as a guard does. It sees the path that the routes see, without empty parts, so `//admin/stats` is `/admin/stats` for both; `Request::segments` gives its parts. `after` sees every answer, to log it or to add a header. |
 | Limits | A body over `body_limit` gets 413, a head over 16 KiB gets 431, and a client that stalls for `read_timeout` seconds gets 408. |
 | Methods | A path with no handler for the method gets 405 and `Allow`. `HEAD` is answered as `GET` is, without the body. |
 

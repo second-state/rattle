@@ -15,8 +15,9 @@
 //! It answers one connection at a time, since WebAssembly there has no threads.
 
 use std::env;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::time::Duration;
 
 struct Request {
     method: String,
@@ -24,32 +25,77 @@ struct Request {
     body: Vec<u8>,
 }
 
-/// Reads a request: its first line, its headers up to an empty line, and then as many bytes as
-/// `Content-Length` says.
-fn read_request(stream: &TcpStream) -> io::Result<Option<Request>> {
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    if reader.read_line(&mut line)? == 0 {
-        return Ok(None);
+/// The most bytes that the first line and the headers may have together, and that a body may have, and the
+/// most seconds to wait for more of a request. The server answers one connection at a time, so a client
+/// that sent a long request, or none, would keep the others waiting.
+const MOST_HEAD: usize = 16 << 10;
+const MOST_BODY: usize = 1 << 20;
+const MOST_WAIT: u64 = 5;
+
+/// What came over a connection.
+enum Sent {
+    Request(Request),
+    /// The client closed the connection and sent nothing.
+    Nothing,
+    /// A status and a text to answer with, for what isn't a request this server takes.
+    Refused(&'static str, &'static str),
+}
+
+/// Whether these bytes end with the empty line that ends the headers.
+fn is_whole(head: &[u8]) -> bool {
+    let size = head.len();
+    (size >= 2 && head[size - 1] == b'\n' && head[size - 2] == b'\n')
+        || (size >= 4 && head[size - 4] == b'\r' && head[size - 3] == b'\n' && head[size - 2] == b'\r' && head[size - 1] == b'\n')
+}
+
+/// A refusal for a read that failed: the client took too long, or it stopped in the middle.
+fn refusal(error: io::Error) -> io::Result<Sent> {
+    match error.kind() {
+        ErrorKind::WouldBlock | ErrorKind::TimedOut => Ok(Sent::Refused("408 Request Timeout", "the request took too long\n")),
+        ErrorKind::UnexpectedEof => Ok(Sent::Refused("400 Bad Request", "the request stops early\n")),
+        _ => Err(error),
     }
-    let mut words = line.split_whitespace();
+}
+
+/// Reads a request: its first line, its headers up to an empty line, and then as many bytes as
+/// `Content-Length` says. It allocates nothing for a length before it has checked it.
+fn read_request(stream: &TcpStream) -> io::Result<Sent> {
+    stream.set_read_timeout(Some(Duration::from_secs(MOST_WAIT)))?;
+    let mut reader = BufReader::new(stream);
+    let (mut head, mut byte) = (Vec::new(), [0u8; 1]);
+    while !is_whole(&head) {
+        if head.len() == MOST_HEAD {
+            return Ok(Sent::Refused("431 Request Header Fields Too Large", "the request's headers are too long\n"));
+        }
+        match reader.read(&mut byte) {
+            Ok(0) if head.is_empty() => return Ok(Sent::Nothing),
+            Ok(0) => return Ok(Sent::Refused("400 Bad Request", "the request stops early\n")),
+            Ok(_) => head.push(byte[0]),
+            Err(error) => return refusal(error),
+        }
+    }
+    let head = String::from_utf8_lossy(&head).into_owned();
+    let mut lines = head.lines();
+    let mut words = lines.next().unwrap_or("").split_whitespace();
     let method = String::from(words.next().unwrap_or(""));
     let path = String::from(words.next().unwrap_or("/"));
-    let mut length = 0;
-    loop {
-        let mut header = String::new();
-        if reader.read_line(&mut header)? == 0 || header.trim().is_empty() {
-            break;
-        }
+    let mut length = 0usize;
+    for header in lines {
         if let Some((name, value)) = header.split_once(':')
             && name.trim().eq_ignore_ascii_case("content-length")
         {
-            length = value.trim().parse().unwrap_or(0);
+            match value.trim().parse::<usize>() {
+                Ok(count) if count <= MOST_BODY => length = count,
+                Ok(_) => return Ok(Sent::Refused("413 Content Too Large", "the request's body is too long\n")),
+                Err(_) => return Ok(Sent::Refused("400 Bad Request", "the length of the body has to be a number\n")),
+            }
         }
     }
     let mut body = vec![0; length];
-    reader.read_exact(&mut body)?;
-    Ok(Some(Request { method, path, body }))
+    match reader.read_exact(&mut body) {
+        Ok(()) => Ok(Sent::Request(Request { method, path, body })),
+        Err(error) => refusal(error),
+    }
 }
 
 fn respond(stream: &mut TcpStream, status: &str, kind: &str, body: &[u8]) -> io::Result<()> {
@@ -138,8 +184,13 @@ fn query_text(query: &str) -> String {
 }
 
 fn handle(mut stream: TcpStream, served: u64) -> io::Result<()> {
-    let Some(request) = read_request(&stream)? else {
-        return Ok(());
+    let request = match read_request(&stream)? {
+        Sent::Request(request) => request,
+        Sent::Nothing => return Ok(()),
+        Sent::Refused(status, text) => {
+            println!("refused: {status}");
+            return respond(&mut stream, status, "text/plain", text.as_bytes());
+        }
     };
     println!("{} {}", request.method, request.path);
     let (path, query) = request.path.split_once('?').unwrap_or((request.path.as_str(), ""));

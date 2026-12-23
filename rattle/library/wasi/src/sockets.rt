@@ -9,7 +9,7 @@
 //! all of them in one `sockaddr`: the family, and then the port in the network's order and the address, which
 //! comes 4 bytes later for IPv6, or the path.
 
-use crate::errors::{INVALID, answer};
+use crate::errors::{INVALID, answer, number};
 use crate::host;
 use crate::memory::{address_of, copy, low, place_of, read, write};
 
@@ -462,6 +462,10 @@ pub fn get(file: usize, option: u32, value: usize, size_at: usize, size: usize) 
     let error = host::sock_getsockopt(low(file), 0, option, low(value), place_of(&raw const room));
     if error != 0 {
         return answer(error, 0);
+    }
+    if option == ERROR {
+        // The host gives the socket's error by its own number for it.
+        write(value, number(read::<u32>(value)));
     }
     write(size_at, size as u32);
     0

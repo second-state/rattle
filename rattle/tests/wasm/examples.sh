@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Compiles the examples of examples/WASM.md to WebAssembly and tests them on WasmEdge: the end-to-end tests
-# of the calculator and of the web framework, and a request or a command for each of the others.
+# of the calculator and of the web framework, the limits of the server in one file, and a request or a command
+# for each of the others.
 #
 #   tests/wasm/examples.sh
 #
@@ -51,5 +52,6 @@ for attempt in range(50):
 END
 )
 [ "$got" = "SOME TEXT" ] || fail "wasi_http answered: $got"
+python3 examples/wasi_http/tests/limits.py $((PORT + 1)) || fail "wasi_http doesn't keep its limits"
 
 echo "the examples pass"

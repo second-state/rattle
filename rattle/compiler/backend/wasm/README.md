@@ -50,7 +50,7 @@ Memory has nothing below 1024, then the stack, the statics and tables, and then 
 ## What is missing
 
 - **Threads that take turns.** A thread that waits for one that waits for it, such as over a full channel, ends the program with a message. If it waits in a loop of its own, it never ends.
-- **What WASI's first preview has no calls for**: pipes, copying descriptors, signals and other processes. Of sockets, there are streams and datagrams over IPv4, IPv6 and paths, with `--allow-af-unix` for the last. There are no pairs of sockets, and only the options of a socket itself: none of TCP or IP, but for `TCP_NODELAY`, which is taken and ignored. A descriptor's number isn't small. Files have no owners, and always seem to have the usual permissions.
+- **What WASI's first preview has no calls for**: pipes, copying descriptors, signals and other processes. Of sockets, there are streams and datagrams over IPv4, IPv6 and paths, with `--allow-af-unix` for the last. There are no pairs of sockets, and only the options of a socket itself: none of TCP or IP, and setting one of those, like `TCP_NODELAY`, is an error. A descriptor's number isn't small. Files have no owners, and always seem to have the usual permissions.
 - **Many `dyn`s opened inside each other.** The innermost code is compiled for each combination of the types that they can have, and more than 4096 copies are refused.
 - The vector operations for SHA-256, `ShuffleBy`, and masked operations on 128-bit lanes.
 - Pointers to a generic method of a `dyn`, and an `await` inside code that opens a `dyn`.
@@ -82,7 +82,7 @@ This runs each `program_test` of those folders on WasmEdge, and expects the outp
 tests/wasm/examples.sh
 ```
 
-This compiles [the examples](../../../examples/WASM.md) and tests them on WasmEdge: the 49 cases of the calculator, the 103 checks of the web framework over TCP, and a command or a request for each of the others.
+This compiles [the examples](../../../examples/WASM.md) and tests them on WasmEdge: the 49 cases of the calculator, the 125 checks of the web framework over TCP, the limits of the server in one file, and a command or a request for each of the others.
 
 ```sh
 tests/wasm/host.sh

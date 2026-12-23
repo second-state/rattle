@@ -1,0 +1,23 @@
+IPv4
+peeked: from the first, from its sender: true
+received: from the first, from its sender: true
+received: from the second, from its sender: true
+no peer after sending: true
+received: an answer, from its sender: true
+received: from the second again, from its sender: true
+the peer stays: true
+received: elsewhere, from its sender: true
+received: to the peer, from its sender: true
+IPv6
+peeked: from the first, from its sender: true
+received: from the first, from its sender: true
+received: from the second, from its sender: true
+no peer after sending: true
+received: an answer, from its sender: true
+received: from the second again, from its sender: true
+the peer stays: true
+received: elsewhere, from its sender: true
+received: to the peer, from its sender: true
+a refused connection: true
+a refused connection, with a timeout: true
+an option is set, or refused: true

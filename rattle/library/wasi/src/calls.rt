@@ -675,13 +675,13 @@ pub fn setsockopt_linger(file: usize, _: usize, _: usize, value: usize, size: us
     sockets::set(file, sockets::LINGERS, value, size, 8)
 }
 
-/// The host has no option for these. Without the first, small writes are only delayed.
+/// The host has no option for these, and a program is told so: it would otherwise take the option for set.
 pub fn setsockopt_nodelay() -> isize {
-    0
+    NOT_SUPPORTED
 }
 
 pub fn setsockopt_reuseport() -> isize {
-    0
+    NOT_SUPPORTED
 }
 
 pub fn getsockopt_error(file: usize, _: usize, _: usize, value: usize, size_at: usize) -> isize {
