@@ -61,7 +61,10 @@ run_test() (
   input=/dev/null output=/dev/null
   [ -z "${values[input]:-}" ] || input=$1/${values[input]}
   [ -z "${values[output]:-}" ] || output=$1/${values[output]}
-  [ -r "$input" ] && [ -r "$output" ] || { echo "skipped: Bazel makes its input or output"; return; }
+  if [ ! -r "$input" ] || [ ! -r "$output" ]; then
+    echo "skipped: Bazel makes its input or output"
+    return
+  fi
 
   folder=$work/${1////.}.$2 module=$work/${1////.}.$2/$2.wasm
   rm -rf "$folder"
