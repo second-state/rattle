@@ -82,6 +82,6 @@ cd examples/web/demo && wasmedge --dir .:. web_demo.wasm 8080 public
 python3 examples/web/tests/e2e.py web_demo.wasm --runner wasmedge
 ```
 
-[`tests/e2e.py`](tests/e2e.py) starts the demonstration, sends it requests over TCP and checks each answer: 103 checks of routes, parameters, methods, state, hooks, files, paths that try to leave the folder, malformed and oversized requests, clients that stall, and 200 requests in a row. They pass on the Linux executable, and in WasmEdge 0.14.1 and 0.19.0.
+[`tests/e2e.py`](tests/e2e.py) starts the demonstration, sends it requests over TCP and checks each answer: 125 checks of routes, parameters, methods, state, hooks, files, paths that try to leave the folder, malformed and oversized requests, clients that stall, and 200 requests in a row. They pass on the Linux executable, and in WasmEdge 0.14.1 and 0.19.0.
 
 The demonstration in [`demo`](demo/src/main.rs) has pages, a JSON API that keeps notes in memory, a guarded path, and a folder of files with a page that uses the API.
