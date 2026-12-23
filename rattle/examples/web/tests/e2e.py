@@ -131,6 +131,15 @@ def run():
     check("a guarded path, with the token", json.loads(request("GET", "/admin/stats", headers={"x-TOKEN": "letmein"})[2]), {"secret": 42})
     check("the guard covers paths with no route", request("GET", "/admin/other")[0], 401)
     check("an `after` runs on a refusal too", request("GET", "/admin/stats")[1].get("server"), "rattle-web")
+    # Each spelling that the router takes for the guarded route needs the token too.
+    for spelling in ["//admin/stats", "/admin//stats", "///admin///stats", "/admin/stats/", "//admin/stats//",
+                     "/%2Fadmin/stats", "/%61dmin/stats", "/admin%2Fstats", "//admin/stats?x=1", "//admin"]:
+        check("the guard covers `%s`" % spelling, request("GET", spelling)[0], 401)
+        check("the guard lets `%s` in with the token" % spelling,
+              request("GET", spelling, headers={"X-Token": "letmein"})[0] in (200, 404), True)
+    check("a spelling of the guarded route, with the token",
+          json.loads(request("GET", "//admin//stats/", headers={"X-Token": "letmein"})[2]), {"secret": 42})
+    check("a path that only starts like the guarded one", request("GET", "/administrator")[0], 404)
 
     # ---- Files ----
     def file(name):
