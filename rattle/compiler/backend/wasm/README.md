@@ -48,7 +48,7 @@ Memory has nothing below 1024, then the stack, the statics and tables, and then 
 ## What is missing
 
 - **Threads that take turns.** A thread that waits for one that waits for it, such as over a full channel, ends the program with a message. If it waits in a loop of its own, it never ends.
-- **What WASI's first preview has no calls for**: pipes, copying descriptors, signals and other processes. Of sockets, there is TCP and UDP over IPv4 and IPv6, with timeouts. There are no sockets of the `AF_UNIX` family, no names to look up, and few options. Files have no owners, and always seem to have the usual permissions.
+- **What WASI's first preview has no calls for**: pipes, copying descriptors, signals and other processes. Of sockets, there is TCP and UDP over IPv4 and IPv6, with timeouts. There are no sockets of the `AF_UNIX` family, no names to look up, and few options: setting one that the host lacks, like `TCP_NODELAY`, is an error. Files have no owners, and always seem to have the usual permissions.
 - **Many `dyn`s opened inside each other.** The innermost code is compiled for each combination of the types that they can have, and more than 4096 copies are refused.
 - The vector operations for SHA-256, `ShuffleBy`, and masked operations on 128-bit lanes.
 - Pointers to a generic method of a `dyn`, and an `await` inside code that opens a `dyn`.
@@ -61,4 +61,4 @@ The last three are errors of the compiler, which name the function.
 tests/wasm/run.sh tests/first_programs/*/ tests/programs/*/
 ```
 
-This runs each `program_test` of those folders on WasmEdge, and expects the output and the status that it has on x86-64. It skips those with foreign code, signals or sockets, and [a list](../../../tests/wasm/unsupported.txt) has the ones that can't pass, with the reasons.
+This runs each `program_test` of those folders on WasmEdge, and expects the output and the status that it has on x86-64. It skips those with foreign code or signals, and [a list](../../../tests/wasm/unsupported.txt) has the ones that can't pass, with the reasons.

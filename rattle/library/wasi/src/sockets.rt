@@ -7,7 +7,7 @@
 //! `sockaddr`: the family, the port in the network's order, and then the address, which comes 4 bytes later
 //! for IPv6.
 
-use crate::errors::{INVALID, answer};
+use crate::errors::{INVALID, answer, number};
 use crate::host;
 use crate::memory::{address_of, copy, low, place_of, read, write};
 
@@ -166,36 +166,112 @@ pub fn shutdown(file: usize, how: usize) -> isize {
 const PEEKS: usize = 2;
 const WAITS_FOR_ALL: usize = 0x100;
 
-pub fn receive(file: usize, buffer: usize, size: usize, flags: usize) -> isize {
+/// The host's numbers for the families, in an address of the second version of its functions.
+const HOST_INET: u16 = 1;
+const HOST_INET6: u16 = 2;
+
+/// An address for those functions: its family, and then its bytes. The words keep it aligned.
+type Storage = [u16; 64];
+
+/// Receives, and writes the `sockaddr` of where it came from if the caller wants that. A socket for datagrams
+/// that has no peer gets them from anyone, so only the host can say who sent each one.
+pub fn receive(
+    file: usize,
+    buffer: usize,
+    size: usize,
+    flags: usize,
+    address: usize,
+    size_at: usize,
+) -> isize {
     let vector = [low(buffer), low(size)];
     let (received, said) = (0u32, 0u32);
     let host_flags = (if flags & PEEKS != 0 { 1 } else { 0 })
         | (if flags & WAITS_FOR_ALL != 0 { 2 } else { 0 });
-    let error = host::sock_recv(
+    if address == 0 || size_at == 0 {
+        let error = host::sock_recv(
+            low(file),
+            place_of(&raw const vector),
+            1,
+            host_flags,
+            place_of(&raw const received),
+            place_of(&raw const said),
+        );
+        return answer(error, read::<u32>(address_of(&raw const received)) as usize);
+    }
+    let (storage, port): (Storage, u32) = ([0; 64], 0);
+    let given: Address = [place_of(&raw const storage), 128];
+    let error = host::sock_recv_from_v2(
         low(file),
         place_of(&raw const vector),
         1,
+        place_of(&raw const given),
         host_flags,
+        place_of(&raw const port),
         place_of(&raw const received),
         place_of(&raw const said),
     );
-    answer(error, read::<u32>(address_of(&raw const received)) as usize)
+    if error != 0 {
+        return answer(error, 0);
+    }
+    // The host leaves this port in the network's order.
+    let port: u32 = read(address_of(&raw const port));
+    let port = ((port & 0xff) << 8) | ((port >> 8) & 0xff);
+    let from = address_of(&raw const storage);
+    let family: u16 = read(from);
+    let is_narrow = family == HOST_INET;
+    let whole = if is_narrow { INET_SIZE } else { INET6_SIZE };
+    if family != HOST_INET && family != HOST_INET6 {
+        // A stream doesn't say where its bytes come from.
+        write(size_at, 0u32);
+    } else {
+        let made = [0u8; INET6_SIZE];
+        let to = address_of(&raw const made);
+        write(to, if is_narrow { INET as u16 } else { INET6 as u16 });
+        write(to + 2, (port >> 8) as u8);
+        write(to + 3, port as u8);
+        if is_narrow {
+            copy(to + 4, from + 2, 4);
+        } else {
+            copy(to + 8, from + 2, 16);
+        }
+        // As much as the caller has room for, and the size of the whole.
+        let room = read::<u32>(size_at) as usize;
+        copy(address, to, if room < whole { room } else { whole });
+        write(size_at, whole as u32);
+    }
+    read::<u32>(address_of(&raw const received)) as isize
 }
 
+/// Sends, to the socket's peer or to an address. The address is for this one datagram: the socket's peer, or
+/// its lack of one, stays as it is.
 pub fn send(file: usize, bytes: usize, size: usize, address: usize, address_size: usize) -> isize {
-    if address != 0 && address_size != 0 {
-        // Only a connected socket sends, so a datagram's socket is first connected to where it goes.
-        let error = connect(file, address, address_size);
-        if error != 0 {
-            return error;
-        }
-    }
     let vector = [low(bytes), low(size)];
     let sent = 0u32;
-    let error = host::sock_send(
+    if address == 0 || address_size == 0 {
+        let error = host::sock_send(
+            low(file),
+            place_of(&raw const vector),
+            1,
+            0,
+            place_of(&raw const sent),
+        );
+        return answer(error, read::<u32>(address_of(&raw const sent)) as usize);
+    }
+    let (bytes_of, port) = match from_linux(address, address_size) {
+        Ok(found) => found,
+        Err(error) => return error,
+    };
+    let storage: Storage = [0; 64];
+    let to = address_of(&raw const storage);
+    write(to, if bytes_of[1] == 4 { HOST_INET } else { HOST_INET6 });
+    copy(to + 2, bytes_of[0] as usize, bytes_of[1] as usize);
+    let given: Address = [place_of(&raw const storage), 128];
+    let error = host::sock_send_to_v2(
         low(file),
         place_of(&raw const vector),
         1,
+        place_of(&raw const given),
+        port,
         0,
         place_of(&raw const sent),
     );
@@ -236,6 +312,10 @@ pub fn get(file: usize, option: u32, value: usize, size_at: usize, size: usize) 
     let error = host::sock_getsockopt(low(file), 0, option, low(value), place_of(&raw const room));
     if error != 0 {
         return answer(error, 0);
+    }
+    if option == ERROR {
+        // The host gives the socket's error by its own number for it.
+        write(value, number(read::<u32>(value)));
     }
     write(size_at, size as u32);
     0
