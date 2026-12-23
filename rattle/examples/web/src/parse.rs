@@ -46,7 +46,8 @@ impl Method {
     }
 }
 
-/// A request. The path is decoded, and so are the names and values of the query.
+/// A request. The path is decoded, and so are the names and values of the query. A `Router` takes the
+/// empty parts out of the path before any function sees it.
 pub struct Request {
     pub method: Method,
     pub path: String,
@@ -69,6 +70,11 @@ fn find<'a>(pairs: &'a [(String, String)], name: &str) -> Option<&'a str> {
 }
 
 impl Request {
+    /// The parts of the path between its slashes: `admin` and `stats` for `/admin/stats`.
+    pub fn segments(&self) -> Vec<&str> {
+        self.path.split('/').filter(|part| !part.is_empty()).collect()
+    }
+
     /// A request that no connection sent, for a test or for a call of `Router::handle`. The target
     /// is a path that may have a query.
     pub fn new(method: Method, target: &str) -> Request {

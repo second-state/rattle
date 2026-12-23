@@ -254,7 +254,13 @@ impl Router {
     }
 
     /// The answer to a request. This reads no connection, so a test can call it.
+    ///
+    /// The path loses its empty parts first, so `//admin//stats/` is `/admin/stats` for the `before` and
+    /// `after` functions as it is for the routes. A check of the path can't then be passed by another
+    /// spelling of it.
     pub fn handle(&self, mut request: Request) -> Response {
+        let path = format!("/{}", parts(&request.path).join("/"));
+        request.path = path;
         let mut response = None;
         for check in &self.before {
             response = check(&request);

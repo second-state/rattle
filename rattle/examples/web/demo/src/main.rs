@@ -127,8 +127,9 @@ fn app(notes: Shared) -> Router {
             }),
         )
         .before(|request: &Request| {
-            // Everything below /admin needs the token.
-            if request.path.starts_with("/admin") && request.header("x-token") != Some("letmein") {
+            // Everything below /admin needs the token. The first part is compared whole, as a route's is.
+            let is_guarded = request.segments().first().is_some_and(|part| *part == "admin");
+            if is_guarded && request.header("x-token") != Some("letmein") {
                 return Some(Response::text("this needs a token\n").status(401));
             }
             None

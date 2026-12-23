@@ -34,7 +34,7 @@ run_test() (
   set +e
   declare -A values
   while IFS= read -r line; do values[${line%%$'\t'*}]=${line#*$'\t'}; done < <(attributes_of "$1" "$2")
-  for attribute in cc_deps rust_deps uses_core processor signal loopback table_space program; do
+  for attribute in cc_deps rust_deps uses_core processor signal table_space program; do
     [ -z "${values[$attribute]:-}" ] || { echo "skipped: it has $attribute"; return; }
   done
   input=/dev/null output=/dev/null
