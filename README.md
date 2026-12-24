@@ -117,20 +117,23 @@ The [notes app](rattle/examples/WASM.md#a-notes-app-with-a-json-api) is a larger
 
 ### 6. Verified Rattle handlers in a Rust web server
 
-[`axum_host`](rattle/examples/axum_host/README.md) is a web server in Rust, on [axum](https://github.com/tokio-rs/axum), whose request handlers are Rattle functions. The Rust code passes each request to a WebAssembly module and sends back its answer. The [WasmEdge Rust SDK](https://github.com/WasmEdge/wasmedge-rust-sdk) 0.19.0 links WasmEdge into the server, which also holds the compiled module. One command builds and starts all of it, with no WasmEdge installation and no Rattle compiler.
+[`axum_host`](rattle/examples/axum_host/README.md) is a web server in Rust, on [axum](https://github.com/tokio-rs/axum), whose request handlers are Rattle functions. The Rust code passes each request to a WebAssembly module and sends back its answer. The first step compiles the handlers from Rattle to that module, with the image of step 2. The second has Cargo link WasmEdge into the server with the [WasmEdge Rust SDK](https://github.com/WasmEdge/wasmedge-rust-sdk) 0.19.0, embed the module, and run it.
 
 ```sh
 cd rattle/examples/axum_host
-cargo run --release
-curl http://127.0.0.1:3000/fib/186                         # from another terminal
+docker run --rm --platform linux/amd64 --user "$(id -u):$(id -g)" -v "$PWD:/src" \
+    rattle-wasm-sdk handlers/src/main.rt handlers.wasm         # Rattle to WebAssembly
+cargo run --release                                                 # the server, with WasmEdge and the module in it
+
+curl http://127.0.0.1:3000/fib/186                                  # from another terminal
 curl -d 'Hello, WasmEdge' http://127.0.0.1:3000/upper
 ```
 
 The handlers are a [crate of plain Rattle](rattle/examples/axum_host/README.md#rattle-source-in-a-rust-crate) inside the Cargo package. Each one has a contract, such as `result ≡ specs.upper text.now`, and [Bazel builds the crate only if every contract is proved](rattle/examples/axum_host/README.md#checking-the-proofs).
 
-### Without Docker
+### The five demos without Docker
 
-[Download the five prebuilt demos](https://github.com/second-state/rattle/releases/download/wasmedge-sdk-v1/rattle-wasmedge-demo.zip), which include the calculator and both servers, and run them with WasmEdge alone.
+Steps 4 and 5 also work with no compiler at all. [Download the five prebuilt demos](https://github.com/second-state/rattle/releases/download/wasmedge-sdk-v1/rattle-wasmedge-demo.zip), which include the calculator and both servers, and run them with WasmEdge alone.
 
 ```sh
 unzip rattle-wasmedge-demo.zip

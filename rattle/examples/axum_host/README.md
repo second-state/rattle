@@ -1,12 +1,24 @@
 # `axum_host`: verified Rattle handlers in a Rust web server
 
-A web server in Rust, on [axum](https://github.com/tokio-rs/axum), whose request handlers are Rattle functions. The Rust code has no handler of its own: it passes every request to a WebAssembly module that the Rattle compiler wrote, and sends back the module's answer. [WasmEdge](https://github.com/WasmEdge/WasmEdge) is linked into the server with the [WasmEdge Rust SDK](https://github.com/WasmEdge/wasmedge-rust-sdk) 0.19.0, and so is the module. One command builds and starts all of it:
+A web server in Rust, on [axum](https://github.com/tokio-rs/axum), whose request handlers are Rattle functions. The Rust code has no handler of its own: it passes every request to a WebAssembly module that the Rattle compiler wrote, and sends back the module's answer. [WasmEdge](https://github.com/WasmEdge/WasmEdge) is linked into the server with the [WasmEdge Rust SDK](https://github.com/WasmEdge/wasmedge-rust-sdk) 0.19.0, and so is the module. It takes two steps, from this folder.
+
+**1. Compile the Rattle handlers to WebAssembly.** The Rattle compiler runs on x86-64 Linux, so it runs in Docker, which emulates that on other machines. The first command builds [an image](../wasmedge/Dockerfile) with the prebuilt Rattle compiler, once. The second compiles [`handlers/src/main.rt`](handlers/src/main.rt) in a few seconds.
 
 ```sh
-cargo run --release        # from rattle/examples/axum_host
+docker build --platform linux/amd64 -t rattle-wasm-sdk ../wasmedge
+docker run --rm --platform linux/amd64 --user "$(id -u):$(id -g)" -v "$PWD:/src" \
+    rattle-wasm-sdk handlers/src/main.rt handlers.wasm
 ```
 
-The first build downloads WasmEdge 0.19.0 as a static library, checks its SHA-256 and links it in. You need neither a WasmEdge installation nor the Rattle compiler, since the compiled module is in [`wasm/`](wasm). Open [http://127.0.0.1:3000/](http://127.0.0.1:3000/) for a page that calls each handler, or use `curl`:
+[`./build-wasm.sh`](build-wasm.sh) runs these two commands, and checks that the module is valid.
+
+**2. Build the server with Cargo, and run it.** Cargo downloads WasmEdge 0.19.0 as a static library, checks its SHA-256 and links it into the server. It also puts `handlers.wasm` from the first step into the executable, so the result is one file that needs no WasmEdge installation.
+
+```sh
+cargo run --release
+```
+
+If the first step hasn't run, this stops with `couldn't read src/../handlers.wasm`. Open [http://127.0.0.1:3000/](http://127.0.0.1:3000/) for a page that calls each handler, or use `curl`:
 
 ```sh
 curl http://127.0.0.1:3000/fib/186                               # fib(186) = 332825110087067562321196029789634457848
@@ -16,10 +28,13 @@ curl -d 'Hello, WasmEdge' http://127.0.0.1:3000/reverse          # egdEmsaW ,oll
 curl --data-binary $'one\ntwo\n' http://127.0.0.1:3000/lines     # 2
 ```
 
+The first step compiles the handlers without checking their proofs. [Checking the proofs](#checking-the-proofs) is a separate step, with Bazel.
+
 Pass another address as the first argument, as in `cargo run --release -- 0.0.0.0:8080`. The server speaks plain HTTP, so use a trusted network.
 
 | What you need | Why |
 |---|---|
+| Docker | The Rattle compiler, in the first step |
 | Rust 1.87 or later | `std::io::pipe` |
 | macOS on Apple silicon, or Linux on x86-64 or AArch64 | The platforms that the SDK's `bundled` feature has a static WasmEdge for |
 | On Linux, `libclang-dev`, `libzstd-dev` and `libfmt-dev` (Debian's names) | The SDK generates its bindings with `bindgen`, and the static library needs the other two |
@@ -104,11 +119,11 @@ Cargo doesn't know Rattle, and Rattle has no package manager, so the two builds 
 
 | Tool | What it does with `handlers/` |
 |---|---|
-| Cargo | Nothing. It compiles `src/main.rs`, which embeds `wasm/handlers.wasm` with `include_bytes!` |
+| Cargo | Nothing. It compiles `src/main.rs`, which embeds `handlers.wasm` with `include_bytes!` |
 | Bazel, with the full Rattle compiler | Checks the proofs, and links an x86-64 executable |
-| [`build-wasm.sh`](build-wasm.sh), with the [prebuilt SDK in Docker](../wasmedge/Dockerfile) | Compiles `handlers/src/main.rt` to `wasm/handlers.wasm`, in a few seconds and without proofs |
+| [`build-wasm.sh`](build-wasm.sh), with the [prebuilt SDK in Docker](../wasmedge/Dockerfile) | Compiles `handlers/src/main.rt` to `handlers.wasm`, in a few seconds and without proofs |
 
-So the Rattle source is kept and versioned with the Rust crate that uses it, and the compiled module is checked in beside it. After a change to a handler:
+So the Rattle source is kept and versioned with the Rust crate that uses it. The compiled module is a build output, which Git ignores. After a change to a handler:
 
 ```sh
 bazel build //examples/axum_host/handlers      # from rattle/: prove it
@@ -119,7 +134,7 @@ cargo run --release
 To try the handlers without the server, run the module as WasmEdge's command line would:
 
 ```sh
-echo 'Hello' | wasmedge wasm/handlers.wasm POST /upper
+echo 'Hello' | wasmedge handlers.wasm POST /upper
 ```
 
 ## How a request reaches Rattle

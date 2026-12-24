@@ -24,8 +24,8 @@ use wasmedge_sdk::vm::SyncInst;
 use wasmedge_sdk::wasi::WasiModule;
 use wasmedge_sdk::{params, LogManager, Module, Store, Vm};
 
-/// The handlers, as `build-wasm.sh` compiled them from Rattle.
-static HANDLERS: &[u8] = include_bytes!("../wasm/handlers.wasm");
+/// The handlers, as the first step of the README compiled them from Rattle.
+static HANDLERS: &[u8] = include_bytes!("../handlers.wasm");
 
 /// The most bytes of a request's body.
 const MOST_BYTES: usize = 64 * 1024;

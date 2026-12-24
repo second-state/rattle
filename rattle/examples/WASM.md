@@ -157,11 +157,12 @@ The **verified-write-all** workflow artifact contains the module and its report.
 
 ## Handlers in a Rust web server
 
-[`axum_host`](axum_host/README.md) is a web server in Rust, on [axum](https://github.com/tokio-rs/axum), whose request handlers are Rattle functions. The [WasmEdge Rust SDK](https://github.com/WasmEdge/wasmedge-rust-sdk) 0.19.0 links WasmEdge into the server, and the server holds the handlers' module. It needs neither a WasmEdge installation nor the Rattle compiler.
+[`axum_host`](axum_host/README.md) is a web server in Rust, on [axum](https://github.com/tokio-rs/axum), whose request handlers are Rattle functions. The [image above](#in-docker) compiles the handlers to a module. Cargo then links WasmEdge into the server with the [WasmEdge Rust SDK](https://github.com/WasmEdge/wasmedge-rust-sdk) 0.19.0, and embeds the module.
 
 ```sh
 cd examples/axum_host
-cargo run --release
+./build-wasm.sh            # Rattle to WebAssembly, in Docker
+cargo run --release        # the server, with WasmEdge and the module in it
 curl http://127.0.0.1:3000/fib/186
 curl -d 'Hello, WasmEdge' http://127.0.0.1:3000/upper
 ```
