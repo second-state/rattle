@@ -18,14 +18,17 @@ These five Rattle programs run on [WasmEdge](https://github.com/WasmEdge/WasmEdg
 
 ## Run the prebuilt demos
 
-Install [WasmEdge 0.19.0](https://github.com/WasmEdge/WasmEdge/releases/tag/0.19.0) and put `wasmedge` on your PATH. [Download the ZIP](https://github.com/second-state/rattle/releases/download/wasmedge-demo-v1/rattle-wasmedge-demo.zip) or use the commands below. The [release](https://github.com/second-state/rattle/releases/tag/wasmedge-demo-v1) includes the ZIP checksum.
+Install [WasmEdge 0.19.0](https://github.com/WasmEdge/WasmEdge/releases/tag/0.19.0) and put `wasmedge` on your PATH. [Download the ZIP](https://github.com/second-state/rattle/releases/download/wasmedge-sdk-v1/rattle-wasmedge-demo.zip) or use the commands below. The [release](https://github.com/second-state/rattle/releases/tag/wasmedge-sdk-v1) includes the ZIP checksum.
 
 ```sh
-curl -fLO https://github.com/second-state/rattle/releases/download/wasmedge-demo-v1/rattle-wasmedge-demo.zip
+curl -fLO https://github.com/second-state/rattle/releases/download/wasmedge-sdk-v1/rattle-wasmedge-demo.zip
+curl -fLO https://github.com/second-state/rattle/releases/download/wasmedge-sdk-v1/rattle-wasmedge-demo.zip.sha256
+sha256sum -c rattle-wasmedge-demo.zip.sha256
 unzip rattle-wasmedge-demo.zip
 cd rattle-wasmedge-demo
 ```
 
+<!-- start bundled instructions -->
 Both servers listen on all network interfaces and serve one connection at a time without TLS. Use a trusted network and stop each server with Ctrl+C.
 
 ### A web page and its server in one module
@@ -82,8 +85,28 @@ wasmedge wasi_tui.wasm
 Enter `add Record a demo`, `done 3` and `done 4` on separate lines. The progress bar fills as you finish the tasks. Enter `clear` to remove completed tasks and `quit` to exit.
 
 ![The terminal task list redraws the progress bar as tasks are added, completed and cleared](wasmedge/wasmedge-tui.gif)
+<!-- end bundled instructions -->
+
+## Compile with the prebuilt SDK
+
+On Linux x86-64 with AVX2, use the [SDK](https://github.com/second-state/rattle/releases/download/wasmedge-sdk-v1/rattle-wasm-linux-x86_64.tar.gz) to compile a program without bootstrapping Rattle. You need Bash, GNU coreutils, awk, Python 3.10+ and WasmEdge 0.19.0. The last command prints `hello`.
+
+```sh
+url=https://github.com/second-state/rattle/releases/download/wasmedge-sdk-v1
+curl -fLO "$url/rattle-wasm-linux-x86_64.tar.gz"
+curl -fLO "$url/rattle-wasm-linux-x86_64.tar.gz.sha256"
+sha256sum -c rattle-wasm-linux-x86_64.tar.gz.sha256
+tar -xzf rattle-wasm-linux-x86_64.tar.gz
+cd rattle-wasm-linux-x86_64
+./wasm.sh hello.rt hello.wasm
+wasmedge hello.wasm
+```
+
+Replace `hello.rt` with your own single-file program or [build any of the five included demos](../tests/wasm/SDK.md). The SDK skips proofs. Use it with trusted code only.
 
 ## Source and proofs
+
+The table describes what Bazel checks in the native build. The SDK and `wasm.sh` skip proof checking for all five demos.
 
 | Example | What it is | Proofs |
 |---|---|---|
@@ -93,7 +116,9 @@ Enter `add Record a demo`, `done 3` and `done 4` on separate lines. The progress
 | [`wasi_http`](wasi_http/src/main.rs) | A small HTTP server in one file, on `std::net::TcpListener`, that also serves a page whose form calls it | The same |
 | [`wasi_tui`](wasi_tui/src/main.rs) | A text interface in the terminal: a list of tasks, drawn with ANSI escape sequences | The same |
 
-A proof is about the source, and about the x86-64 executable that Bazel links. No theorem covers the WebAssembly backend, so a module is a tested translation of proved code. In plain Rattle (`.rt`) an overflow or a bad index is a goal for a proof, and nothing checks it as the program runs, so build such a program with Bazel before trusting its module. In the dialect (`.rs`), both panic.
+Rattle proves contracts about MIR, the compiler's intermediate representation. For a verified build without foreign code, the [native backend theorem](../compiler/backend/refinement/README.md) carries those guarantees to the executable under the x86-64/Linux model. The [trusted base](../docs/THREAT_MODEL.md#what-is-trusted) includes source-to-MIR translation and the compiler binary. Programs with foreign code have guarantees only at the MIR level and rely on the foreign functions' contracts.
+
+The WebAssembly backend and WASI runtime have no corresponding proof. Even if you verify a program separately with Bazel, its `.wasm` module is only tested. In plain Rattle (`.rt`) an overflow or a bad index is a proof obligation with no runtime check. In the dialect (`.rs`), both panic.
 
 ## Build from source
 

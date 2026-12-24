@@ -2,7 +2,9 @@
 
 This turns the MIR of a whole program into one WebAssembly module, which imports only WASI's first preview, and WasmEdge's sockets if the program opens one. We test the modules with WasmEdge 0.19.0, and they need no more than WebAssembly 2.0.
 
-**No theorem covers it.** Rattle's proofs are about MIR, so a program's contracts hold of the MIR that this reads. What comes after that, and [the runtime](../../../library/wasi), are only tested.
+**No theorem covers it.** Rattle can prove contracts about MIR. The WebAssembly driver skips proofs, and the translation and [the runtime](../../../library/wasi) are only tested. Use trusted code.
+
+On Linux x86-64 with AVX2, [try the prebuilt SDK](../../../examples/WASM.md#compile-with-the-prebuilt-sdk) to compile a program immediately. To build the backend in this checkout with an existing Rattle compiler, run these commands from `rattle/`.
 
 ```sh
 ./wasm.sh setup build/rattle    # once: builds this compiler, and the library's MIR
@@ -17,8 +19,8 @@ What it runs is `//compiler/cli/wasm:wasm_compiler`, which has the bootstrap com
 ## Running a module
 
 - **Files**: A program sees only the directories that `--dir` gives it. It starts in `/`, and one that is given as `.` is there, as with `wasmedge --dir .:data program.wasm`.
-- **Speed**: WasmEdge interprets a module, unless `--run-mode jit` compiles it first. `wasmedge compile` does that ahead of time, for `--run-mode aot`. Our formatter was a hundred times faster that way.
-- **Stack**: `./wasm.sh`'s `--stack-size` is for what functions keep in memory, and is 8 MiB by default. WasmEdge has a limit of its own on how deep calls nest, which is lower for compiled code. Its `--stack-size-limit` raises that.
+- **Speed**: WasmEdge interprets a module by default. Use `--log-level error --run-mode jit` to compile at startup without compilation messages on stdout. `wasmedge compile --wasm-2 input.wasm compiled.wasm` prepares a separate module for `--run-mode aot`.
+- **Stack**: The default is 8 MiB. A target's nonzero `stack_size` replaces that default, and `./wasm.sh LABEL OUTPUT --stack-size BYTES` overrides either. WasmEdge independently limits call depth. Its `--stack-size-limit` raises that limit.
 - **Status**: WasmEdge exits with `main`'s status, or with 134 if the program aborts.
 
 ## The target
@@ -33,7 +35,7 @@ MIR has the layouts of x86-64, and code is chosen by `cfg` for it. This keeps bo
 - **A coroutine starts with a jump** to the statement that has the label to resume at. The structure around it lets it in.
 - **An abort is `unreachable`.**
 
-Memory has nothing below 1024, then the stack, the statics and tables, and then the pages that the runtime gives out.
+Memory has nothing below 1024, then the main stack, the statics and tables, and then the pages that the runtime gives out. Two mutable globals hold the active stack pointer and lower bound. Every non-leaf function reserves at least 16 bytes, including recursive functions whose variables fit in Wasm locals. An allocation below the lower bound traps.
 
 ## The runtime
 
@@ -43,7 +45,7 @@ Memory has nothing below 1024, then the stack, the statics and tables, and then 
 - `host.rt` declares WASI's functions. A call to one becomes an import.
 - `sockets.rt` has Linux's calls on sockets, over the ones that WasmEdge adds to WASI. Only a program that makes such a call imports them, and it then runs on no other host. [The examples](../../../examples/WASM.md) have HTTP servers.
 - `arithmetic.rt` and `floats.rt` do what no instruction does, such as 128-bit division and a fused multiply-add.
-- `threads.rt` runs threads one at a time. A new thread waits until another one waits for something, or seems to by its atomic operations. Then it runs to its end.
+- `threads.rt` runs threads one at a time. Spawning one reserves a private stack with the requested size rounded up to 16 bytes, or the module default for a zero request. A failed reservation leaves ownership of the closure with the caller. When another thread waits, or seems to by its atomic operations, the queued thread runs to completion. The compiler lowers `run_thread` to a stack switch and an indirect call. On return it restores the parent's bounds and the runtime recycles the child's pages. Thread-local storage is separate from the stack.
 
 `host.rt` declares all 69 functions that WasmEdge 0.19.0 has in `wasi_snapshot_preview1`. The library's calls reach most of them. A program gets at the others, such as `sock_getaddrinfo`, `fd_renumber` and `proc_raise`, by depending on `//library/wasi` and calling `wasi::host`, as [`tests/wasm/host`](../../../tests/wasm/host/src/main.rs) does for each of them.
 
@@ -52,7 +54,7 @@ WasmEdge has no per-call `MSG_DONTWAIT`. On a blocking socket the runtime sets t
 ## What is missing
 
 - **Threads that take turns.** A thread that waits for one that waits for it, such as over a full channel, ends the program with a message. If it waits in a loop of its own, it never ends.
-- **Stack sizes.** A thread runs on the stack of the one that waits for it. A request exceeding the runtime's linear memory limit fails at spawn. Smaller requests still have no private stack. `wasm.sh` doesn't read a target's `stack_size` either, so pass `--stack-size` where that matters.
+- **Linux main stack growth and fallback.** The main stack has a fixed size in linear memory. It cannot grow under an unlimited process stack limit or retry an oversized request with less memory. The test runner translates finite `ulimit -s` values that fit into the guest stack into bytes. Other Linux resource limits are not emulated.
 - **What WASI's first preview has no calls for**: pipes, copying descriptors, signals and other processes. Of sockets, there are streams and datagrams over IPv4, IPv6 and paths, with `--allow-af-unix` for the last. There are no pairs of sockets, and only the options of a socket itself: none of TCP or IP, and setting one of those, like `TCP_NODELAY`, is an error. A descriptor's number isn't small. Files have no owners, and always seem to have the usual permissions.
 - **Many `dyn`s opened inside each other.** The innermost code is compiled for each combination of the types that they can have, and more than 4096 copies are refused.
 - The vector operations for SHA-256, `ShuffleBy`, and masked operations on 128-bit lanes.
@@ -78,9 +80,9 @@ The checkout is mounted, so what a command writes to `build/` is there afterward
 
 Run `tests/wasm/check.sh --quick` from `rattle/` to check the scripts, the inventory and the imports without a compiler. It needs Git, Python 3.10+, WABT, WasmEdge 0.19.0 and a loopback interface. Set `WASMEDGE` to the executable path if it isn't on `PATH`.
 
-After `./wasm.sh setup`, run `tests/wasm/check.sh` for the same checks plus the compiled programs and examples. The host test, a small program, both socket tests and four thread stack refusal cases must pass in both interpreter and JIT modes. The reports are in `build/wasm/tests/report.interpreter` and `report.jit`. WABT inspects the generated modules to check that the host test imports every declared function and `hello` needs no sockets. The examples run once in the default mode.
+After `./wasm.sh setup`, run `tests/wasm/check.sh` for the same checks plus the compiled programs and examples. The host test and 13 programs must pass in both interpreter and JIT modes, including sockets, nested threads, stack overflow and allocation failure. The reports are in `build/wasm/tests/report.interpreter` and `report.jit`. WABT checks the linked stack bounds, all 69 host imports and a socket-free `hello`. The same five portable demo modules run in interpreter and JIT modes and are compiled to separate AOT modules under `build/wasm/examples/aot/`.
 
-The [GitHub Actions workflow](../../../../.github/workflows/wasmedge.yml) runs the quick checks for pull requests and pushes to `main` affecting Rattle. Start it manually with a Linux x86-64 runner label to also build from source and run the compiled tests. That runner needs Docker and at least 32 GiB of RAM.
+The [GitHub Actions workflow](../../../../.github/workflows/wasmedge.yml) runs these checks and verifies the downloads on pull requests and pushes to `main` affecting Rattle. Pushes to `main`, SDK tags, manual runs and the weekly schedule also run the full inventory. Specify a runner label on manual dispatch for an additional build from AnTT stage one. That Linux x86-64 runner needs Docker and at least 32 GiB of RAM.
 
 To run individual checks before building the compiler, use these commands.
 
@@ -105,10 +107,12 @@ WASMEDGE_MODE=jit tests/wasm/run.sh tests/main tests/config:huge_thread
 
 The runner validates each module with `wasmedge validate --wasm-2` and compares its output and status with the x86-64 test's expectations. It skips tests that need foreign code, signals, processor features, table limits or generated inputs and outputs. Pass `--include-manual` to include large manual tests. Two of these compile 80,000 functions each. `SECONDS_EACH` limits compilation, validation and execution separately to 600 seconds each by default.
 
-[`unsupported.txt`](../../../tests/wasm/unsupported.txt) records expected mismatches. An unexpected pass fails the run. Only entries marked `compile:` can accept a compiler rejection, and the diagnostic must match. Only `wait:` entries can accept an execution timeout. Check `build/wasm/tests/report` and the per-test logs in that directory for details.
+[`unsupported.txt`](../../../tests/wasm/unsupported.txt) records expected mismatches. An unexpected pass fails the run. A compiler rejection must match the listed diagnostic, a scheduler abort must report the dependency cycle, and an output mismatch requires the correct exit status. Only `timeout:` entries can accept an execution timeout. `WAIT_SECONDS` can shorten their execution limit. Check `build/wasm/tests/report` and the per-test logs in that directory for details.
 
 ```sh
 tests/wasm/examples.sh
+WASMEDGE_MODE=jit tests/wasm/examples.sh --built
+WASMEDGE_MODE=aot tests/wasm/examples.sh --built
 ```
 
 This compiles [the examples](../../../examples/WASM.md) and tests them on WasmEdge. It runs the calculator's 49 cases, 125 checks of the web framework over TCP, eight checks of the single-file server, and commands for the text and terminal programs. Both servers must report that they bound their port before the tests start. The web demo uses a temporary copy of its assets. Set `PORT` to choose the first of two consecutive ports, by default 18080 and 18081.
@@ -133,4 +137,12 @@ mapfile -t files < <(git grep -l 'program_test(' -- '**/BUILD.bazel')
 tests/wasm/run.sh --list "${files[@]}"
 ```
 
-The inventory has 1,090 distinct tests, including 191 produced by 31 comprehensions. Three calls to a different rule of the same name in `compiler/` take a prebuilt `program` and are excluded. The inventory measures discovery. Run the same command without `--list` to get execution results.
+The inventory has 1,090 distinct tests, including 191 produced by 31 comprehensions. Three calls to a different rule of the same name in `compiler/` take a prebuilt `program` and are excluded. Run `WAIT_SECONDS=60 tests/wasm/regression.sh` to exercise this inventory. It sends 15 computationally expensive programs to the JIT and the rest to the interpreter. It checks the combined reports against the discovered labels, including known limitations and explicit skips. See `build/wasm/tests/inventory.interpreter` and `inventory.jit`.
+
+## SDK and releases
+
+After `tests/wasm/check.sh`, run `python3 -B tests/wasm/package.py`. It unpacks both archives in a temporary directory, runs a freshly compiled `hello` and rebuilds all five demo modules with the SDK. Each must match its tested counterpart byte for byte. The SDK, portable demo ZIP, checksums and pull request snippet are in `build/wasm/dist/`.
+
+For regular CI builds the workflow checks a pinned SDK digest before extracting its compiler, ABI table listings and compiler source hash. It rebuilds the compiler and libraries from the checkout inside a container with external networking disabled. Changes to the generated inputs require a fresh bootstrap. To update the seed, verify the new SDK independently and change both its URL and digest in the workflow.
+
+Pushing a new `wasmedge-sdk-v*` tag on a commit reachable from `main` runs the full suite. After it passes, a separate job with release permissions publishes the tested artifacts. Use a fresh tag for each release.

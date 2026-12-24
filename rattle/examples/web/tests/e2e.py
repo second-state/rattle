@@ -251,7 +251,8 @@ def exercise(folder):
         server = subprocess.Popen(command, cwd=folder, stdout=output, stderr=subprocess.STDOUT)
     try:
         ready = f"listening on port {PORT}, with the files of public"
-        deadline = time.monotonic() + 10
+        # JIT compiles the web framework before binding the listener.
+        deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             if server.poll() is not None:
                 raise RuntimeError(f"server exited with {server.returncode} before listening")
@@ -259,7 +260,7 @@ def exercise(folder):
                 break
             time.sleep(0.1)
         else:
-            raise RuntimeError("server did not start within 10 seconds")
+            raise RuntimeError("server did not start within 60 seconds")
         run(folder)
         if server.poll() is not None:
             raise RuntimeError(f"server exited with {server.returncode}")

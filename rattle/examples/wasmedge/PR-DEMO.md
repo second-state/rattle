@@ -2,7 +2,7 @@
 
 [Download all five demos in one video (MP4, 1 min 28 s)](https://github.com/second-state/rattle/releases/download/wasmedge-demo-v1/rattle-wasmedge-demos.mp4) or watch the previews below. The recordings show two web apps and three terminal programs running on WasmEdge 0.19.0.
 
-The [Rattle HTTP server](https://github.com/second-state/rattle/blob/wasmedge-demo-v1/rattle/examples/wasi_http/src/main.rs) serves the page and handles its requests from a single WebAssembly module. Watch the terminal as the browser sends each request.
+The [Rattle HTTP server](https://github.com/second-state/rattle/blob/wasmedge-sdk-v1/rattle/examples/wasi_http/src/main.rs) serves the page and handles its requests from a single WebAssembly module. Watch the terminal as the browser sends each request.
 
 <img src="https://raw.githubusercontent.com/second-state/rattle/main/rattle/examples/wasmedge/wasmedge-http.gif" width="800" alt="The browser sends four text transformations to a Rattle server running in WasmEdge. The terminal shows each POST.">
 
@@ -46,7 +46,7 @@ The [Rattle HTTP server](https://github.com/second-state/rattle/blob/wasmedge-de
 
 ### Run the HTTP server
 
-With [WasmEdge 0.19.0](https://github.com/WasmEdge/WasmEdge/releases/tag/0.19.0) installed, [download the demos](https://github.com/second-state/rattle/releases/download/wasmedge-demo-v1/rattle-wasmedge-demo.zip) and run the following on a trusted network. The server listens on all interfaces.
+With [WasmEdge 0.19.0](https://github.com/WasmEdge/WasmEdge/releases/tag/0.19.0) installed, [download the demos](https://github.com/second-state/rattle/releases/download/wasmedge-sdk-v1/rattle-wasmedge-demo.zip) and run the following on a trusted network. The server listens on all interfaces.
 
 ```sh
 unzip rattle-wasmedge-demo.zip

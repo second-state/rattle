@@ -154,6 +154,7 @@ time.sleep(30)
         script = self.root / "tests/wasm/examples.sh"
         script.parent.mkdir(parents=True)
         shutil.copy(ROOT / "tests/wasm/examples.sh", script)
+        shutil.copy(ROOT / "tests/wasm/engine.sh", script.parent)
         executable(self.root / "wasm.sh", '#!/bin/sh\ntouch "$2"\n')
         for name in ("wasi_calc/tests/e2e", "web/tests/e2e", "wasi_http/tests/limits"):
             stub = self.root / f"examples/{name}.py"
@@ -161,10 +162,12 @@ time.sleep(30)
             stub.touch()
         runner = executable(self.root / "runner with spaces", """#!/usr/bin/env python3
 import socket, sys
+assert sys.argv[1:5] == ["--log-level", "error", "--run-mode", "interpreter"]
+del sys.argv[1:5]
 if sys.argv[1].endswith("wasi_text.wasm"):
     print(input()[::-1])
 elif sys.argv[1].endswith("wasi_tui.wasm"):
-    print(input(), "bye")
+    print(input(), "4/4 done", "nothing to do", "bye")
 else:
     with socket.socket() as listener:
         try:
@@ -176,7 +179,8 @@ else:
             thread = threading.Thread(target=server.serve_forever)
             thread.start()
             try:
-                env = dict(os.environ, WASMEDGE=runner, PORT=str(server.server_port - 1))
+                env = dict(os.environ, WASMEDGE=runner, PORT=str(server.server_port - 1),
+                           WASMEDGE_MODE="interpreter")
                 result = subprocess.run([script], env=env, capture_output=True, text=True, timeout=5)
             finally:
                 server.shutdown()

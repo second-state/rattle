@@ -23,7 +23,7 @@ This repository contains several major artifacts:
 
 ## Quick start with WasmEdge
 
-Run a Rattle HTTP server from a single WebAssembly module. Install [WasmEdge 0.19.0](https://github.com/WasmEdge/WasmEdge/releases/tag/0.19.0) and [download the five prebuilt demos](https://github.com/second-state/rattle/releases/download/wasmedge-demo-v1/rattle-wasmedge-demo.zip). You can skip building the Rattle compiler.
+Run a Rattle HTTP server from a single WebAssembly module. Install [WasmEdge 0.19.0](https://github.com/WasmEdge/WasmEdge/releases/tag/0.19.0) and [download the five prebuilt demos](https://github.com/second-state/rattle/releases/download/wasmedge-sdk-v1/rattle-wasmedge-demo.zip). You can skip building the Rattle compiler.
 
 From the folder containing the ZIP, run these commands on a trusted network. The server listens on all interfaces.
 
@@ -39,7 +39,7 @@ Open [http://127.0.0.1:18080/](http://127.0.0.1:18080/), enter `Hello WasmEdge` 
 
 [Watch all five demos](rattle/examples/WASM.md#watch-all-five-demos) · [Download the 88-second video](https://github.com/second-state/rattle/releases/download/wasmedge-demo-v1/rattle-wasmedge-demos.mp4) · [Read the HTTP server source](rattle/examples/wasi_http/src/main.rs)
 
-The WebAssembly backend is experimental. Rattle's proofs do not cover the generated Wasm modules.
+To compile your own program on Linux x86-64 with AVX2, [download the SDK and build `hello.rt`](rattle/examples/WASM.md#compile-with-the-prebuilt-sdk). It includes the compiler, libraries and sources for all five demos. The SDK skips proofs. The WebAssembly backend is experimental and Rattle's proofs do not cover the generated Wasm modules.
 
 ## Overview
 

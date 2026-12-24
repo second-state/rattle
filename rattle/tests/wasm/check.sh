@@ -29,10 +29,24 @@ for mode in interpreter jit; do
 done
 if "$quick"; then exit 0; fi
 
+# Inspect the linked stack bounds independently of WasmEdge's call-depth limit.
+stack=build/wasm/tests/stack.wasm
+for size in 134217728 4096; do
+  options=()
+  if [ "$size" = 4096 ]; then options=(--stack-size "$size"); fi
+  ./wasm.sh tests/config:deeper_fits_the_default "$stack" "${options[@]}"
+  globals=$(wasm-objdump -x -j global "$stack")
+  grep -Fxq " - global[0] i32 mutable=1 - init i32=$((1024 + size))" <<< "$globals"
+  grep -Fxq ' - global[1] i32 mutable=1 - init i32=1024' <<< "$globals"
+done
+
 # A skipped socket test must not be hidden by a passing hello.
 targets=(
   tests/programs/hello:hello tests/wasm/peers:peers tests/wasm/sockets:sockets
   tests/config:huge_thread tests/config:huge_scoped_thread tests/config:refused_builder
+  tests/config:small_thread tests/config:whole_stack tests/config:in_main_overflows
+  tests/config:in_main_finishes tests/config:in_thread_overflows_the_default
+  tests/library/threads/dialect:nesting
   tests/library/threads/dialect:refused
 )
 for mode in interpreter jit; do
@@ -46,4 +60,7 @@ for mode in interpreter jit; do
 done
 python3 tests/wasm/imports.py --compiled build/wasm/host/host.wasm \
   build/wasm/tests/tests.programs.hello.hello/hello.wasm
-tests/wasm/examples.sh
+WASMEDGE_MODE=interpreter tests/wasm/examples.sh
+for mode in jit aot; do
+  WASMEDGE_MODE=$mode tests/wasm/examples.sh --built
+done
