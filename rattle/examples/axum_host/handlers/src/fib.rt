@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The handler of `GET /fib/{index}`.
+
+/// The Fibonacci number at an index, or `None` if it doesn't fit in 128 bits.
+#[total]
+pub fn fibonacci(index: u32) -> Option<u128>
+    ensures fits { (number : ℕ) → result ≡ Some number → number ≡ specs.fib index }
+    ensures too_large { result ≡ None → 2 ^ 128 ≤ specs.fib index }
+{
+    if index == 0 {
+        return Some(0);
+    }
+    // `last` is the number at `step`, and `before` is the one before it.
+    let (mut before, mut last) = (0u128, 1u128);
+    for step in 1..index {
+        let next = before.checked_add(last)?;
+        before = last;
+        last = next;
+    }
+    Some(last)
+}

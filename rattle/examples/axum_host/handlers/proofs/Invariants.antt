@@ -1,8 +1,9 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.lines.crate.given use count-given
-use Rattle.lines.specs as specs
+from Rattle.handlers.crate.given use fib-fibonacci-given, lines-count-given, reverse-reversed-given, upper-upper-given
+from Rattle.handlers.specs use backwards, fib
+use Rattle.handlers.specs as specs
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -17,8 +18,27 @@ from std.List use Perm, append-nil, append_assoc, map, reverse
 use std.List.Perm
 from std.Path use ap, subst, sym, ◌∙◌
 
+-- `last` is the number at `step`, and `before` is the one before it.
+abbrev pub fib-fibonacci {𝓁} : fib-fibonacci-given {𝓁, _}
+fib-fibonacci = record {
+  loop-step = λ now. (1 ≤ now.step) × (now.before ≡ fib (now.step - 1)) × (now.last ≡ fib now.step);
+}
+
+-- What is written, and then the capitals of what is left, are the capitals of the whole text.
+abbrev pub upper-upper {𝓁} : upper-upper-given {𝓁, _}
+upper-upper = record {
+  loop-byte = λ now. now.out ++ specs.upper now.byte-iterator ≡ specs.upper now.text.now;
+}
+
+-- What is written is the text from `at` on, backwards.
+abbrev pub reverse-reversed {𝓁} : reverse-reversed-given {𝓁, _}
+reverse-reversed = record {
+  loop-at = λ now. (now.at ≤ length now.text.now) × (now.out ≡ backwards (drop now.at now.text.now));
+  loop-at-measure = λ now. now.at;
+}
+
 -- What is found, and then what is left to find, is the count of the whole text.
-abbrev pub count {𝓁} : count-given {𝓁, _}
-count = record {
+abbrev pub lines-count {𝓁} : lines-count-given {𝓁, _}
+lines-count = record {
   loop-byte = λ now. (now.found + specs.count now.wanted now.byte-iterator ≡ specs.count now.wanted now.text.now);
 }

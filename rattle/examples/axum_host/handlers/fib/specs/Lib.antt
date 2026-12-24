@@ -1,8 +1,0 @@
-from Prim.Native.Nat use suc, zero
-from RattleGenerated.Prelude use List, [], cond, eqb, leb, ℕ, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌∷◌
-
--- The Fibonacci numbers: 0, 1, 1, 2, 3, 5, 8 and so on.
-abbrev pub fib : ℕ → ℕ
-fib zero = 0
-fib (suc zero) = 1
-fib (suc (suc index)) = fib index + fib (suc index)

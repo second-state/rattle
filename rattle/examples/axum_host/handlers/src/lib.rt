@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The request handlers of `axum_host`, one in each file. The server calls each by its name, since
+//! `../build-wasm.sh` exports them from the WebAssembly module.
+//!
+//! Each has a contract, which says what it returns in terms of `specs/Lib.antt`. Bazel builds this crate only
+//! if every contract is proved, along with the absence of overflows and of bad indices.
+
+#![targets("x86_64-linux")]
+
+pub mod fib;
+pub mod lines;
+pub mod reverse;
+pub mod upper;
+
+/// The allocator of the module. A program gets one with its `main`, and this crate has none.
+#[global_allocator]
+static HEAP: std::alloc::Heap = std::alloc::Heap;

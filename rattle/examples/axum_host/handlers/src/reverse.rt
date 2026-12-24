@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The handler of `POST /reverse`.
+
+/// The text's bytes from the last to the first.
+#[total]
+pub fn reversed(text: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.backwards text.now }
+{
+    let mut out = Vec::new();
+    let mut at = text.len();
+    while at > 0 {
+        at -= 1;
+        out.push(text[at]);
+    }
+    out
+}

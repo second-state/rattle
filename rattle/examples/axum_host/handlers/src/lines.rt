@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The handler of `POST /lines`.
+
+/// How many of the text's bytes are the wanted one.
+#[total]
+pub fn count(text: &[u8], wanted: u8) -> usize
+    ensures { result ≡ specs.count wanted text.now }
+{
+    let mut found = 0;
+    for &byte in text {
+        if byte == wanted {
+            found += 1;
+        }
+    }
+    found
+}
