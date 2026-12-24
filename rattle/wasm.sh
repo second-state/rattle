@@ -196,9 +196,10 @@ verification=
 if [ "$1" = verify-mir ] || [ "$1" = recheck-mir ]; then
   verification=$1
   shift
-  [ $# -eq 2 ] || { [ $# -eq 4 ] && [ "$3" = --stack-size ]; } ||
+  if [[ $# != 2 && ( $# != 4 || $3 != --stack-size ) ]]; then
     fail "usage: ./wasm.sh $verification SOURCE.rt|FOLDER:NAME OUTPUT.wasm [--stack-size BYTES]"
-  [ "$1" != setup ] && [ "$1" != runtime ] || fail "expected a source file or target"
+  fi
+  case $1 in setup|runtime) fail "expected a source file or target" ;; esac
   [ -f compiler/cli/wasm/verify.py ] || fail "MIR verification requires a source checkout"
 fi
 scratch=$(mktemp -d)
