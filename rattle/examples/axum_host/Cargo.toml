@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "axum_host"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "An axum server that answers requests with Rattle programs, in a WasmEdge that is linked into it"
+
+# This is a Cargo project of its own, and no part of a workspace above it.
+[workspace]
+
+[dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
+# `bundled` downloads WasmEdge 0.19.0 as a static library when this builds, and links it into the executable.
+wasmedge-sdk = { version = "0.19.0", default-features = false, features = ["bundled"] }

@@ -52,7 +52,7 @@ build/bank
 
 ## WebAssembly
 
-To try Rattle without building the compiler, [run the five WasmEdge demos](../README.md#quick-start-with-wasmedge) or [compile a program with the prebuilt SDK](examples/WASM.md#compile-with-the-prebuilt-sdk) on Linux x86-64 with AVX2. The SDK includes the sources of both web apps and all three terminal programs.
+To try Rattle without building the compiler, [run the five WasmEdge demos](../README.md#run-the-webassembly-examples) or [compile a program with the prebuilt SDK](examples/WASM.md#compile-with-the-prebuilt-sdk) on Linux x86-64 with AVX2. The SDK includes the sources of both web apps and all three terminal programs. On another machine, [an image for Docker](examples/WASM.md#in-docker) runs the SDK, and [`axum_host`](examples/axum_host/README.md) runs Rattle programs inside a web server in Rust.
 
 `wasm.sh` compiles programs to WebAssembly modules, which [WasmEdge](https://wasmedge.org) can run. Setup and builds by label need Python 3.10 or later. The default build skips proofs. A source checkout supports [per-module AnTT certificates](compiler/backend/wasm/refinement/README.md) for a constant return or one literal write to stdout. See [Verified Hello World](examples/WASM.md#verified-hello-world) and the separate [`write_all` contract check](examples/WASM.md#retry-short-writes). [The backend's README](compiler/backend/wasm/README.md) describes the limits and [checks you can run before bootstrapping](compiler/backend/wasm/README.md#testing).
 

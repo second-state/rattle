@@ -104,6 +104,30 @@ wasmedge hello.wasm
 
 Replace `hello.rt` with your own single-file program or [build any of the five included demos](../tests/wasm/SDK.md). The SDK skips proofs. Use it with trusted code only.
 
+### In Docker
+
+On another machine, such as a Mac with Apple silicon, [an image](wasmedge/Dockerfile) holds the SDK and WasmEdge 0.19.0, and Docker emulates x86-64 for it. From the repository's root, build it once. It checks the SHA-256 of both downloads.
+
+```sh
+docker build --platform linux/amd64 -t rattle-wasm-sdk rattle/examples/wasmedge
+```
+
+The image's command is the SDK's `wasm.sh`, and a path counts from `/src`. So from the folder of your program:
+
+```sh
+docker run --rm --platform linux/amd64 --user "$(id -u):$(id -g)" -v "$PWD:/src" rattle-wasm-sdk hello.rt hello.wasm
+wasmedge hello.wasm        # on your own machine
+```
+
+A label names one of the demos that the SDK has the sources of, as in `examples/wasi_calc:wasi_calc /src/calc.wasm`. The image's WasmEdge checks that a module is valid WebAssembly 2.0, and runs it if yours has none:
+
+```sh
+docker run --rm --platform linux/amd64 -v "$PWD:/src" --entrypoint wasmedge rattle-wasm-sdk validate --wasm-2 hello.wasm
+docker run --rm --platform linux/amd64 -v "$PWD:/src" --entrypoint wasmedge rattle-wasm-sdk hello.wasm
+```
+
+A valid module is a well-formed one. It says nothing of what the program does, which is what [the proofs](#source-and-proofs) are for.
+
 ## Verified Hello World
 
 The [source](verified_hello.rt) asks to write `Hello, World!\n` to stdout once and returns 0. From `rattle/`, use the compiler from [source setup](#build-from-source) and AnTT at `build/cargo/release/antt` or set `ANTT` to its path.
@@ -130,6 +154,19 @@ wasmedge build/verified_write_all.wasm > /dev/full  # Linux, expect status 1
 ```
 
 The **verified-write-all** workflow artifact contains the module and its report. AnTT checks the exact bytes against the [descriptor write contract](../compiler/backend/wasm/refinement/README.md#check-write_all). This assumes the library contract and cleanup behavior. It leaves the library's MIR execution and the buffered `stdout().write_all()` path outside the proof. A host that blocks or repeatedly interrupts the call can prevent termination.
+
+## Handlers in a Rust web server
+
+[`axum_host`](axum_host/README.md) is a web server in ordinary Rust, on [axum](https://github.com/tokio-rs/axum), that answers each request with a Rattle program. The [WasmEdge Rust SDK](https://github.com/WasmEdge/wasmedge-rust-sdk) 0.19.0 links WasmEdge into the server, and the server holds the calculator's module and a request handler's. It needs neither a WasmEdge installation nor the Rattle compiler.
+
+```sh
+cd examples/axum_host
+cargo run --release
+curl 'http://127.0.0.1:3000/calc/fib?q=186'
+curl -d 'red blue red gold blue red' http://127.0.0.1:3000/api/words
+```
+
+Each request runs a program's `main` in a fresh instance, whose arguments and standard input are the request and whose standard output is the answer.
 
 ## Source and proofs
 
