@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0
+
+load("//bazel:antt.bzl", "antt_library")
+
+antt_library(
+    name = "write",
+    deps = [
+        "//logic/linux/calls",
+        "//logic/linux/table",
+        "//logic/semantics/denotation",
+        "//logic/semantics/ieee",
+        "//logic/semantics/integers",
+        "//logic/semantics/language",
+        "//logic/semantics/trees",
+    ],
+)

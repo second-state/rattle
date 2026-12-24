@@ -1,0 +1,15 @@
+{
+  "name": "RattleWasmWrite",
+  "mounts": {
+    "RattleCallTable": "../../../../../logic/linux/table",
+    "RattleDenotation": "../../../../../logic/semantics/denotation",
+    "RattleIeee": "../../../../../logic/semantics/ieee",
+    "RattleIntegers": "../../../../../logic/semantics/integers",
+    "RattleLanguage": "../../../../../logic/semantics/language",
+    "RattleLinux": "../../../../../logic/linux/calls",
+    "RattleTrees": "../../../../../logic/semantics/trees",
+    "native": "../../../../../antt/lib/native",
+    "std": "../../../../../antt/lib"
+  },
+  "native-extensions": ["nat", "char", "string"]
+}

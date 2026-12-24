@@ -1,0 +1,97 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One nonempty output buffer at the boundary of WASI and MIR's Linux model.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌<◌, ◌≤◌
+from RattleCallTable.Abi.Sysno use Sysno
+from RattleCallTable.Linux.External.Signature use Param, Result
+from RattleDenotation.Platform use Event, Exchange, SystemCall, SystemRequest
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Syntax use i64, u32, u64
+from RattleLanguage.Value use Pointer, fits, int, ptr
+from RattleLinux.Proofs use call_table
+from RattleLinux.SystemCalls use by_row, linux_calls
+from native.Bool use leb, ltb
+from native.List use length
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+abbrev pub write : SystemCall
+write = by_row ("write", Sysno.write) Result.wide [ Param.int, Param.inCounted 2, Param.long ]
+
+pub is_linux_write : linux_calls "write" ≡ some write
+unfolding call_table
+is_linux_write = refl
+
+abbrev pub request : (file : ℕ) (bytes : List ℕ) → SystemRequest
+request file bytes = record { name = "write"; arguments = [ file, length bytes ]; sent = [ bytes ] }
+
+abbrev reply : (file : ℕ) (bytes : List ℕ) (result : ℤ) → Exchange
+reply file bytes result = record { request = request file bytes; received = []; result = result }
+
+pub count_ok : (trace : List Event) (file : ℕ) (bytes : List ℕ) (count : ℕ)
+    → count ≤ length bytes
+    → write.allows trace (reply file bytes (pos count)) ≡ true
+count_ok trace file bytes count bound =
+    let size : leb (count * 1) (length bytes) ≡ true = grind_qf in rw size refl
+
+pub too_many : (trace : List Event) (file : ℕ) (bytes : List ℕ) (count : ℕ)
+    → length bytes < count
+    → write.allows trace (reply file bytes (pos count)) ≡ false
+too_many trace file bytes count over =
+    let size : leb (count * 1) (length bytes) ≡ false = grind_qf in rw size refl
+
+-- files.rt passes [low(start), low(size)] as one ciovec. Assume the
+-- bytes at this address are related by the memory representation.
+abbrev low : ℕ → ℕ
+low n = n % 4294967296
+
+pub one_buffer : (header list : Bytes) (file : ℕ) (start : Pointer) (bytes : List ℕ)
+    → file < 4294967296
+    → start.address < 4294967296
+    → 0 < length bytes
+    → length bytes < 4294967296
+    → (low start.address ≡ start.address)
+      × (write.footprint header list [ int u32 (pos file), ptr start, int u64 (pos (length bytes)) ]
+          ≡ some (record {
+            arguments = (request (low file) bytes).arguments;
+            sent = [ record { start = start; size = low (length bytes) } ];
+            filled = [];
+          }))
+      × (write.accepts [ bytes ] ≡ true)
+one_buffer header list file start bytes fd address nonempty small =
+    let size : length bytes * 1 ≡ length bytes = omega in
+    let positive : ltb 0 (length bytes) ≡ true = grind_qf in
+    let same_file : low file ≡ file = omega in
+    let same_size : low (length bytes) ≡ length bytes = omega in
+    (omega, rw (same_file, same_size, size, positive) refl, refl)
+
+-- pass_on maps WASI ENOTCAPABLE (76) to -EBADF (-9), regardless of
+-- the count slot. Other errors below are already mapped to Linux errno.
+pub data Reply : Type 0 where
+  moved : ℕ → Reply
+  lacks_rights : Reply
+  failed : (errno_minus_one : ℕ) → Reply
+
+abbrev pub valid : (size : ℕ) → Reply → Type 0
+valid size (moved count) = count ≤ size
+valid _ lacks_rights = Unit
+valid _ (failed e) = e < 4095
+
+abbrev pub result : Reply → ℤ
+result (moved count) = pos count
+result lacks_rights = negsuc 8
+result (failed e) = negsuc e
+
+pub reply_allowed : (trace : List Event) (file : ℕ) (bytes : List ℕ) (answer : Reply)
+    → length bytes < 4294967296
+    → valid (length bytes) answer
+    → (fits i64 (result answer) ≡ true)
+      × (write.allows trace (reply file bytes (result answer)) ≡ true)
+reply_allowed trace file bytes (moved count) small bound =
+    (grind_qf, count_ok trace file bytes count bound)
+reply_allowed trace file bytes lacks_rights small bound = (refl, refl)
+reply_allowed trace file bytes (failed e) small bound =
+    let negative : ltb e 4095 ≡ true = grind_qf in (grind_qf, rw negative refl)

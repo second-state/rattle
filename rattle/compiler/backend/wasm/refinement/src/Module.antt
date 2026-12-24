@@ -1,0 +1,103 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A closed fragment of the WebAssembly binary grammar. The only variable
+-- fields are the name, nonnegative i32 immediates and derived lengths.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌
+from native.Bool use ltb
+from native.List use length
+from std.Bool use cond
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub Bytes : Type 0
+Bytes = List ℕ
+
+-- At most five bytes, with a sign bit reserved in the final group of s32.
+abbrev leb : (more limit n : ℕ) → Bytes
+leb zero _ n = [ n ]
+leb (suc more) limit n = cond (ltb n limit) [ n ] ((128 + n % 128) ∷ leb more limit (n / 128))
+
+abbrev sized : Bytes → Bytes
+sized bytes = leb 4 128 (length bytes) ++ bytes
+
+abbrev section : ℕ → Bytes → Bytes
+section id bytes = id ∷ sized bytes
+
+pub data Instruction : Type 0 where
+  unreachable if_then end_if return sub add lt_u ne : Instruction
+  call local_get local_tee global_get global_set const : ℕ → Instruction
+
+abbrev opcode : Instruction → Bytes
+opcode unreachable = [ 0 ]
+opcode if_then = [ 4, 64 ]
+opcode end_if = [ 11 ]
+opcode return = [ 15 ]
+opcode (call n) = [ 16, n ]
+opcode (local_get n) = [ 32, n ]
+opcode (local_tee n) = [ 34, n ]
+opcode (global_get n) = [ 35, n ]
+opcode (global_set n) = [ 36, n ]
+opcode (const n) = 65 ∷ leb 4 64 n
+opcode ne = [ 71 ]
+opcode lt_u = [ 73 ]
+opcode add = [ 106 ]
+opcode sub = [ 107 ]
+
+abbrev encode : List Instruction → Bytes
+encode [] = [ 11 ]
+encode (i ∷ rest) = opcode i ++ encode rest
+
+-- Function 0 is the host. Functions 1, 2 and 3 have no other callers.
+abbrev pub main : ℕ → List Instruction
+main code = [ const code, return, unreachable ]
+
+abbrev pub finish_body : List Instruction
+finish_body = [ global_get 0, global_get 1, sub, const 16, lt_u, if_then, unreachable, end_if,
+    global_get 0, const 16, sub, local_tee 3, global_set 0, local_get 0, const 0, ne, local_tee 1,
+    if_then, local_get 0, local_tee 2, call 0, end_if, local_get 3, const 16, add, global_set 0,
+    return, unreachable ]
+
+abbrev pub start : List Instruction
+start = [ call 1, call 2 ]
+
+abbrev proc_exit_name : Bytes
+proc_exit_name = sized [ 112, 114, 111, 99, 95, 101, 120, 105, 116 ]
+
+abbrev start_name : Bytes
+start_name = sized [ 95, 115, 116, 97, 114, 116 ]
+
+abbrev names : Bytes → Bytes
+names crate = section 0 (
+    sized [ 110, 97, 109, 101 ]
+    ++ section 1 (
+        [ 4, 0 ]
+        ++ proc_exit_name
+        ++ [ 1 ]
+        ++ sized (crate ++ [ 58, 58, 109, 97, 105, 110 ])
+        ++ [ 2 ]
+        ++ sized [ 119, 97, 115, 105, 58, 58, 115, 116, 97, 114, 116, 58, 58, 102, 105, 110, 105,
+            115, 104 ]
+        ++ [ 3 ]
+        ++ start_name))
+
+abbrev pub binary : (crate : Bytes) (top code : ℕ) → Bytes
+binary crate top code =
+    [ 0, 97, 115, 109, 1, 0, 0, 0 ]
+    ++ section 1 [ 3, 96, 0, 1, 127, 96, 1, 127, 0, 96, 0, 0 ]
+    ++ section 2 (
+        [ 1 ]
+        ++ sized [ 119, 97, 115, 105, 95, 115, 110, 97, 112, 115, 104, 111, 116, 95, 112, 114, 101,
+            118, 105, 101, 119, 49 ]
+        ++ proc_exit_name
+        ++ [ 0, 1 ])
+    ++ section 3 [ 3, 0, 1, 2 ]
+    ++ section 4 [ 1, 112, 1, 1, 1 ]
+    ++ section 5 ([ 1, 0 ] ++ leb 4 128 ((top + 65535) / 65536))
+    ++ section 6 ([ 2, 127, 1 ] ++ encode [ const top ] ++ [ 127, 1 ] ++ encode [ const 1024 ])
+    ++ section 7
+        ([ 2 ] ++ sized [ 109, 101, 109, 111, 114, 121 ] ++ [ 2, 0 ] ++ start_name ++ [ 0, 3 ])
+    ++ section 10 (
+        [ 3 ]
+        ++ sized (0 ∷ encode (main code))
+        ++ sized ([ 1, 3, 127 ] ++ encode finish_body)
+        ++ sized (0 ∷ encode start))
+    ++ names crate

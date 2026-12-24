@@ -1,35 +1,33 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- A model of the final call from _start to wasi::start::finish.
--- We assume main has returned its u8, proc_exit never returns and the
--- host treats a normal return from _start as success. The connection
--- from emitted Wasm bytes to this model remains a proof obligation.
+-- Certify the exact encoding, bounded execution and matching fair MIR run
+-- together. The WASI host terminates on proc_exit and treats _start's
+-- normal return as success.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
-from RattleBehavior.Behavior use Shows, Status, crashed, exited, has_returned
+pub mod Mir
+pub mod Module
+pub mod Execution
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from RattleBehavior.Behavior use Allows, Shows, Status, crashed, exited, has_returned
 from RattleDenotation.Platform use Event, calls_in
 from RattleIntegers.Integer use pos
 from RattleLanguage.Syntax use u8
 from RattleLanguage.Value use int, to_bits
 from RattleMachine.Machine use halted, returned
+from RattleWasm.Execution use execute
+pub from RattleWasm.Execution use End, normal, proc_exit, sub32, trap
+from RattleWasm.Mir use Returns, allowed, source, terminal
+from RattleWasm.Module use Bytes, binary
 from native.Bool use eqb, ltb
 from std.Bool use cond, false, true
 from std.List use List
-from std.Path use ap, refl, ◌≡◌
-
-pub data End : Type 0 where
-  normal : (restored_top : ℕ) → End
-  proc_exit : (code : ℕ) → End
-  trap : End
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌≡◌
 
 abbrev pub observe : End → Status
 observe (normal _) = exited 0
 observe (proc_exit code) = exited code
 observe trap = crashed
-
--- Wrapping subtraction of two i32 values represented as unsigned naturals.
-abbrev pub sub32 : ℕ → ℕ → ℕ
-sub32 a b = (a + 4294967296 - b) % 4294967296
 
 -- The guard precedes both paths, including proc_exit.
 abbrev pub finish : (top bottom word : ℕ) → End
@@ -73,3 +71,62 @@ finish_shows_return top bottom zero trace room fits byte =
     rw (restores_on_success top bottom room fits) has_returned
 finish_shows_return top bottom (suc n) trace room fits byte =
     rw (exits_on_failure top bottom (suc n) room fits omega byte) has_returned
+
+zero_test : execute 1040 0 ≡ some (normal 1040)
+zero_test = refl
+
+other_test : execute 1040 255 ≡ some (proc_exit 255)
+other_test = refl
+
+trap_test : execute 1024 3 ≡ some trap
+trap_test = refl
+
+-- The conclusion records both progress and the observable behavior. In
+-- particular, exhausting the evaluator, trapping or returning a different
+-- status cannot witness this certificate.
+pub record Refines (bytes crate : Bytes) (stack code : ℕ) : Type 0 where
+  pub byte : code < 256
+  pub room : 16 ≤ stack
+  pub fits : 1024 + stack ≤ 1073741824
+  pub emitted : bytes ≡ binary crate (1024 + stack) code
+  pub mir : Returns code stack
+  pub outcome : End
+  pub reaches : execute (1024 + stack) code ≡ some outcome
+  pub status : observe outcome ≡ exited code
+  pub explains : Allows (source code stack) (λ _ _. false) (terminal (observe outcome))
+
+abbrev pub expected : (stack code : ℕ) → End
+expected stack code = finish (1024 + stack) 1024 (to_bits u8 (pos code))
+
+matches : (stack code : ℕ)
+    → code < 256
+    → 16 ≤ stack
+    → 1024 + stack ≤ 1073741824
+    → observe (expected stack code) ≡ exited code
+matches stack zero byte room fits = rw (restores_on_success (1024 + stack) 1024 omega omega) refl
+matches stack (suc n) byte room fits =
+    rw (exits_on_failure (1024 + stack) 1024 (suc n) omega omega omega byte) refl
+
+pub certify : (bytes crate : Bytes) (stack code : ℕ)
+    → code < 256
+    → 16 ≤ stack
+    → 1024 + stack ≤ 1073741824
+    → bytes ≡ binary crate (1024 + stack) code
+    → Returns code stack
+    → execute (1024 + stack) code ≡ some (expected stack code)
+    → Refines bytes crate stack code
+certify bytes crate stack code byte room fits emitted mir reaches =
+    let status = matches stack code byte room fits in
+    record {
+      byte = byte;
+      room = room;
+      fits = fits;
+      emitted = emitted;
+      mir = mir;
+      outcome = expected stack code;
+      reaches = reaches;
+      status = status;
+      explains =
+          subst (λ seen. Allows (source code stack) (λ _ _. false) (terminal seen)) (sym status)
+            (allowed code stack mir);
+    }

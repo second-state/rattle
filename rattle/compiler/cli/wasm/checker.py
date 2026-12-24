@@ -9,6 +9,7 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[3]
 THEORY = ROOT / "compiler/backend/wasm/refinement"
+REFINEMENT = {"RattleWasm", "RattleWasm.Mir", "RattleWasm.Module", "RattleWasm.Execution"}
 ANTT = os.environ.get("ANTT") or str(ROOT / "build/cargo/release/antt")
 
 
@@ -30,6 +31,7 @@ def check(source, required, output=None):
     for module in report["modules"]:
         if (module["verdict"] != "accepted" or not module["kernel_checked"]
                 or not module["elaborated_this_run"] or module["counts"]["axioms"]
+                or module["counts"]["admitted_by_signature"] or module["counts"]["with_holes"]
                 or module["holes"]["goals"]):
             raise ValueError(f"unverified AnTT module {module['name']}")
         checked.add(module["name"])
