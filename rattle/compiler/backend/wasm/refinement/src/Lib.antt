@@ -1,0 +1,75 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A model of the final call from _start to wasi::start::finish.
+-- We assume main has returned its u8, proc_exit never returns and the
+-- host treats a normal return from _start as success. The connection
+-- from emitted Wasm bytes to this model remains a proof obligation.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleBehavior.Behavior use Shows, Status, crashed, exited, has_returned
+from RattleDenotation.Platform use Event, calls_in
+from RattleIntegers.Integer use pos
+from RattleLanguage.Syntax use u8
+from RattleLanguage.Value use int, to_bits
+from RattleMachine.Machine use halted, returned
+from native.Bool use eqb, ltb
+from std.Bool use cond, false, true
+from std.List use List
+from std.Path use ap, refl, ◌≡◌
+
+pub data End : Type 0 where
+  normal : (restored_top : ℕ) → End
+  proc_exit : (code : ℕ) → End
+  trap : End
+
+abbrev pub observe : End → Status
+observe (normal _) = exited 0
+observe (proc_exit code) = exited code
+observe trap = crashed
+
+-- Wrapping subtraction of two i32 values represented as unsigned naturals.
+abbrev pub sub32 : ℕ → ℕ → ℕ
+sub32 a b = (a + 4294967296 - b) % 4294967296
+
+-- The guard precedes both paths, including proc_exit.
+abbrev pub finish : (top bottom word : ℕ) → End
+finish top bottom word =
+    let frame = sub32 top 16 in
+    cond (ltb (sub32 top bottom) 16) trap
+      (cond (eqb word 0) (normal ((frame + 16) % 4294967296)) (proc_exit word))
+
+pub restores_on_success :
+    (top bottom : ℕ) → bottom + 16 ≤ top → top < 4294967296 → finish top bottom 0 ≡ normal top
+restores_on_success top bottom room fits =
+    let enough : ltb (sub32 top bottom) 16 ≡ false = grind_qf in rw enough (ap normal omega)
+
+pub exits_on_failure : (top bottom code : ℕ)
+    → bottom + 16 ≤ top
+    → top < 4294967296
+    → 0 < code
+    → code < 256
+    → finish top bottom (to_bits u8 (pos code)) ≡ proc_exit code
+exits_on_failure top bottom code room fits positive byte =
+    let enough : ltb (sub32 top bottom) 16 ≡ false = grind_qf in
+    let bits : to_bits u8 (pos code) ≡ code = omega in
+    let nonzero : eqb code 0 ≡ false = grind_qf in rw (enough, bits, nonzero) refl
+
+pub traps_without_room :
+    (top bottom word : ℕ) → bottom ≤ top → top < bottom + 16 → finish top bottom word ≡ trap
+traps_without_room top bottom word ordered short =
+    let lacks : ltb (sub32 top bottom) 16 ≡ true = grind_qf in rw lacks refl
+
+-- A local observation at the end of an existing MIR run. This does not
+-- establish that either run reaches this point or relate earlier events.
+pub finish_shows_return : (top bottom code : ℕ) (trace : List Event)
+    → bottom + 16 ≤ top
+    → top < 4294967296
+    → code < 256
+    → Shows
+        (halted (returned (int u8 (pos code))) trace)
+        (observe (finish top bottom (to_bits u8 (pos code))))
+        (calls_in trace)
+finish_shows_return top bottom zero trace room fits byte =
+    rw (restores_on_success top bottom room fits) has_returned
+finish_shows_return top bottom (suc n) trace room fits byte =
+    rw (exits_on_failure top bottom (suc n) room fits omega byte) has_returned

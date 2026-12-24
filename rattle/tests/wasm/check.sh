@@ -29,6 +29,14 @@ for mode in interpreter jit; do
 done
 if "$quick"; then exit 0; fi
 
+# A source bootstrap provides AnTT. The standalone SDK has no proof checker.
+if [ -x build/cargo/release/antt ]; then
+  build/cargo/release/antt check --no-cache compiler/backend/wasm/refinement/src
+else
+  echo "Skipping the AnTT exit model check (no bootstrap AnTT binary)"
+fi
+python3 -B tests/wasm/finish.py
+
 # Inspect the linked stack bounds independently of WasmEdge's call-depth limit.
 stack=build/wasm/tests/stack.wasm
 for size in 134217728 4096; do

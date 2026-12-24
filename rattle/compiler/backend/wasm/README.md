@@ -2,7 +2,7 @@
 
 This turns the MIR of a whole program into one WebAssembly module, which imports only WASI's first preview, and WasmEdge's sockets if the program opens one. We test the modules with WasmEdge 0.19.0, and they need no more than WebAssembly 2.0.
 
-**No theorem covers it.** Rattle can prove contracts about MIR. The WebAssembly driver skips proofs, and the translation and [the runtime](../../../library/wasi) are only tested. Use trusted code.
+**No theorem covers the emitted modules.** Rattle can prove contracts about MIR. The WebAssembly driver skips proofs. A [first lemma about an exit model](refinement/README.md) leaves the translation and [the runtime](../../../library/wasi) unverified. Use trusted code.
 
 On Linux x86-64 with AVX2, [try the prebuilt SDK](../../../examples/WASM.md#compile-with-the-prebuilt-sdk) to compile a program immediately. To build the backend in this checkout with an existing Rattle compiler, run these commands from `rattle/`.
 
@@ -50,6 +50,12 @@ Memory has nothing below 1024, then the main stack, the statics and tables, and 
 `host.rt` declares all 69 functions that WasmEdge 0.19.0 has in `wasi_snapshot_preview1`. The library's calls reach most of them. A program gets at the others, such as `sock_getaddrinfo`, `fd_renumber` and `proc_raise`, by depending on `//library/wasi` and calling `wasi::host`, as [`tests/wasm/host`](../../../tests/wasm/host/src/main.rs) does for each of them.
 
 WasmEdge has no per-call `MSG_DONTWAIT`. On a blocking socket the runtime sets the descriptor to nonblocking for a single send or receive and restores its flags afterwards. This relies on running one thread at a time. If the descriptor lacks the right to change flags, the call fails before transferring bytes. A vectored message uses one host call for up to 1,024 buffers.
+
+## Evaluation priorities
+
+1. **Carry verified MIR guarantees to Wasm.** The [phase one checklist](refinement/README.md) starts with programs that return a byte. It treats WasmEdge and specified host operations as trusted. Proving the engine implements those specifications is a separate phase.
+2. **Close compatibility gaps.** Track stack limits, scheduling, descriptors and sockets against the [known failures](../../../tests/wasm/unsupported.txt). Keep unsupported behavior and skipped cases visible in regression reports.
+3. **Keep the SDK reproducible.** Rebuild the compiler, run the five demos in all three modes and reproduce their modules from the unpacked SDK before publishing a release.
 
 ## What is missing
 
