@@ -81,8 +81,8 @@ cd ..
 ```sh
 cd rattle
 tests/wasm/container/run.sh ./bootstrap.sh                          # once, for hours
-tests/wasm/container/run.sh bazel build //examples/wasi_calc        # fails unless every proof checks
-tests/wasm/container/run.sh bazel run //examples/wasi_calc:wasi_calc.dev    # seconds: the goals still open
+tests/wasm/container/run.sh env USER=rattle bazel build //examples/wasi_calc     # fails unless every proof checks
+tests/wasm/container/run.sh env USER=rattle bazel run //examples/wasi_calc:wasi_calc.dev    # seconds: the goals still open
 cd ..
 ```
 
