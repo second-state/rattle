@@ -63,6 +63,7 @@ targets=(
 for mode in interpreter jit; do
   echo "Checking Rattle programs in $mode mode"
   WASMEDGE_MODE=$mode tests/wasm/host.sh
+  WASMEDGE_MODE=$mode tests/wasm/exports.sh
   report=build/wasm/tests/report.$mode
   WASMEDGE_MODE=$mode tests/wasm/run.sh "${targets[@]}" | tee "$report"
   for target in "${targets[@]}"; do

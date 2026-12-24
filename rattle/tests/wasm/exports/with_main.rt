@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! A program that a host can run, and whose function it can also call.
+
+#![targets("x86_64-linux")]
+
+pub fn doubled(number: u32) -> u32 {
+    number * 2
+}
+
+fn main() -> u8 {
+    doubled(4) as u8
+}

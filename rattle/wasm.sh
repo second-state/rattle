@@ -14,7 +14,8 @@
 #   ./wasm.sh verify-write-all INPUT OUTPUT   checks the descriptor write_all contract
 #   ./wasm.sh recheck-write-all INPUT OUTPUT  rechecks a saved contract certificate
 #
-# Words after these are options of the last step, such as `--stack-size BYTES`.
+# Words after these are options of the last step, such as `--stack-size BYTES`. Each `--export NAME` makes a
+# function of the crate one that the host calls by its name, and a crate that has one needs no `main`.
 
 set -euo pipefail
 shopt -s inherit_errexit

@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Functions that a host calls by their names, for `tests/wasm/exports.sh`. Nothing here is proved, so the
+//! arithmetic stays small.
+
+#![targets("x86_64-linux")]
+
+/// A crate without a `main` names its allocator.
+#[global_allocator]
+static HEAP: std::alloc::Heap = std::alloc::Heap;
+
+pub fn sum(first: u32, second: u64) -> u64 {
+    first as u64 + second
+}
+
+/// 128 bits are two results, the low half first.
+pub fn wide(high: u64) -> u128 {
+    (high as u128) << 64 | 7
+}
+
+/// A `Vec<u8>` is three results: its address, its capacity and its length.
+pub fn filled(length: usize, byte: u8) -> Vec<u8> {
+    vec![byte; length]
+}
+
+/// A slice is two parameters: its address and its length.
+pub fn last(bytes: &[u8]) -> u8 {
+    if bytes.is_empty() { 0 } else { bytes[bytes.len() - 1] }
+}
+
+pub fn nothing() {}
+
+pub mod inner {
+    pub fn deep(flag: bool) -> bool {
+        !flag
+    }
+}
+
+pub mod first {
+    pub fn same() -> u32 {
+        1
+    }
+}
+
+pub mod second {
+    pub fn same() -> u32 {
+        2
+    }
+}
+
+/// More than 32 bytes don't fit in results.
+pub fn large() -> [u64; 5] {
+    [0; 5]
+}
+
+pub fn generic<T>(it: T) -> T {
+    it
+}
+
+pub fn allocate() {}

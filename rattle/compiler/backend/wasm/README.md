@@ -25,6 +25,36 @@ What it runs is `//compiler/cli/wasm:wasm_compiler`, which has the bootstrap com
 - **Stack**: The default is 8 MiB. A target's nonzero `stack_size` replaces that default, and `./wasm.sh LABEL OUTPUT --stack-size BYTES` overrides either. WasmEdge independently limits call depth. Its `--stack-size-limit` raises that limit.
 - **Status**: WasmEdge exits with `main`'s status, or with 134 if the program aborts.
 
+## Exported functions
+
+A module exports `_start`, which runs the program's `main`, and `memory`. Each `--export NAME` adds a function of the program's crate, which a host then calls by its name. A crate that has an export needs no `main`, and its module then has no `_start`.
+
+```sh
+./wasm.sh examples/axum_host/handlers:handlers build/handlers.wasm --export fibonacci --export upper
+wasmedge --reactor build/handlers.wasm fibonacci 10      # prints 1, 0, 55 and 0: `Some(55)`
+```
+
+`NAME` is the function's path in the crate, such as `upper::upper`, or the end of it if only one function has that end. The export is called by the path's last name. An exported function has the parameters and results that it has inside the module, with nothing in between, so the host calls the code that the crate's other functions call.
+
+| In Rattle | In WebAssembly |
+|---|---|
+| `bool`, and an integer of up to 32 bits | An `i32` |
+| An integer of 64 bits, `usize`, and a pointer | An `i64` |
+| `u128` and `i128` | Two `i64`s, the low half first |
+| `f32`, `f64` | An `f32`, an `f64` |
+| `&[T]` and `&str` | Two `i64`s: the address and the length |
+| A struct, enum or tuple of up to 32 bytes | Its bytes in memory as `i64`s, the first eight first |
+| `()` | Nothing |
+
+So a `Vec<u8>` or a `String` comes back as three `i64`s, which are its address, capacity and length, and an `Option<u128>` as four: 1 for a `Some`, an unused one, and the number's halves. A function that takes or gives more than 32 bytes in one value can't be exported, and neither can a generic one.
+
+- **Memory**: A module with an export also exports `allocate`, which takes a length and gives the address of that many zero bytes. The host writes a slice's bytes there before the call. Nothing gives this room back, and nothing drops a `Vec` that the host was given, so make an instance for a call or for a few.
+- **The allocator**: A crate without a `main` names its allocator, as with `#[global_allocator] static HEAP: std::alloc::Heap = std::alloc::Heap;`.
+- **Contracts**: The host has to keep what an exported function `requires`, as any caller does, and nothing checks that it does. One that never returns a reference to the host's bytes keeps the borrow rules.
+- **WASI**: A module imports only what its code reaches. One whose exports do no input or output imports nothing, so a host needs no WASI for it.
+
+[`examples/axum_host`](../../../examples/axum_host/README.md) calls exported functions from Rust, and [`tests/wasm/exports.sh`](../../../tests/wasm/exports.sh) from WasmEdge's command line.
+
 ## The target
 
 MIR has the layouts of x86-64, and code is chosen by `cfg` for it. This keeps both, so a module's MIR is what an executable's is, and pointers have 64 bits. WebAssembly's memory has 32-bit addresses here, so each access wraps its pointer. Arithmetic on pointers stays exact, and an address past 4 GiB is only possible where MIR has no meaning.

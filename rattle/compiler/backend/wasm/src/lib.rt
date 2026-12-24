@@ -33,7 +33,7 @@ use code::{Code, Hole};
 use codegen::Unit;
 use function::STACK_BOTTOM;
 use generator::{Generator, as_message};
-use kind::Kind;
+use kind::{Kind, MOST_WORD_BYTES};
 use limits::CompilationConfig;
 pub use literal_write::literal_write;
 use mir::{IntTy, Ty};
@@ -95,10 +95,65 @@ pub fn constant_entry(units: &[Unit], main: ItemId) -> Option<u8> {
     found
 }
 
-/// Compiles a program from the MIR of its crates and of the runtime's. Its `main` gives its status.
+/// A function that the host calls by a name of its own, with the parameters and results that it has in the
+/// module. See "Exported functions" in README.md.
+pub struct Export {
+    pub name: String,
+    pub function: ItemId,
+}
+
+/// The name by which the host asks for room in memory, when the module exports a function.
+const ALLOCATE: &str = "allocate";
+
+/// Finds the function of a crate that an `--export` names: by its path in the crate, or by the end of that
+/// path if only one function has it.
+pub fn find_export(units: &[Unit], crate_name: &str, path: &str) -> Result<Export, String> {
+    let (whole, end) = (format!("{crate_name}::{path}"), format!("::{path}"));
+    let in_crate = format!("{crate_name}::");
+    let (mut exact, mut others): (Option<ItemId>, Vec<(ItemId, &str)>) = (None, Vec::new());
+    for unit in units {
+        for it in unit.functions() {
+            let name = it.name().as_str();
+            if name == whole {
+                exact = Some(it.id());
+            } else if name.starts_with(&in_crate) && name.ends_with(&end) {
+                others.push((it.id(), name));
+            }
+        }
+    }
+    let function = match exact {
+        Some(id) => id,
+        None if others.len() == 1 => others[0].0,
+        None if others.is_empty() => {
+            return Err(format!("`{crate_name}` has no function `{path}` to export"));
+        }
+        None => {
+            return Err(format!(
+                "`{path}` to export is both `{}` and `{}`",
+                others[0].1, others[1].1
+            ));
+        }
+    };
+    let name = path.rsplit("::").next().unwrap_or(path);
+    if [ALLOCATE, "memory", "_start"].contains(&name) {
+        return Err(format!("the module has an export `{name}` of its own"));
+    }
+    Ok(Export {
+        name: String::from(name),
+        function,
+    })
+}
+
+/// Compiles a program from the MIR of its crates and of the runtime's. Its `main` gives its status, if it
+/// has one. The host can also call each of `exports`.
 ///
 /// An error is the text to print.
-pub fn compile(units: &[Unit], main: ItemId, options: &Options) -> Result<Vec<u8>, String> {
+pub fn compile(
+    units: &[Unit],
+    main: Option<ItemId>,
+    exports: &[Export],
+    options: &Options,
+) -> Result<Vec<u8>, String> {
     let (program, items) = (
         Program::new(units),
         program::items_of(units, options.limits),
@@ -109,37 +164,76 @@ pub fn compile(units: &[Unit], main: ItemId, options: &Options) -> Result<Vec<u8
     }
 
     let mut shared = Generator::new(&program, &items, stack_top as u32);
-    let main = as_message(shared.instance(main, Vec::new()))?;
-    let (parameters, result) = shared.kinds_of_instance(main);
-    if !parameters.is_empty() || result != Kind::Scalar(Ty::Int(IntTy::U8)) {
-        return Err(String::from("`main` doesn't give a `u8`"));
+    // An exported function is an instance like any other, and the host calls it as the module's code does.
+    let mut exported: Vec<(String, u32)> = Vec::new();
+    for export in exports {
+        if exported.iter().any(|(name, _)| *name == export.name) {
+            return Err(format!("two exported functions are called `{}`", export.name));
+        }
+        let Some(source) = program.function(export.function) else {
+            return Err(format!("`{}` to export has no body", export.name));
+        };
+        if source.function.get().generics.parameter_count != 0 {
+            return Err(format!("`{}` to export has generic parameters", source.name));
+        }
+        let instance = as_message(shared.instance(export.function, Vec::new()))?;
+        let (parameters, result) = shared.kinds_of_instance(instance);
+        if result.is_in_memory() || parameters.iter().any(|it| it.is_in_memory()) {
+            return Err(format!(
+                "`{}` to export takes or gives a value of more than {MOST_WORD_BYTES} bytes",
+                source.name
+            ));
+        }
+        exported.push((export.name.clone(), instance));
     }
-    let finish = as_message(shared.runtime("start", "finish"))?;
+    if !exports.is_empty() {
+        let allocate = as_message(shared.runtime("pages", ALLOCATE))?;
+        exported.push((String::from(ALLOCATE), allocate));
+    }
+
+    let main = match main {
+        Some(main) => {
+            let main = as_message(shared.instance(main, Vec::new()))?;
+            let (parameters, result) = shared.kinds_of_instance(main);
+            if !parameters.is_empty() || result != Kind::Scalar(Ty::Int(IntTy::U8)) {
+                return Err(String::from("`main` doesn't give a `u8`"));
+            }
+            Some((main, as_message(shared.runtime("start", "finish"))?))
+        }
+        None => None,
+    };
     shared.run()?;
 
-    // Only a program that asks for its arguments needs them prepared.
     let mut start = Code::new();
-    if let Some(address) = shared.inputs {
-        let prepare = as_message(shared.runtime("start", "prepare"))?;
-        shared.run()?;
-        start.u64(address as u64);
-        start.call(Hole::Defined(prepare));
+    if let Some((main, finish)) = main {
+        // Only a program that asks for its arguments needs them prepared.
+        if let Some(address) = shared.inputs {
+            let prepare = as_message(shared.runtime("start", "prepare"))?;
+            shared.run()?;
+            start.u64(address as u64);
+            start.call(Hole::Defined(prepare));
+        }
+        start.call(Hole::Defined(main));
+        start.call(Hole::Defined(finish));
     }
-    start.call(Hole::Defined(main));
-    start.call(Hole::Defined(finish));
 
     let mut functions = shared.finish()?;
-    let signature = shared.signature(Vec::new(), Vec::new());
-    functions.push(Defined {
-        name: String::from("_start"),
-        signature,
-        locals: Vec::new(),
-        code: shared.number_calls(&start, &[]),
-    });
     let imported = shared.imports.len() as u32;
+    let mut start_number = None;
+    if main.is_some() {
+        let signature = shared.signature(Vec::new(), Vec::new());
+        start_number = Some(imported + functions.len() as u32);
+        functions.push(Defined {
+            name: String::from("_start"),
+            signature,
+            locals: Vec::new(),
+            code: shared.number_calls(&start, &[]),
+        });
+    }
     let memory_end = shared.data.end() as u64;
     let module = Module {
-        start: imported + functions.len() as u32 - 1,
+        start: start_number,
+        exported: exported.into_iter().map(|(name, it)| (name, imported + it)).collect(),
         signatures: std::mem::take(&mut shared.signatures),
         imports: std::mem::take(&mut shared.imports),
         functions,

@@ -45,8 +45,10 @@ pub(crate) struct Module {
     pub(crate) least_memory: u32,
     /// The initial stack pointer of the main thread.
     pub(crate) stack_pointer: u32,
-    /// The function that the host calls.
-    pub(crate) start: u32,
+    /// The function that the host calls to run the program, if it has a `main`.
+    pub(crate) start: Option<u32>,
+    /// The other functions that the host can call, and the name that it calls each by.
+    pub(crate) exported: Vec<(String, u32)>,
 }
 
 /// How many bytes a page of memory has.
@@ -181,13 +183,21 @@ impl Module {
     }
 
     fn exports(&self) -> Vec<u8> {
-        let mut out = vec![2];
+        let mut out = Vec::new();
+        write_number(&mut out, 1 + self.start.iter().count() + self.exported.len());
         write_text(&mut out, "memory");
         out.push(OF_A_MEMORY);
         out.push(0);
-        write_text(&mut out, "_start");
-        out.push(OF_A_FUNCTION);
-        write_unsigned(&mut out, self.start as u64);
+        if let Some(start) = self.start {
+            write_text(&mut out, "_start");
+            out.push(OF_A_FUNCTION);
+            write_unsigned(&mut out, start as u64);
+        }
+        for (name, function) in &self.exported {
+            write_text(&mut out, name);
+            out.push(OF_A_FUNCTION);
+            write_unsigned(&mut out, *function as u64);
+        }
         out
     }
 
