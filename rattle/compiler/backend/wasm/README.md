@@ -2,7 +2,7 @@
 
 This turns the MIR of a whole program into one WebAssembly module, which imports only WASI's first preview, and WasmEdge's sockets if the program opens one. We test the modules with WasmEdge 0.19.0, and they need no more than WebAssembly 2.0.
 
-**No theorem covers the emitted modules.** Rattle can prove contracts about MIR. The WebAssembly driver skips proofs. A [first lemma about an exit model](refinement/README.md) leaves the translation and [the runtime](../../../library/wasi) unverified. Use trusted code.
+**The default build skips proofs.** In a source checkout, [`./wasm.sh verify-mir`](refinement/README.md) checks an exact module against a constant-return MIR entry with AnTT. Use `recheck-mir` to check a saved module and report against a fresh build. This covers the exit path only. Source contracts, general programs and the rest of [the runtime](../../../library/wasi) remain outside this check.
 
 On Linux x86-64 with AVX2, [try the prebuilt SDK](../../../examples/WASM.md#compile-with-the-prebuilt-sdk) to compile a program immediately. To build the backend in this checkout with an existing Rattle compiler, run these commands from `rattle/`.
 
@@ -88,7 +88,7 @@ Run `tests/wasm/check.sh --quick` from `rattle/` to check the scripts, the inven
 
 After `./wasm.sh setup`, run `tests/wasm/check.sh` for the same checks plus the compiled programs and examples. The host test and 13 programs must pass in both interpreter and JIT modes, including sockets, nested threads, stack overflow and allocation failure. The reports are in `build/wasm/tests/report.interpreter` and `report.jit`. WABT checks the linked stack bounds, all 69 host imports and a socket-free `hello`. The same five portable demo modules run in interpreter and JIT modes and are compiled to separate AOT modules under `build/wasm/examples/aot/`.
 
-The [GitHub Actions workflow](../../../../.github/workflows/wasmedge.yml) runs these checks and verifies the downloads on pull requests and pushes to `main` affecting Rattle. Pushes to `main`, SDK tags, manual runs and the weekly schedule also run the full inventory. Specify a runner label on manual dispatch for an additional build from AnTT stage one. That Linux x86-64 runner needs Docker and at least 32 GiB of RAM.
+The [GitHub Actions workflow](../../../../.github/workflows/wasmedge.yml) requires a fresh AnTT proof job before integration, checks real module certificates and verifies the downloads on pull requests and pushes to `main` affecting Rattle or AnTT. Pushes to `main`, SDK tags, manual runs and the weekly schedule also run the full inventory. Specify a runner label on manual dispatch for an additional build from AnTT stage one. That Linux x86-64 runner needs Docker and at least 32 GiB of RAM.
 
 To run individual checks before building the compiler, use these commands.
 

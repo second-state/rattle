@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - 'antt/**'
+      - 'x86-model/x86/antt/**'
+      - 'x86-model/x86-user/antt/**'
       - 'rattle/**'
       - '.github/workflows/wasmedge.yml'
   push:
@@ -11,6 +13,8 @@ on:
     tags: ['wasmedge-sdk-v*']
     paths:
       - 'antt/**'
+      - 'x86-model/x86/antt/**'
+      - 'x86-model/x86-user/antt/**'
       - 'rattle/**'
       - '.github/workflows/wasmedge.yml'
   schedule:
@@ -73,7 +77,9 @@ jobs:
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: wasmedge-proof-report
-          path: rattle/build/wasm/proofs/refinement.json
+          path: |
+            rattle/build/wasm/proofs/refinement.json
+            rattle/build/wasm/proofs/write.json
           if-no-files-found: warn
 
   integration:
@@ -131,6 +137,7 @@ jobs:
           name: wasmedge-reports
           path: |
             rattle/build/wasm/tests/report*
+            rattle/build/wasm/proofs/exit-*.proof.json
             rattle/build/wasm/tests/inventory.*
             rattle/build/wasm/examples/**/wasi_http.log
           if-no-files-found: warn

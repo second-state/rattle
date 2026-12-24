@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Compiles Rattle programs to WebAssembly modules, which WasmEdge and other hosts of WASI's first preview
-# can run. No theorem covers them.
+# can run. Only the explicit verify-mir path checks a translation certificate.
 #
 #   ./wasm.sh setup COMPILER           builds what the other two need, with build/rattle or an earlier stage
 #   ./wasm.sh runtime library/wasi     rebuilds the runtime alone
 #   ./wasm.sh SOURCE.rt OUTPUT.wasm    compiles a program that needs only the standard library
 #   ./wasm.sh FOLDER:NAME OUTPUT.wasm  compiles the program that a BUILD.bazel calls so
+#   ./wasm.sh verify-mir INPUT OUTPUT  checks the constant entry fragment before publishing
+#   ./wasm.sh recheck-mir INPUT OUTPUT  verifies an existing module and report against fresh MIR
 #
 # Words after these are options of the last step, such as `--stack-size BYTES`.
 
@@ -174,10 +176,31 @@ source_file() {
 
 # write_module NAME OUTPUT WORD..
 write_module() {
-  step "$compiler" wasm "$1" "$2" --unproved "${@:3}"
+  local mode=wasm candidate=$2
+  if [ -n "$verification" ]; then
+    mode=wasm-witness
+    candidate=$scratch/candidate.wasm
+  fi
+  # The bootstrap link step only produces a candidate. In verification mode
+  # both it and the projection stay private until AnTT accepts the exact bytes.
+  step "$compiler" "$mode" "$1" "$candidate" --unproved "${@:3}" > "$scratch/witness"
+  if [ -n "$verification" ]; then
+    python3 -B compiler/cli/wasm/verify.py "$verification" "$1" "$candidate" "$2" "${@:3}"
+  else
+    cat "$scratch/witness"
+  fi
 }
 
-[ $# -ge 2 ] || fail "usage: ./wasm.sh setup COMPILER | ./wasm.sh runtime library/wasi | ./wasm.sh SOURCE.rt|FOLDER:NAME OUTPUT.wasm [OPTION]..."
+[ $# -ge 2 ] || fail "usage: ./wasm.sh setup COMPILER | ./wasm.sh runtime library/wasi | ./wasm.sh [verify-mir|recheck-mir] SOURCE.rt|FOLDER:NAME OUTPUT.wasm [OPTION]..."
+verification=
+if [ "$1" = verify-mir ] || [ "$1" = recheck-mir ]; then
+  verification=$1
+  shift
+  [ $# -eq 2 ] || { [ $# -eq 4 ] && [ "$3" = --stack-size ]; } ||
+    fail "usage: ./wasm.sh $verification SOURCE.rt|FOLDER:NAME OUTPUT.wasm [--stack-size BYTES]"
+  [ "$1" != setup ] && [ "$1" != runtime ] || fail "expected a source file or target"
+  [ -f compiler/cli/wasm/verify.py ] || fail "MIR verification requires a source checkout"
+fi
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 if [ "$1" = setup ]; then

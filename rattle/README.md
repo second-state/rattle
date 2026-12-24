@@ -54,7 +54,7 @@ build/bank
 
 To try Rattle without building the compiler, [run the five WasmEdge demos](../README.md#quick-start-with-wasmedge) or [compile a program with the prebuilt SDK](examples/WASM.md#compile-with-the-prebuilt-sdk) on Linux x86-64 with AVX2. The SDK includes the sources of both web apps and all three terminal programs.
 
-`wasm.sh` compiles programs to WebAssembly modules, which [WasmEdge](https://wasmedge.org) can run. Setup and builds by label need Python 3.10 or later. No theorem covers these modules. [The backend's README](compiler/backend/wasm/README.md) describes the limits and [checks you can run before bootstrapping](compiler/backend/wasm/README.md#testing).
+`wasm.sh` compiles programs to WebAssembly modules, which [WasmEdge](https://wasmedge.org) can run. Setup and builds by label need Python 3.10 or later. The default build skips proofs. A source checkout supports [per-module AnTT certificates](compiler/backend/wasm/refinement/README.md) for a constant-return MIR entry. [The backend's README](compiler/backend/wasm/README.md) describes the limits and [checks you can run before bootstrapping](compiler/backend/wasm/README.md#testing).
 
 ```sh
 ./bootstrap.sh --stage1        # omit if build/rattle is already available

@@ -39,7 +39,7 @@ Open [http://127.0.0.1:18080/](http://127.0.0.1:18080/), enter `Hello WasmEdge` 
 
 [Watch all five demos](rattle/examples/WASM.md#watch-all-five-demos) · [Download the 88-second video](https://github.com/second-state/rattle/releases/download/wasmedge-demo-v1/rattle-wasmedge-demos.mp4) · [Read the HTTP server source](rattle/examples/wasi_http/src/main.rs)
 
-To compile your own program on Linux x86-64 with AVX2, [download the SDK and build `hello.rt`](rattle/examples/WASM.md#compile-with-the-prebuilt-sdk). It includes the compiler, libraries and sources for all five demos. The SDK skips proofs. The WebAssembly backend is experimental and Rattle's proofs do not cover the generated Wasm modules.
+To compile your own program on Linux x86-64 with AVX2, [download the SDK and build `hello.rt`](rattle/examples/WASM.md#compile-with-the-prebuilt-sdk). It includes the compiler, libraries and sources for all five demos. The experimental SDK skips proofs. A source checkout can [check the translation of a constant-return MIR entry with AnTT](rattle/compiler/backend/wasm/refinement/README.md). The demos are outside that fragment.
 
 ## Overview
 

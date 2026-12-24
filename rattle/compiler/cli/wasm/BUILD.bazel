@@ -2,7 +2,7 @@
 
 load("//bazel:rules.bzl", "rattle_binary")
 
-# Neither this nor the modules that it writes are proved.
+# This compiler produces candidates. verify.py separately checks a restricted fragment.
 rattle_binary(
     name = "wasm_compiler",
     const_eval = True,

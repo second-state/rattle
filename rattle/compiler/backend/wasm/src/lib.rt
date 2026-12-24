@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Generates WebAssembly modules from the MIR of a whole program. No theorem covers them.
+//! Generates WebAssembly modules from the MIR of a whole program.
 //!
 //! See README.md.
 
@@ -41,6 +41,54 @@ pub struct Options {
     /// How much memory the functions' frames may take.
     pub stack_size: u64,
     pub limits: CompilationConfig,
+}
+
+/// Trusted projection into refinement/src/Mir.antt's closed entry. Check the
+/// entire function, including unused locals. No other MIR item is reachable.
+pub fn constant_entry(units: &[Unit], main: ItemId) -> Option<u8> {
+    use mir::{Entry, Operand, Rvalue, Statement};
+
+    let mut found = None;
+    for unit in units {
+        for it in unit.functions() {
+            if it.id() != main {
+                continue;
+            }
+            let f = it.item().get();
+            if found.is_some()
+                || f.generics.parameter_count != 0
+                || f.generics.terms.len() != 0
+                || f.parameters.len() != 0
+                || f.result != Ty::Int(IntTy::U8)
+                || !matches!(f.entry, Entry::Start)
+            {
+                return None;
+            }
+            let mut variables = f.variables.clone();
+            for ty in [
+                Ty::Int(IntTy::U8), Ty::NonNull, Ty::NonNull, Ty::Usize, Ty::Int(IntTy::U32),
+                Ty::Unit, Ty::RawPointer, Ty::NonNull, Ty::NonNull,
+            ] {
+                if variables.next() != Some(ty) {
+                    return None;
+                }
+            }
+            let mut body = f.body.clone();
+            let Some(Statement::Assign(
+                0, Rvalue::Operand(Operand::Constant(Ty::Int(IntTy::U8), code)),
+            )) = body.next() else {
+                return None;
+            };
+            if code > 255 || variables.next().is_some()
+                || !matches!(body.next(), Some(Statement::Return(Operand::Copy(0))))
+                || body.next().is_some()
+            {
+                return None;
+            }
+            found = Some(code as u8);
+        }
+    }
+    found
 }
 
 /// Compiles a program from the MIR of its crates and of the runtime's. Its `main` gives its status.

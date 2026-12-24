@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The compiler that makes WebAssembly modules. It has the steps of the bootstrap compiler and one more:
+//! The compiler that makes WebAssembly modules.
 //! `wasm MIR...` takes the options of `link`, and writes a module that runs the crate's `main`.
+//! `wasm-witness` also prints the MIR projection for the external checker. Neither step proves it.
 
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
@@ -17,24 +18,25 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let mut words: Vec<String> = std::env::args().skip(1).collect();
-    let makes_module = words.first().is_some_and(|word| word == "wasm");
+    let witness = words.first().is_some_and(|word| word == "wasm-witness");
+    let makes_module = witness || words.first().is_some_and(|word| word == "wasm");
     if makes_module {
         words[0] = String::from("link");
     }
-    cli::finish(run(&words, makes_module))
+    cli::finish(run(&words, makes_module, witness))
 }
 
-fn run(words: &[String], makes_module: bool) -> Result<(), String> {
+fn run(words: &[String], makes_module: bool, witness: bool) -> Result<(), String> {
     let arguments = Arguments::parse(words)?;
     disk::remove_old_output(arguments.output)?;
     if makes_module {
-        write_module(&arguments)
+        write_module(&arguments, witness)
     } else {
         cli::compile(&arguments, &Pool::new(arguments.threads.unwrap_or(1)))
     }
 }
 
-fn write_module(arguments: &Arguments<'_>) -> Result<(), String> {
+fn write_module(arguments: &Arguments<'_>, witness: bool) -> Result<(), String> {
     let mut units = Vec::new();
     for path in &arguments.inputs {
         let (_, (unit, _)) = disk::read_with_limits::<(Unit, Foreign)>(
@@ -55,6 +57,14 @@ fn write_module(arguments: &Arguments<'_>) -> Result<(), String> {
         stack_size: arguments.runtime().stack_size(),
         limits: arguments.limits,
     };
+    if witness {
+        let Some(code) = wasm::constant_entry(&units, main) else {
+            return Err(String::from("error: unsupported MIR (expected a constant u8 entry)"));
+        };
+        let depth = options.limits.max_type_depth();
+        let stack = options.stack_size;
+        println!("constant-u8-v1 {code} {stack} {depth}");
+    }
     let module = wasm::compile(&units, main, &options).map_err(
         |message| format!("error: {message}"),
     )?;
