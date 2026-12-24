@@ -15,9 +15,10 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 
 
-CRATE = {"actual", "root", "deps", "crate_env", "crate_edition", "crate_features", "debug_assertions"}
+CRATE = {"actual", "root", "deps", "crate_env", "crate_edition", "crate_features", "debug_assertions",
+         "stack_size"}
 TEST = {
-    "arguments", "variables", "input", "output", "status", "tags",
+    "arguments", "variables", "input", "output", "status", "tags", "ulimits",
     "cc_deps", "rust_deps", "uses_core", "processor", "signal", "loopback", "table_space", "program",
 }
 RULES = {"rattle_binary", "rattle_library", "printed_crate", "alias", "program_test"}
@@ -87,6 +88,8 @@ def value(node, env):
             return files
         case ast.Call(func=ast.Attribute(value=x, attr="items"), args=[], keywords=[]):
             return read(x).items()
+        case ast.Call(func=ast.Attribute(value=x, attr="get"), args=[key, default], keywords=[]):
+            return dict.get(read(x), read(key), read(default))
         case ast.Call(func=ast.Attribute(value=x, attr=method), args=[arg], keywords=[]) if method in (
             "removesuffix", "rpartition", "split"
         ):
@@ -130,6 +133,9 @@ def package(folder):
                 if rule == "program_test":
                     wanted |= TEST
                 attrs = {k.arg: value(k.value, scope) for k in call.keywords if k.arg in wanted}
+                size = attrs.get("stack_size", 0)
+                if type(size) is not int or size < 0:
+                    raise ValueError("stack_size must be a nonnegative integer")
                 name = attrs.pop("name")
                 if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", name) or name in targets:
                     raise ValueError(f"invalid or duplicate target {name!r}")

@@ -5,8 +5,8 @@
 //! The compiler sees the whole program, so it knows every witness that a table can stand for. Code that
 //! needs more than a table has is compiled once for each of them, and picks one by the table's number.
 
-use crate::code::Hole;
-use crate::function::{EMPTY, Emitter, Spot, Value};
+use crate::code::{Hole, ValType};
+use crate::function::{EMPTY, Emitter, STACK_LIMIT, STACK_POINTER, Spot, Value};
 use crate::generator::{Host, Stop, as_message, method_offset, unsupported};
 use crate::kind::Kind;
 use crate::op;
@@ -90,6 +90,7 @@ impl<'g, 'a> Emitter<'g, 'a> {
         function: &FunctionRef<'_>,
         operands: &[Operand],
     ) -> Result<(), Stop> {
+        self.makes_calls = true;
         match function {
             FunctionRef::Function(id, arguments) => {
                 if self.shared.program.function(*id).is_none() {
@@ -170,10 +171,24 @@ impl<'g, 'a> Emitter<'g, 'a> {
         let result = self.kind_of_local(target)?;
         let signature = self.shared.signature_of(&kinds, result);
         let host = self.shared.host(id, signature)?;
+        if let Host::RunThread = host {
+            // Save the parent's registers on the Wasm operand stack. The
+            // child's argument and table index remain below its two bounds.
+            self.code.get_global(STACK_POINTER);
+            self.code.get_global(STACK_LIMIT);
+        }
         self.push_arguments(target, operands)?;
         match host {
             Host::MemorySize => self.code.memory_size(),
             Host::MemoryGrow => self.code.grow_memory(),
+            Host::RunThread => {
+                self.code.set_global(STACK_LIMIT);
+                self.code.set_global(STACK_POINTER);
+                let entry = self.shared.signature(vec![ValType::I64], Vec::new());
+                self.code.call_indirect(entry);
+                self.code.set_global(STACK_LIMIT);
+                self.code.set_global(STACK_POINTER);
+            }
             Host::Number(number) => self.code.u64(number as u64),
             Host::Imported(number) => self.code.call(Hole::Imported(number)),
         }

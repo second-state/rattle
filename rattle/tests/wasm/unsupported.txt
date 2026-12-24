@@ -1,54 +1,53 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# Tests that can't pass on WebAssembly. A plain reason expects a mismatch during execution.
-# "wait:" also allows an execution timeout. "compile:" requires the given compiler diagnostic.
+# Match the observed failure: "exit=N:" requires that status, "output:" requires
+# the expected status and different output, "wait:" requires a scheduler abort,
+# "timeout:" an execution timeout and "compile:" the given compiler diagnostic.
 # An unexpected pass or an unrelated failure of the tools fails the run.
 
 # Generic code is compiled for each list of arguments, and for each type that an opened `dyn` may have.
 compiler/backend/abi/tables/tests/nested_openings:nested_openings compile: WebAssembly code can't have this many opened `dyn`s inside each other yet
-compiler/backend/abi/tables/tests/races:races measures tables, which there are none of
+compiler/backend/abi/tables/tests/races:races compile: the program has too many instances, such as of races::build
 
 # A thread runs to its end once it starts, so it can't wait for the one that it interrupts.
 tests/library/deferred:deferred wait: has threads that take turns
 tests/library/io:standard wait: has threads that take turns
 tests/library/threads:notices wait: has threads that take turns
-tests/library/threads:orphans wait: has threads that take turns
+tests/library/threads:orphans timeout: spins while waiting for another thread
 tests/library/threads:turns wait: has threads that take turns
-tests/library/threads/dialect:ending wait: has threads that take turns
+tests/library/threads/dialect:ending timeout: spins while waiting for another thread
 tests/programs/keyed/counting:counting wait: has threads that take turns
 
 # The first preview of WASI has neither pipes nor a way to copy a descriptor.
-library/std/tests/system/no_descriptors:no_descriptors copies descriptors
-tests/library/formatting:failed_impl copies descriptors
-tests/library/formatting:failed_print copies descriptors
-tests/library/io:descriptors copies descriptors
-tests/library/io:failed_writes uses pipes
-tests/library/io:pipes uses pipes
-tests/library/io:threads uses pipes
-tests/library/io:vectored uses pipes
-tests/programs/linux/others:others uses pipes
-tests/programs/linux/unclaimed:unclaimed copies descriptors
+library/std/tests/system/no_descriptors:no_descriptors output: copies descriptors
+tests/library/formatting:failed_impl output: copies descriptors
+tests/library/formatting:failed_print exit=1: copies descriptors
+tests/library/io:descriptors exit=1: copies descriptors
+tests/library/io:failed_writes exit=134: uses pipes
+tests/library/io:pipes exit=1: uses pipes
+tests/library/io:threads exit=1: uses pipes
+tests/library/io:vectored output: uses pipes
+tests/programs/linux/others:others exit=1: uses pipes
+tests/programs/linux/unclaimed:unclaimed exit=10: copies descriptors
 
 # Nor does it have these.
-tests/buffer_lists/offsets:offsets reads the standard input at an offset
-tests/files:files sets permissions
-tests/library/io:extensions asks for a device's number
-tests/library/paths:attributes sets a time before 1970
-tests/library/paths:copies sets permissions
-tests/library/paths:tree sets permissions
+tests/buffer_lists/offsets:offsets exit=1: reads the standard input at an offset
+tests/files:files output: sets permissions
+tests/library/io:extensions output: asks for a device's number
+tests/library/paths:attributes exit=1: sets a time before 1970
+tests/library/paths:copies exit=1: sets permissions
+tests/library/paths:tree exit=1: sets permissions
 
 # An address has 32 bits.
-tests/arrays/patterns:patterns needs 5 GiB
+tests/arrays/patterns:patterns exit=134: needs 5 GiB
 
-# The host limits how deep calls nest, and a thread has no stack of its own.
-tests/config:deeper_overflows needs a limit on the stack
-tests/config:in_main_overflows needs a limit on the stack
-tests/config:in_main_overflows_the_default needs a limit on the stack
-tests/config:in_thread_overflows needs a limit on the stack
-tests/config:in_thread_overflows_the_default needs a limit on the stack
+# Wasm has a fixed main stack. Linux can grow it above the linked fallback
+# or retry a limit too large for linear memory.
+tests/config:in_main_has_no_limit exit=134: needs automatic main stack growth
+tests/config:in_main_has_a_huge_limit exit=134: needs automatic main stack growth
+tests/config:in_main_retries_with_less compile: a stack this large doesn't fit into memory
 tests/config:large_data compile: WebAssembly code can't have statics this large yet
 tests/config:large_data_optimized compile: WebAssembly code can't have statics this large yet
-tests/config:small_thread gives a thread a small stack
 tests/library/formatting:printing wait: has threads that take turns
 tests/library/pointers/heap:unclaimed wait: has threads that take turns
 tests/library/threads:locks wait: has threads that take turns
@@ -57,10 +56,10 @@ tests/library/threads/dialect:downgrading wait: has threads that take turns
 tests/library/threads/dialect:locking wait: has threads that take turns
 
 # WasmEdge's sockets have options of the socket alone, no pairs, and numbers for descriptors that aren't small.
-library/std/tests/system/dns:server wait: has threads that take turns
-tests/buffer_lists/messages:messages needs descriptors below 100
-tests/library/net:options sets options of IP
-tests/library/net:sockets reads an option of TCP, and makes a pair of sockets
-tests/library/net:threads makes a pair of sockets
-tests/programs/linux/options:options sets options of TCP and IP
-tests/programs/linux/tcp:tcp sets options of TCP
+library/std/tests/system/dns:server exit=1: resolver cannot make progress while its server waits
+tests/buffer_lists/messages:messages exit=1: needs descriptors below 100
+tests/library/net:options output: sets options of IP
+tests/library/net:sockets exit=1: reads an option of TCP, and makes a pair of sockets
+tests/library/net:threads exit=1: makes a pair of sockets
+tests/programs/linux/options:options output: sets options of TCP and IP
+tests/programs/linux/tcp:tcp output: sets options of TCP

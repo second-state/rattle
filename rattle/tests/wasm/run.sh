@@ -69,7 +69,16 @@ run_test() (
   folder=$work/${1////.}.$2 module=$work/${1////.}.$2/$2.wasm
   rm -rf "$folder"
   mkdir -p "$folder"
-  "${limit[@]}" ./wasm.sh "$1:$2" "$module" > "$folder/compiler" 2>&1 || {
+  # A finite RLIMIT_STACK overrides the linked size on Linux. Apply it to
+  # the guest, never to the compiler or to the WasmEdge process.
+  stack=()
+  IFS=$'\t' read -r -a limits <<< "${values[ulimits]:-}"
+  for setting in "${limits[@]}"; do
+    if [[ $setting =~ ^-s\ ([1-9][0-9]{0,6})$ ]] && (( BASH_REMATCH[1] < 1048576 )); then
+      stack=(--stack-size "$(( BASH_REMATCH[1] * 1024 ))")
+    fi
+  done
+  "${limit[@]}" ./wasm.sh "$1:$2" "$module" "${stack[@]}" > "$folder/compiler" 2>&1 || {
     got=$?
     if [ "$got" = 124 ]; then
       echo "failed: compilation timed out"
@@ -115,6 +124,9 @@ run_test() (
   log=error
   [ "$status" != "$TRAPPED" ] || log=off
   # A guest can return any byte, including timeout's own 124. Collect its status separately.
+  # A few known cooperative scheduling cycles cannot make progress. Keep
+  # the normal compile and validation limits even for those programs.
+  if [[ $reason == timeout:* && -n ${WAIT_SECONDS:-} ]]; then limit=(timeout -k 5 "$WAIT_SECONDS"); fi
   got=$("${limit[@]}" bash -c '"$@" >&3; echo $?' _ "${engine[@]}" --log-level "$log" \
     --stack-size-limit "$CALL_BYTES" "${options[@]}" "$module" "${arguments[@]}" \
     < "$input" 3> "$folder/output" 2> "$folder/errors") || {
@@ -142,10 +154,14 @@ report() {
   case $outcome in
     ok) [ -z "$reason" ] || outcome="failed: it passes, but unsupported.txt has it" ;;
     mismatch:* | timeout:*)
-      if [[ $outcome == timeout:* && $reason != wait:* || -z $reason || $reason == compile:* ]]; then
-        outcome="failed:${outcome#*:}"
+      local expected=${reason%%:*}
+      if [[ $expected == exit=* && $outcome == "mismatch: it exited with ${expected#exit=},"* ||
+            $expected == output && $outcome == "mismatch: its output is different:"* ||
+            $expected == timeout && $outcome == timeout:* ||
+            $expected == wait && $outcome == "mismatch: it exited with 134,"*"this thread waits for one that can't run before it ends" ]]; then
+        outcome="unsupported: $reason ($outcome)"
       else
-        outcome="unsupported: it ${reason#wait: } ($outcome)"
+        outcome="failed:${outcome#*:}"
       fi ;;
   esac
   printf '%s:%s %s\n' "$1" "$2" "$outcome"

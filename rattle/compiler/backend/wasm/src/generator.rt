@@ -106,6 +106,7 @@ pub(crate) fn method_offset(index: u32) -> u32 {
 pub(crate) enum Host {
     MemorySize,
     MemoryGrow,
+    RunThread,
     Number(u32),
     Imported(u32),
 }
@@ -144,6 +145,7 @@ pub(crate) struct Generator<'a> {
     unwritten_statics: Vec<ItemId>,
     /// Where all thread locals are, one after another, and how many bytes they take.
     thread_locals: Option<(u32, u32)>,
+    default_stack: u32,
     /// Where the runtime puts what it learns about the program's arguments, if anything asks.
     pub(crate) inputs: Option<u32>,
     /// The instance that `Hole::Count` calls.
@@ -272,6 +274,7 @@ impl<'a> Generator<'a> {
             static_addresses: HashMap::new(),
             unwritten_statics: Vec::new(),
             thread_locals: None,
+            default_stack: data_start - function::STACK_BOTTOM,
             inputs: None,
             counter: None,
         }
@@ -499,6 +502,12 @@ impl<'a> Generator<'a> {
         }
         if id == declared(MEMORY_GROW) {
             return Ok(Host::MemoryGrow);
+        }
+        if id == declared("default_stack") {
+            return Ok(Host::Number(self.default_stack));
+        }
+        if id == declared("run_thread") {
+            return Ok(Host::RunThread);
         }
         if id == declared(THREAD_LOCALS) {
             return Ok(Host::Number(self.place_thread_locals()?.0));

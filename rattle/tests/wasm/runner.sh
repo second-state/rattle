@@ -47,14 +47,17 @@ program_test(name = "foreign", cc_deps = [])
 program_test(name = "manual", tags = ["manual"], root = "normal.wat")
 BUILD
 cat > tests/wasm/unsupported.txt <<'END'
-cases:known needs a different status
+cases:known exit=1: needs a different status
 cases:rejected compile: deliberate diagnostic
-failures:invalid has a runtime limitation
-failures:unlinked has a runtime limitation
+failures:invalid exit=1: has a runtime limitation
+failures:unlinked exit=1: has a runtime limitation
 failures:unrelated compile: deliberate diagnostic
-failures:unexpected should have failed
-failures:stuck has an unrelated limitation
-failures:slow wait: could wait forever
+failures:unexpected exit=1: should have failed
+failures:stuck exit=1: has an unrelated limitation
+failures:wrong_exit exit=2: different exit status
+failures:wrong_wait wait: different trap
+failures:wrong_output output: wrong status
+failures:slow timeout: could wait forever
 END
 
 echo '(module (func (export "_start")))' > cases/normal.wat
@@ -81,6 +84,7 @@ case $step in
       rejected) echo "error: deliberate diagnostic" >&2; exit 1 ;;
       unrelated) echo "error: unrelated" >&2; exit 1 ;;
       invalid) echo broken > "$output"; exit ;;
+      stack) printf '%s\n' "$@" > stack.args ;;
     esac
     [ "$(printf '%s\n' "$@" | grep -c '/wasi.mir$')" = 1 ]
     for file in "$@"; do
@@ -99,6 +103,18 @@ done
 grep -Fxq '4 ok, 0 failed, 2 unsupported, 2 skipped' report
 "$runner" cases:one cases:limit > report || { cat report; exit 1; }
 grep -Fxq '2 ok, 0 failed, 0 unsupported, 0 skipped' report
+
+mkdir stack
+echo 'program_test(name = "stack", root = "normal.wat", stack_size = 128 << 20)' > stack/BUILD.bazel
+cp cases/normal.wat stack/
+./wasm.sh stack:stack stack.wasm
+grep -A1 -x -- --stack-size stack.args | grep -Fxq 134217728
+./wasm.sh stack:stack stack.wasm --stack-size 4096
+[ "$(grep -c -x -- --stack-size stack.args)" = 1 ]
+grep -A1 -x -- --stack-size stack.args | grep -Fxq 4096
+echo 'program_test(name = "stack", root = "normal.wat", stack_size = 0)' > stack/BUILD.bazel
+./wasm.sh stack:stack stack.wasm
+if grep -Fxq -- --stack-size stack.args; then exit 1; fi
 
 # Inspect the runner's permissions independently of whether this host permits sockets.
 mkdir tests/wasm/sockets ordinary
@@ -138,8 +154,11 @@ program_test(name = "invalid", status = 1, root = "normal.wat")
 program_test(name = "unlinked", status = 1, root = "missing.wat")
 program_test(name = "stuck", status = 124, root = "stuck.wat")
 program_test(name = "slow", root = "normal.wat")
+program_test(name = "wrong_wait", root = "trap.wat")
+program_test(name = "wrong_output", root = "one.wat")
+program_test(name = "wrong_exit", root = "one.wat")
 BUILD
-cp cases/normal.wat failures/
+cp cases/{normal,trap,one}.wat failures/
 sed 's/proc_exit/missing/' cases/one.wat > failures/missing.wat
 echo '(module (func (export "_start") (loop br 0)))' > failures/stuck.wat
 if SECONDS_EACH=3 "$runner" --include-manual failures cases > report; then exit 1; fi
@@ -149,7 +168,8 @@ grep -q '^failures:invalid failed: validation' report
 grep -q '^failures:unlinked failed: WasmEdge could not instantiate' report
 grep -q '^failures:stuck failed: execution timed out' report
 grep -q '^failures:slow failed: compilation timed out' report
-grep -Fxq '5 ok, 6 failed, 2 unsupported, 1 skipped' report
+for bad in wrong_exit wrong_wait wrong_output; do grep -q "^failures:$bad failed:" report; done
+grep -Fxq '5 ok, 9 failed, 2 unsupported, 1 skipped' report
 
 echo 'program_test(name = unknown())' >> failures/BUILD.bazel
 if "$runner" --list cases failures > report 2> errors; then exit 1; fi

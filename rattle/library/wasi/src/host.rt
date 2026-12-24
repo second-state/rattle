@@ -14,6 +14,11 @@ unsafe extern "Rattle" {
     /// Where the thread locals of the whole program are, and how many bytes they take.
     pub safe fn thread_locals() -> usize;
     pub safe fn thread_locals_size() -> usize;
+    /// The module's configured stack size, including alignment.
+    pub(crate) safe fn default_stack() -> usize;
+    /// The entry must take a usize and return nothing. The caller owns the
+    /// aligned, disjoint stack region [bottom, top) until the call returns.
+    pub(crate) fn run_thread(argument: usize, entry: u32, top: u32, bottom: u32);
 
     pub safe fn args_get(pointers: u32, strings: u32) -> u32;
     pub safe fn args_sizes_get(count: u32, size: u32) -> u32;

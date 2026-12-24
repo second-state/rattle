@@ -23,7 +23,8 @@ const STACK_ALIGN: u64 = 16;
 /// The largest frame. A larger one would never fit into a stack.
 const MOST_FRAME_BYTES: u64 = 1 << 30;
 
-const STACK_POINTER: u32 = 0;
+pub(crate) const STACK_POINTER: u32 = 0;
+pub(crate) const STACK_LIMIT: u32 = 1;
 
 /// A part of memory whose address is an `i32` in a local, and an offset from that.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -120,6 +121,7 @@ pub(crate) struct Emitter<'g, 'a> {
     free: Vec<Temporaries>,
     busy: Vec<Temporaries>,
     frame: Frame,
+    pub(crate) makes_calls: bool,
     /// How many of the locals are WebAssembly's parameters.
     parameter_count: usize,
     /// How many of WebAssembly's blocks are open.
@@ -165,6 +167,7 @@ pub(crate) fn compile<'a>(
             size: 0,
             align: STACK_ALIGN,
         },
+        makes_calls: false,
         parameter_count,
         depth: 0,
         targets: Vec::new(),
@@ -637,6 +640,12 @@ impl<'g, 'a> Emitter<'g, 'a> {
     /// Puts the instructions that make the frame before the others.
     fn finish(mut self) -> Result<Compiled, String> {
         let (mut start, mut leave) = (Code::new(), Code::new());
+        // Even a recursive call whose variables all fit in Wasm locals consumes
+        // stack. Charge at least one aligned slot per non-leaf activation.
+        if self.makes_calls && self.frame.base.is_none() {
+            self.frame.base = Some(self.lasting_local(ValType::I32));
+            self.frame.size = STACK_ALIGN;
+        }
         let size = self.frame.size.next_multiple_of(STACK_ALIGN);
         if let Some(base) = self.frame.base
             && size > 0
@@ -648,7 +657,7 @@ impl<'g, 'a> Emitter<'g, 'a> {
                 size + self.frame.align
             };
             start.get_global(STACK_POINTER);
-            start.u32(STACK_BOTTOM);
+            start.get_global(STACK_LIMIT);
             start.op(op::I32_SUB);
             start.u32(needed.min(i32::MAX as u64) as u32);
             start.op(op::I32_LT_U);

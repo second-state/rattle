@@ -17,7 +17,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 # These are instructions or constants supplied by Generator::host.
-BUILTINS = {"memory_size", "memory_grow", "thread_locals", "thread_locals_size"}
+BUILTINS = {"memory_size", "memory_grow", "thread_locals", "thread_locals_size",
+            "default_stack", "run_thread"}
 
 
 def signatures(source):

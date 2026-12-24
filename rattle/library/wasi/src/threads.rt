@@ -3,20 +3,19 @@
 //! Threads, on a host that runs one.
 //!
 //! A thread that is started is only noted. When another has to wait, the first one that was noted runs to its
-//! end, on the stack of the one that waits. This is one of the orders that a program allows. But a thread that
+//! end on its own stack. This is one of the orders that a program allows. But a thread that
 //! waits for one below it on the stack would wait forever, and that ends the program.
 //!
 //! A thread may also wait in a loop that no call tells of, for what another one stores. So enough atomic
 //! operations of the kind that such a loop makes count as waiting.
 
-use core::operations::transmute;
 use crate::clocks::{self, pause};
 use crate::files::{Transfer, transfer};
 use crate::host;
-use crate::memory::{address_of, copy, read, write};
+use crate::memory::{address_of, copy, low, read, write};
 use crate::pages;
 
-/// The threads that haven't run, each with its function and its argument. The first `TAKEN` have.
+/// The queue holds the entry, argument, stack address and size. The first `TAKEN` have run.
 static WAITING: usize = 0;
 static TAKEN: usize = 0;
 static NOTED: usize = 0;
@@ -30,7 +29,7 @@ static RELEASES: usize = 0;
 /// How many of either make a wait.
 const MANY: usize = 1 << 22;
 
-const THREAD_BYTES: usize = 16;
+const THREAD_BYTES: usize = 32;
 
 fn get(word: *const usize) -> usize {
     read(address_of(word))
@@ -42,8 +41,6 @@ fn set(word: *const usize, value: usize) {
 
 /// Gives whether there is room for one more.
 pub fn spawn(entry: usize, argument: usize, stack_size: u64) -> bool {
-    // Threads still share a stack, but a request larger than linear memory can
-    // never succeed. Refuse it before queuing the closure, which the caller keeps.
     if stack_size > pages::MOST as u64 {
         return false;
     }
@@ -65,9 +62,20 @@ pub fn spawn(entry: usize, argument: usize, stack_size: u64) -> bool {
         set(&raw const WAITING, start);
         set(&raw const ROOM, more);
     }
+    // Reserve the stack before taking ownership of the closure. On failure
+    // the caller can still drop it or retry. Wasm frames are 16-byte aligned.
+    let bytes = if stack_size == 0 {
+        host::default_stack()
+    } else {
+        (stack_size as usize + 15) & !15
+    };
+    let stack = pages::map(bytes);
+    if stack == 0 {
+        return false;
+    }
     write(
         get(&raw const WAITING) + THREAD_BYTES * noted,
-        [entry, argument],
+        [entry, argument, stack, bytes],
     );
     set(&raw const NOTED, noted + 1);
     forget_operations();
@@ -109,7 +117,7 @@ pub fn give_way() -> bool {
     if taken == get(&raw const NOTED) {
         return false;
     }
-    let [entry, argument]: [usize; 2] = read(get(&raw const WAITING) + THREAD_BYTES * taken);
+    let [entry, argument, stack, bytes]: [usize; 4] = read(get(&raw const WAITING) + THREAD_BYTES * taken);
     set(&raw const TAKEN, taken + 1);
     if taken + 1 == get(&raw const NOTED) {
         set(&raw const TAKEN, 0);
@@ -125,8 +133,8 @@ pub fn give_way() -> bool {
     copy(kept, own, size);
     pages::clear(own, size);
     forget_operations();
-    let run: unsafe fn(usize) = unsafe { transmute(entry) };
-    unsafe { run(argument) };
+    unsafe { host::run_thread(argument, low(entry), low(stack + bytes), low(stack)) };
+    pages::unmap(stack, bytes);
     copy(own, kept, size);
     pages::unmap(kept, size);
     forget_operations();

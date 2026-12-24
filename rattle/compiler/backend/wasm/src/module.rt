@@ -43,7 +43,7 @@ pub(crate) struct Module {
     pub(crate) segments: Vec<Segment>,
     /// In pages of 64 KiB.
     pub(crate) least_memory: u32,
-    /// The first value of the only global.
+    /// The initial stack pointer of the main thread.
     pub(crate) stack_pointer: u32,
     /// The function that the host calls.
     pub(crate) start: u32,
@@ -172,8 +172,11 @@ impl Module {
     }
 
     fn globals(&self) -> Vec<u8> {
-        let mut out = vec![1, ValType::I32.byte(), 1];
+        // STACK_POINTER and STACK_LIMIT, both mutable for nested thread calls.
+        let mut out = vec![2, ValType::I32.byte(), 1];
         write_address(&mut out, self.stack_pointer);
+        out.extend_from_slice(&[ValType::I32.byte(), 1]);
+        write_address(&mut out, crate::function::STACK_BOTTOM);
         out
     }
 

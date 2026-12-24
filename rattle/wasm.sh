@@ -141,14 +141,22 @@ setup() {
 
 # program LABEL OUTPUT OPTION..: the crates that setup hasn't built go to a folder of their own.
 program() {
-  local label labels stems=()
+  local label labels size stems=() stack=()
   read_crates "$1"
+  # Zero is Bazel's sentinel for the compiler default. The command line wins.
+  size=$(attribute "${labels[-1]}" stack_size)
+  if [ -n "$size" ] && [ "$size" != 0 ]; then
+    stack=(--stack-size "$size")
+    for label in "${@:3}"; do
+      if [ "$label" = --stack-size ]; then stack=(); break; fi
+    done
+  fi
   compile_crates "$compiler" "$scratch" mir "${labels[@]}"
   for label in "${labels[@]}"; do
     [ "$label" = library/wasi:wasi ] || stems+=("$(stem_of "$label" "$scratch").mir")
   done
   stems+=("$libraries/wasi.mir")
-  write_module "$(name_of "${labels[-1]}")" "$2" "${@:3}" "${stems[@]}"
+  write_module "$(name_of "${labels[-1]}")" "$2" "${stack[@]}" "${@:3}" "${stems[@]}"
 }
 
 # source_file SOURCE OUTPUT OPTION..
