@@ -1,0 +1,49 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Project the raw Preview 1 reply into the Linux vocabulary. The code
+-- drops errno and never loads the count slot. Only the trace uses them.
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌<◌, ◌≤◌
+from RattleIntegers.Integer use negsuc, pos
+from RattleWasmWrite use Reply, failed, moved, result, valid
+from native.Bool use ltb
+from native.List use get_or
+from std.Bool use Bool, and-eq-true_iff, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- Linux numbers for errors 1 to 76 in library/wasi/src/errors.rt,
+-- with the ENOTCAPABLE override from files.rt. Unknown codes use EINVAL.
+abbrev errors : List ℕ
+errors = [ 7, 13, 98, 99, 97, 11, 114, 9, 74, 16, 125, 10, 103, 111, 104, 35, 89, 33, 122, 17, 14,
+    27, 113, 43, 84, 115, 4, 22, 5, 106, 21, 40, 24, 31, 90, 72, 36, 100, 102, 101, 23, 105, 19, 2,
+    8, 37, 67, 12, 42, 92, 28, 38, 107, 20, 39, 131, 88, 95, 25, 6, 75, 130, 1, 32, 71, 93, 91, 34,
+    30, 29, 3, 116, 110, 26, 18, 9 ]
+
+abbrev pub translate : (errno written : ℕ) → Reply
+translate zero written = moved written
+translate (suc e) _ = failed (get_or errors e 22 - 1)
+
+abbrev pub permits : (size errno written : ℕ) → Type 0
+permits size zero written = written ≤ size
+permits _ (suc _) _ = Unit
+
+abbrev bounded : List ℕ → Bool
+bounded [] = true
+bounded (x ∷ xs) = ltb x 4096 && bounded xs
+
+small : (xs : List ℕ) (i : ℕ) → bounded xs ≡ true → get_or xs i 22 - 1 < 4095
+small [] i _ = omega
+small (x ∷ xs) zero ok =
+    let bound = ((and-eq-true_iff (ltb x 4096) (bounded xs)).0 ok).0 in grind_qf
+small (x ∷ xs) (suc i) ok = small xs i ((and-eq-true_iff (ltb x 4096) (bounded xs)).0 ok).1
+
+pub translated :
+    (size errno written : ℕ) → permits size errno written → valid size (translate errno written)
+translated size zero written ok = ok
+translated size (suc e) written _ = small errors e refl
+
+success : (n : ℕ) → result (translate 0 n) ≡ pos n
+success n = refl
+
+denied : (n : ℕ) → result (translate 76 n) ≡ negsuc 8
+denied n = refl

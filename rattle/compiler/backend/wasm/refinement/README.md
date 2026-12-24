@@ -2,9 +2,27 @@
 
 **Goal.** Given a verified MIR program and the exact module bytes produced from it, show that every execution allowed by the Wasm and host models has an observable behavior allowed by MIR. State the resource and progress assumptions explicitly. The native backend's [`IsBuiltFrom`](../../codegen/specs/Program.antt) and [behavior relation](../../refinement/behavior/src/Behavior.antt) are the starting points.
 
-## Check a constant return
+## Check Hello World
 
-Use a source checkout with an initialized WebAssembly compiler and AnTT. Run the following from `rattle/`. Set `ANTT` to an alternate checker path if needed. The default is `build/cargo/release/antt`.
+Use a source checkout with an [initialized WebAssembly compiler](../README.md) and AnTT. Run the following from `rattle/`. Set `ANTT` to an alternate checker path if needed. The default is `build/cargo/release/antt`.
+
+```sh
+./wasm.sh verify-mir examples/verified_hello.rt build/verified_hello.wasm
+./wasm.sh recheck-mir examples/verified_hello.rt build/verified_hello.wasm
+wasmedge build/verified_hello.wasm
+```
+
+[This program](../../../../examples/verified_hello.rt) requests one write of the 14 bytes `Hello, World!\n` to stdout, ignores the result and returns 0. With a full write these are exactly the bytes you will see. A short write, zero progress or an error also leads to exit 0. The claim assumes the call returns.
+
+The [specialized lowering](../src/literal_write.rt) accepts this exact MIR shape with an immutable byte literal of length 1 through 64. It compares all five reachable functions, including the slice helpers and `start_for`, and checks the slice layout and static. It replaces that closed sequence with a straight-line `_start` importing only `wasi_snapshot_preview1.fd_write`. No guest frame is needed. The usual [`write_all` example](../../../../tests/programs/hello) and the [five demos](../../../../examples/WASM.md) are outside this fragment.
+
+The kernel checks [`Refines`](hello/src/Verify.antt) for each file. The proof has three parts.
+
+1. [Wasm.antt](hello/src/Wasm.antt) encodes the complete module and evaluates the same instructions. The call consumes the four operands from the stack. The evaluator reads the pointer and length from the active data segment, checks the vector, count slot, payload and page bounds, and obtains the requested bytes from memory.
+2. [Host.antt](hello/src/Host.antt) projects the WASI errno and count into a Linux reply. On success the count must be at most the length requested. On failure the count slot is irrelevant. The projection maps missing rights to `EBADF`. The module drops the errno and never reads the count.
+3. [Program.antt](hello/src/Program.antt) reifies the matching MIR. [Calls.antt](hello/src/Calls.antt) and [Machine.antt](hello/src/Machine.antt) follow the real MIR denotation through the static lookup, helper calls, Linux write and return. [Behavior.antt](hello/src/Behavior.antt) exhibits a fair run explaining the terminal request, reply and exit status under `RattleBehavior.Allows`.
+
+## Check a constant return
 
 ```sh
 ./wasm.sh verify-mir tests/prover/claims/total:total build/total.wasm
@@ -12,9 +30,13 @@ Use a source checkout with an initialized WebAssembly compiler and AnTT. Run the
 wasmedge build/total.wasm  # exits with status 3
 ```
 
-Both commands accept a source file or a target, with an optional `--stack-size BYTES`. The first writes the checked bytes and `build/total.wasm.proof.json` only after a fresh AnTT verdict. The second rebuilds the MIR, checks the bytes **on disk** against a newly generated theorem, then compares the module and report with the rebuild. Use the same options. The checker never executes a proof from the report. Treat a missing or mismatched report as a failed recheck. The SHA-256 values identify the inputs and module for auditing.
+This case accepts an exact MIR entry returning any constant `u8`. It needs enough engine resources for the three functions and at least 16 bytes of guest stack after rounding.
 
-The scope is a single thread, no foreign code, no input, no heap and one exact form of MIR returning a constant `u8`. A successful instantiation, enough engine resources for the three functions and at least 16 bytes of guest stack after rounding are required. The driver caps crate names at 128 UTF-8 bytes and modules at 512 bytes. Other MIR, including [Hello World](../../../../tests/programs/hello), is rejected. Ordinary `./wasm.sh INPUT OUTPUT` and the prebuilt SDK still skip verification.
+## Build and recheck
+
+Both commands accept a source file or a target, with an optional `--stack-size BYTES`. The first writes the checked bytes and an adjacent `.proof.json` only after a fresh AnTT verdict. The second rebuilds the MIR, checks the bytes **on disk** against a newly generated theorem, then compares the module and report with the rebuild. Use the same options. The checker never executes a proof from the report. Treat a missing or mismatched report as a failed recheck. The SHA-256 values identify the inputs and module for auditing.
+
+Both fragments use a single thread with no foreign code, input or heap. The driver requires a nonzero stack and caps crate names at 128 UTF-8 bytes and modules at 512 bytes. It rejects other MIR. Ordinary `./wasm.sh INPUT OUTPUT` and the prebuilt SDK still skip verification.
 
 ## First milestone
 
@@ -28,12 +50,13 @@ The scope is a single thread, no foreign code, no input, no heap and one exact f
 
 The [existing trusted base](../../../../docs/THREAT_MODEL.md#what-is-trusted) applies. In particular, trust the frontend and the [MIR projection](../src/lib.rt) to identify the unique entry, check every local and statement, and discard only unreachable items. The [compiler](../../../cli/wasm/src/main.rt) reads the same MIR units for that projection and candidate generation. The [proof driver](../../../cli/wasm/verify.py) supplies the numeric constants, bytes and stack bounds to AnTT. The internal bootstrap link step uses `--unproved` to produce a private candidate. Its output alone carries no guarantee.
 
-Assume the binary grammar and instruction model for this fragment agree with WebAssembly, WasmEdge implements them faithfully, `wasi_snapshot_preview1.proc_exit` terminates with the supplied status and a normal return from `_start` counts as success. The generated code for the reachable part of [`library/wasi`](../../../../library/wasi) is included in the byte and execution checks. The rest of the runtime remains a proof obligation. Engine correctness, including interpreter, JIT and AOT correctness, belongs to phase two.
+Assume successful instantiation, sufficient engine resources, agreement of the binary grammar and instruction model with WebAssembly, and faithful execution by WasmEdge. A normal return from `_start` counts as success. The constant path includes the generated exit code from [`library/wasi`](../../../../library/wasi) and assumes `proc_exit` terminates with the supplied status. The specialized write path assumes the host honors the buffer and reply contract above. Its error table defines how to observe replies. Proving the general runtime implements that projection remains open. Engine correctness, including interpreter, JIT and AOT correctness, belongs to phase two.
 
 ## Extending coverage
 
 - [x] [Check the single-buffer write contract](write/src/Lib.antt) against the Linux syscall table used by MIR. Given a nonempty buffer with representable fields and matching memory, the model preserves the requested length. It admits partial writes, zero progress and translated Linux errors, including the mapping of missing rights to `EBADF`. A successful count larger than the request is rejected.
-- [ ] Connect the emitted `fd_write` path to that contract. Prove the bytes in memory, the iovec and count slot, error translation, and the request/reply trace of a concrete MIR program. A successful write can be short. The contract alone does not verify a Hello World module.
+- [x] Connect the specialized `fd_write` module to the MIR trace for [Hello World](#check-hello-world). [hello.py](../../../../tests/wasm/hello.py) checks real modules, compares the ordinary build in all three modes, exercises the two length limits and rejects altered inputs, files and reports.
+- [ ] Cover the general [WASI write implementation](../../../../library/wasi/src/files.rt), including how callers use the count and handle errors. Extend the proof to `write_all` with retries and explicit progress assumptions.
 - [ ] Prove scalar operations, calls, control flow, memory bounds and the representation of MIR's 64-bit pointers in Wasm32 linear memory.
 - [ ] Define how traps, resource refusals, divergence and scheduling relate to MIR. Restrict claims to supported programs until the serial scheduler can justify the required progress properties.
 
@@ -42,7 +65,8 @@ Assume the binary grammar and instruction model for this fragment agree with Web
 ```sh
 python3 -B tests/wasm/proofs.py
 python3 -B tests/wasm/certificates.py
+python3 -B tests/wasm/hello.py
 python3 -B tests/wasm/finish.py
 ```
 
-The Bazel target for the theory is `//compiler/backend/wasm/refinement:refinement_test`. The [workflow](../../../../../.github/workflows/wasmedge.yml) builds AnTT from source. Integration requires the proof job and checks each module with that checker. The [local suite](../../../../tests/wasm/check.sh) runs the proof checks when AnTT is installed or `ANTT` is set. Both verification commands always require AnTT.
+The Bazel targets under `//compiler/backend/wasm/refinement` are `:refinement_test`, `/write:write_test` and `/hello:hello_test`. The [workflow](../../../../../.github/workflows/wasmedge.yml) builds AnTT from source. Integration requires the proof job and checks each module with that checker. It saves the sample module and its report as the `verified-hello` artifact. The [local suite](../../../../tests/wasm/check.sh) runs the proof checks when AnTT is installed or `ANTT` is set. Both verification commands always require AnTT.

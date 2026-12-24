@@ -1,0 +1,139 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from Prim.Native.Nat use ◌+◌
+from RattleDenotation.Denotation use context_of, run_function
+from RattleDenotation.Operations use
+    Call, Invocation, Op, call, for_frame, for_tables, on_memory, on_world, plain, reserve,
+    system_call
+from RattleDenotation.Program use enter
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.MemoryOp use find_static
+from RattleLanguage.Syntax use Function, Ty, i64, raw_pointer, u32, u64, u8
+from RattleLanguage.Types use Concrete, instance_of, scalar, to_args
+from RattleLanguage.Value use Pointer, Value, aggregate, fits, int, ptr, to_values
+from RattleMachine.Thread use Caller, Computation
+from RattleMemory.Memory use pointer_into
+from RattleTrees.Node use Node, fault, op, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use pure-bind, root-bind, root-node
+from RattleTrees.Tree use node, pure, root
+from RattleWasmHello.Program use count, hello, linux_write, main, program, top
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+abbrev pub Top : Type 0
+Top = Node (Op ⊕ Call) Value Computation
+
+abbrev pub address : Pointer
+address = pointer_into 0 (top + 16)
+
+abbrev pub result : ℤ → Value
+result z = int i64 z
+
+abbrev pub success : Value
+success = int u8 (pos 0)
+
+abbrev types : List Concrete
+types = [ scalar (Ty.int u8) ]
+
+abbrev slice : Value
+slice = aggregate (instance_of 0 (to_args types)) 0 (to_values [ ptr address, int u64 (pos count) ])
+
+abbrev pub values : List Value
+values = [ int u32 (pos 1), ptr address, int u64 (pos count) ]
+
+abbrev pub writing : Invocation
+writing =
+    call (record { id = 1; generic_args = [] }) [ int u32 (pos 1), slice ] (scalar (Ty.int i64))
+
+abbrev pub pointer : Invocation
+pointer = call (record { id = 2; generic_args = types }) [ slice ] (scalar raw_pointer)
+
+abbrev pub size : Invocation
+size = call (record { id = 3; generic_args = types }) [ slice ] (scalar (Ty.int u64))
+
+abbrev pub start : Invocation
+start =
+    call (record { id = 4; generic_args = [] }) [ ptr address, int u64 (pos count) ]
+      (scalar raw_pointer)
+
+abbrev pub prologue : Computation → Computation
+prologue tree =
+    node (op (inl (reserve for_frame)) λ _. node (op (inl (reserve for_tables)) λ _. tree))
+
+abbrev pub body : Function → Invocation → Computation
+body f (call callee args _) = elim (context_of program.declarations f callee.generic_args) [
+  | some ctx ↦ run_function ctx f args
+  | none ↦ node fault
+]
+
+abbrev after_find : Top → Pointer → Computation
+after_find (op (inl (on_world (plain (find_static _)))) k) = k
+after_find _ = λ _. node fault
+
+abbrev after_call : Top → Caller
+after_call (op (inr _) k) = k
+after_call _ = λ _. node fault
+
+abbrev pub lookup : Pointer → Computation
+lookup = after_find (root (body hello main))
+
+abbrev pub end_main : Caller
+end_main = after_call (root (lookup address))
+
+pub entry : enter program main ≡ prologue (body hello main)
+entry = simp pure-bind
+
+pub finds : root (body hello main) ≡ op (inl (on_memory (find_static 0))) lookup
+finds = simp (pure-bind, root-bind, root-node)
+
+pub writes : root (lookup address) ≡ op (inr writing) end_main
+writes = simp (pure-bind, root-bind, root-node)
+
+pub pointer_is : enter program pointer ≡ prologue (pure (ptr address))
+pointer_is = simp pure-bind
+
+pub length_is : enter program size ≡ prologue (pure (int u64 (pos count)))
+length_is = simp pure-bind
+
+pub starts_at : enter program start ≡ prologue (pure (ptr address))
+starts_at = simp pure-bind
+
+abbrev after_syscall : Top → ℤ → Computation
+after_syscall (op (inl (system_call _ _)) k) = k
+after_syscall _ = λ _. node fault
+
+abbrev pub got_pointer : Caller
+got_pointer = after_call (root (body linux_write writing))
+
+abbrev pub got_length : Caller
+got_length = after_call (root (got_pointer (ptr address)))
+
+abbrev pub got_start : Caller
+got_start = after_call (root (got_length (int u64 (pos count))))
+
+abbrev pub got_reply : ℤ → Computation
+got_reply = after_syscall (root (got_start (ptr address)))
+
+pub writer : enter program writing ≡ prologue (body linux_write writing)
+writer = simp pure-bind
+
+pub asks_pointer : root (body linux_write writing) ≡ op (inr pointer) got_pointer
+asks_pointer = simp (pure-bind, root-bind, root-node)
+
+pub asks_length : root (got_pointer (ptr address)) ≡ op (inr size) got_length
+asks_length = simp (pure-bind, root-bind, root-node)
+
+pub asks_start : root (got_length (int u64 (pos count))) ≡ op (inr start) got_start
+asks_start = simp (pure-bind, root-bind, root-node)
+
+pub asks_write : root (got_start (ptr address)) ≡ op (inl (system_call "write" values)) got_reply
+asks_write = simp (pure-bind, root-bind, root-node)
+
+pub gives_count : (z : ℤ) → fits i64 z ≡ true → root (got_reply z) ≡ ret (result z)
+gives_count z bound = simp (pure-bind, root-bind, root-node, bound)
+
+pub returns_zero : (z : ℤ) → fits i64 z ≡ true → root (end_main (result z)) ≡ ret success
+returns_zero z bound = simp (pure-bind, root-bind, root-node, bound)

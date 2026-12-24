@@ -1,0 +1,143 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The closed MIR slice. Number functions in order of first call, and
+-- give the only type and static number 0 in their respective namespaces.
+from Prim.Native.Nat use ℕ, ◌+◌
+from RattleBehavior.Behavior use Source
+from RattleDenotation.Operations use Invocation, call
+from RattleDenotation.Program use Program, no_foreign_code
+from RattleLanguage.Syntax use
+    Body, Constants, Function, Intrinsic, Statement, Static, Term, Ty, TypeDefinition, address_of,
+    aggregate_constant, array, array_term, assign, binary, bool, cond, const_term, const_value,
+    constant, construct, copy, default_repr, deref, eq, extract, function, generic, intrinsic,
+    isize, known, named_term, next_constant, no_constants, non_null, operand, raw_pointer, return,
+    scalar_constant, skip, static_pointer, type_term, u32, u8, unit, usize, with_addr, ◌⨾◌
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use scalar
+from RattleLinux.SystemCalls use linux_calls
+from RattleWasmHello.Input use stack, text
+from native.List use get_elem?, length
+from std.Bool use false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none
+
+abbrev pub count : ℕ
+count = length text
+
+abbrev pub top : ℕ
+top = 1024 + stack
+
+abbrev bytes : List ℕ → Constants
+bytes [] = no_constants
+bytes (x ∷ xs) = next_constant (scalar_constant (Ty.int u8) x) (bytes xs)
+
+abbrev literal : Static
+literal = record {
+  id = 0;
+  terms = [ type_term (array (Ty.int u8) count) ];
+  type = generic 0;
+  initial = aggregate_constant (generic 0) 0 (bytes text);
+  writable = false;
+}
+
+abbrev slice : TypeDefinition
+slice = record {
+  generics = record { parameter_count = 1; terms = [ type_term non_null ] };
+  variants = [ [ non_null, usize ] ];
+  repr = default_repr;
+  hides_niche = false;
+}
+
+abbrev function_of : ℕ → List Term → List Ty → Ty → List Ty → Body → Function
+function_of count terms params result locals body = record {
+  generics = record { parameter_count = count; terms = terms };
+  parameters = params;
+  result = result;
+  variables =
+      locals ++ [ non_null, non_null, usize, Ty.int u32, unit, raw_pointer, non_null, non_null ];
+  body = body;
+}
+
+abbrev slice_terms : List Term
+slice_terms = [ type_term (Ty.int u8), named_term 0 [ 0 ] ]
+
+abbrev pub hello : Function
+hello =
+    function_of 0 (slice_terms ++ [ const_term count, array_term 0 2 ]) [] (Ty.int u8)
+      [ Ty.int u8, isize, generic 1, non_null, non_null, non_null ]
+      (assign 5 (static_pointer 0)
+        ⨾ assign 4 (address_of (deref (copy 5) (generic 3)))
+        ⨾ assign 3 (address_of (deref (copy 4) (generic 3)))
+        ⨾ assign 8 (const_value 2)
+        ⨾ assign 2 (construct (generic 1) 0 [ copy 3, copy 8 ])
+        ⨾ Statement.call 1 (function 1 []) [ constant (Ty.int u32) 1, copy 2 ]
+        ⨾ assign 0 (operand (constant (Ty.int u8) 0))
+        ⨾ return (copy 0)
+        ⨾ skip)
+
+abbrev pub linux_write : Function
+linux_write =
+    function_of 0 slice_terms [ Ty.int u32, generic 1 ] isize
+      [ isize, raw_pointer, usize, raw_pointer, raw_pointer ]
+      (Statement.call 3 (function 2 [ known 0 ]) [ copy 1 ]
+        ⨾ Statement.call 4 (function 3 [ known 0 ]) [ copy 1 ]
+        ⨾ Statement.call 6 (function 4 []) [ copy 3, copy 4 ]
+        ⨾ assign 5 (operand (copy 6))
+        ⨾ assign 2 (intrinsic (Intrinsic.system_call "write") [ copy 0, copy 5, copy 4 ])
+        ⨾ return (copy 2)
+        ⨾ skip)
+
+abbrev as_ptr : Function
+as_ptr =
+    function_of 1 [ named_term 0 [ 0 ], type_term non_null, type_term raw_pointer ] [ generic 1 ]
+      raw_pointer [ raw_pointer, non_null ]
+      (assign 2 (extract (copy 0) 0 0) ⨾ assign 1 (operand (copy 2)) ⨾ return (copy 1) ⨾ skip)
+
+abbrev len : Function
+len =
+    function_of 1 [ named_term 0 [ 0 ] ] [ generic 1 ] usize [ usize ]
+      (assign 1 (extract (copy 0) 0 1) ⨾ return (copy 1) ⨾ skip)
+
+abbrev start_for : Function
+start_for =
+    function_of 0 [ type_term (Ty.int u8) ] [ raw_pointer, usize ] raw_pointer
+      [ raw_pointer, bool, raw_pointer ]
+      (assign 3 (binary eq usize (copy 1) (constant usize 0))
+        ⨾ cond (copy 3)
+            (assign 4 (intrinsic with_addr [ copy 0, constant usize 1 ]) ⨾ return (copy 4) ⨾ skip)
+            skip
+        ⨾ assign 2 (operand (copy 0))
+        ⨾ return (copy 2)
+        ⨾ skip)
+
+abbrev pub main : Invocation
+main = call (record { id = 0; generic_args = [] }) [] (scalar (Ty.int u8))
+
+abbrev pub program : Program
+program = record {
+  declarations = record {
+    target = x86_64;
+    limits = record { max_type_depth = 128 };
+    types = get_elem? [ slice ];
+    impls = λ _. none;
+    thread_locals = λ _. none;
+    any_trait = 0;
+  };
+  functions = get_elem? [ hello, linux_write, as_ptr, len, start_for ];
+  statics = [ literal ];
+  system_calls = linux_calls;
+  foreign = no_foreign_code;
+}
+
+abbrev pub source : Source
+source = record {
+  program = program;
+  main = main;
+  config = record {
+    stack_size = stack;
+    thread_overhead = 0;
+    table_space = 0;
+    uses_avx512 = false;
+    inputs = none;
+  };
+}

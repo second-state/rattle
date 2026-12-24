@@ -1,0 +1,205 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Witness a run in the actual MIR machine, including the static load and
+-- the Linux request and reply. The result of write is deliberately ignored.
+from Prim.Native.Nat use ◌+◌
+from RattleDenotation.Operations use
+    Invocation, await_reply, for_frame, for_tables, on_world, plain, reserve
+from RattleDenotation.Platform use Event, OpenCall, replied, requested
+from RattleDenotation.Program use enter
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.MemoryOp use find_static
+from RattleLanguage.Syntax use u64
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use Value, int, ptr
+from RattleMachine.History use History, empty_history
+from RattleMachine.Machine use
+    Starts, State, Steps, calls_platform, first_step, halted, halts, moves, no_steps, performs,
+    returned, running, schedules
+from RattleMachine.Statics use Placement, initial_memory
+from RattleMachine.Thread use
+    Caller, Computation, Thread, ThreadStep, at_node, calls, new_thread, reserves, returns
+from RattleMachine.World use World, perform, start_call
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use Result, done
+from RattleTrees.Node use op, ret
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use node, pure, root
+from RattleWasmHello.Calls use
+    Top, address, asks_length, asks_pointer, asks_start, asks_write, body, end_main, entry, finds,
+    gives_count, got_length, got_pointer, got_reply, got_start, length_is, lookup, pointer,
+    pointer_is, prologue, result, returns_zero, size, start, starts_at, success, values, writer,
+    writes, writing
+from RattleWasmHello.Input use text
+from RattleWasmHello.Program use count, hello, linux_write, main, program, top as stack_top
+use RattleWasmWrite as Wasi
+from RattleWasmWrite use Reply, is_linux_write, reply_allowed, request, valid, write
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev placement : Placement x86_64
+placement = record {
+  of_static = λ _. stack_top + 16;
+  of_nans = λ _. 0;
+  of_function = λ _ _. (0, omega);
+  of_table = λ _ _. (0, omega);
+}
+
+abbrev contents : Result Memory → Memory
+contents (done memory) = memory
+contents _ = []
+
+abbrev before : World
+before = record {
+  memory = contents (initial_memory program placement);
+  history = empty_history;
+  sleepers = [];
+  trace = [];
+}
+
+abbrev pub first : State
+first = running [ new_thread main ] before
+
+pub starts : Starts program main first
+starts = (placement, refl)
+
+abbrev opened : OpenCall
+opened = record { row = write; request = request 1 text; filled = [] }
+
+abbrev asks : List Event
+asks = [ requested 0 opened.request ]
+
+abbrev access_log : Result (OpenCall × World) → History
+access_log (done (_, w)) = w.history
+access_log _ = empty_history
+
+abbrev sent : World
+sent = record before {
+  trace = asks;
+  history = access_log (start_call x86_64 0 (some write) "write" values (λ _. 0) before);
+}
+
+pub sends_literal :
+    start_call x86_64 0 (program.system_calls "write") "write" values (λ _. 0) before
+    ≡ done (opened, sent)
+sends_literal = rw is_linux_write refl
+
+abbrev pub trace : ℤ → List Event
+trace z = [ requested 0 opened.request,
+    replied 0 (record { request = opened.request; received = []; result = z }) ]
+
+abbrev after : ℤ → World
+after z = record sent { trace = trace z }
+
+replies : (answer : Reply)
+    → valid count answer
+    → perform x86_64 0 (await_reply opened) ([], Wasi.result answer) sent
+      ≡ done (Wasi.result answer, after (Wasi.result answer))
+replies answer ok =
+    let proof = reply_allowed asks 1 text answer omega ok in rw (proof.0, proof.1) refl
+
+abbrev at : Top → List Caller → State
+at here stack = running [ at_node here stack ] before
+
+abbrev calling : Invocation → Caller → List Caller → State
+calling who k = at (op (inr who) k)
+
+go : {a b : Thread} {end : State}
+    → ThreadStep program a b
+    → Steps program (running [ b ] before) end
+    → Steps program (running [ a ] before) end
+go {a} step rest = first_step (schedules _ _ 0 a refl refl (moves step)) rest
+
+arrives : {a : Thread} {tree : Computation} (top : Top) (stack : List Caller)
+    → root tree ≡ top
+    → ThreadStep program a (at_node (root tree) stack)
+    → ThreadStep program a (at_node top stack)
+arrives {a} top stack equal = subst (λ own. ThreadStep program a (at_node own stack)) equal
+
+-- Every function in the slice has both a frame and a table reservation.
+entering :
+    {end : State} (who : Invocation) (k : Caller) (stack : List Caller) (tree : Computation)
+    (top : Top)
+    → enter program who ≡ prologue tree
+    → root tree ≡ top
+    → Steps program (at top (k ∷ stack)) end
+    → Steps program (calling who k stack) end
+entering who k stack tree top same begins rest =
+    let tables : Top = op (inl (reserve for_tables)) λ _. tree in
+    let frame : Top = op (inl (reserve for_frame)) λ _. node tables in
+    go
+      (arrives {tree = enter program who} frame (k ∷ stack) (ap root same ∙ root-node frame)
+        (calls who k stack))
+      (go
+        (arrives {tree = node tables} tables (k ∷ stack) (root-node tables)
+          (reserves for_frame (λ _. node tables) (k ∷ stack)))
+        (go
+          (arrives {tree = tree} top (k ∷ stack) begins
+            (reserves for_tables (λ _. tree) (k ∷ stack)))
+          rest))
+
+helper :
+    {end : State} (who : Invocation) (k : Caller) (stack : List Caller) (value : Value) (next : Top)
+    → enter program who ≡ prologue (pure value)
+    → root (k value) ≡ next
+    → Steps program (at next stack) end
+    → Steps program (calling who k stack) end
+helper who k stack value next same resumes rest =
+    entering who k stack (pure value) (ret value) same (root-node _)
+      (go (arrives {tree = k value} next stack resumes (returns value k stack)) rest)
+
+abbrev waiting : List Caller
+waiting = [ end_main, pure ]
+
+abbrev waiting_for_host : State
+waiting_for_host =
+    running [ at_node (op (inl (on_world (await_reply opened))) got_reply) waiting ] sent
+
+pub prefix : Steps program first waiting_for_host
+prefix = entering main pure [] (body hello main) _ entry finds (
+    first_step
+      (schedules _ _ 0 _ refl refl
+        (performs (plain (find_static 0)) lookup [ pure ] tt address before refl))
+      (subst (λ top. Steps program (at top [ pure ]) waiting_for_host) (sym writes)
+        (entering writing end_main [ pure ] (body linux_write writing) _ writer asks_pointer (
+          helper pointer got_pointer waiting (ptr address) _ pointer_is asks_length (
+            helper size got_length waiting (int u64 (pos count)) _ length_is asks_start (
+              helper start got_start waiting (ptr address) _ starts_at asks_write (
+                first_step
+                  (schedules _ _ 0 _ refl refl (
+                    calls_platform "write" values got_reply waiting (λ _. 0) opened sent
+                      sends_literal))
+                  (no_steps _))))))))
+
+leave : {end : State} (z : ℤ) (value : Value) (k : Caller) (stack : List Caller) (next : Top)
+    → root (k value) ≡ next
+    → Steps program (running [ at_node next stack ] (after z)) end
+    → Steps program (running [ at_node (ret value) (k ∷ stack) ] (after z)) end
+leave z value k stack next resumes rest =
+    first_step
+      (schedules _ _ 0 _ refl refl
+        (moves (arrives {tree = k value} next stack resumes (returns value k stack))))
+      rest
+
+abbrev pub last : ℤ → State
+last z = halted (returned success) (trace z)
+
+pub suffix : (answer : Reply)
+    → valid count answer
+    → Steps program waiting_for_host (last (Wasi.result answer))
+suffix answer ok =
+    let z = Wasi.result answer in
+    let bound = (reply_allowed asks 1 text answer omega ok).0 in
+    first_step
+      (schedules _ _ 0 _ refl refl
+        (performs (await_reply opened) got_reply waiting ([], z) z (after z) (replies answer ok)))
+      (subst (λ top. Steps program (running [ at_node top waiting ] (after z)) (last z))
+        (sym (gives_count z bound))
+        (leave z (result z) end_main [ pure ] (ret success) (returns_zero z bound) (
+          leave z success pure [] (ret success) (root-node _) (
+            first_step
+              (schedules _ _ 0 _ refl refl
+                (halts (at_node (ret success) []) (returned success) refl))
+              (no_steps _)))))

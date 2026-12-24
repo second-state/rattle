@@ -1,0 +1,89 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Extend the finite MIR execution by pausing after termination. No
+-- thread can be starved there and no further write can be passed over.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from RattleBehavior.Behavior use Allows, Behavior, Explains, exited, has_returned
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Options use all
+from RattleMachine.Fairness use Run, access_count, in_calls, is_runnable, missed_writes
+from RattleMachine.History use Message
+from RattleMachine.Machine use State, Step, Steps, first_step, no_steps, pauses
+from RattleWasmHello.Machine use first, last, prefix, starts, suffix, trace
+from RattleWasmHello.Program use count, program, source
+from RattleWasmWrite use Reply, result, valid
+from native.Bool use leb
+from std.Bool use false, false≢true
+from std.List use []
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub terminal : ℤ → Behavior
+terminal z _ = record {
+  status = exited 0;
+  trace = trace z;
+  ledger = record { asked = λ _. 0; refused_maps = λ _. 0; refused_threads = 0 };
+}
+
+join : {a b c : State} → Steps program a b → Steps program b c → Steps program a c
+join (no_steps _) rest = rest
+join (first_step first more) rest = first_step first (join more rest)
+
+abbrev at : {a b : State} → Steps program a b → ℕ → State
+at {a} steps zero = a
+at (no_steps end) (suc _) = end
+at (first_step _ more) (suc n) = at more n
+
+abbrev move :
+    {a b : State} (steps : Steps program a b) (n : ℕ) → Step program (at steps n) (at steps (suc n))
+move (no_steps end) zero = pauses end
+move (no_steps end) (suc _) = pauses end
+move (first_step first _) zero = first
+move (first_step _ more) (suc n) = move more n
+
+abbrev depth : {a b : State} → Steps program a b → ℕ
+depth (no_steps _) = 0
+depth (first_step _ more) = suc (depth more)
+
+settled : {a b : State} (steps : Steps program a b) (n : ℕ)
+    → depth steps ≤ n
+    → (at steps n ≡ b) × (missed_writes (move steps n) ≡ [])
+settled (no_steps _) zero _ = (refl, refl)
+settled (no_steps _) (suc _) _ = (refl, refl)
+settled (first_step _ more) zero impossible = absurd omega
+settled (first_step _ more) (suc n) later = settled more n omega
+
+mod _ (z : ℤ) (steps : Steps program first (last z)) where
+  abbrev run : Run program
+  run = record { state = at steps; step = move steps }
+
+  abbrev clock : ℕ → ℕ
+  clock n = depth steps + n
+
+  explains : (n : ℕ) → Explains source run (clock n) (terminal z n)
+  explains n = rw (settled steps (clock n) omega).0 (has_returned, tt, λ _. omega, λ _. omega)
+
+  finished : Allows source (λ _ _. false) (terminal z)
+  finished = ∣ record {
+    run = run;
+    starts = starts;
+    is_fair = record {
+      to_threads = λ id now. (clock now, omega,
+          λ never. absurd (false≢true (
+              sym (
+                ap (λ state. is_runnable (in_calls λ _ _. false) state id)
+                  (settled steps (clock now) omega).0)
+              ∙ never)));
+      to_writes = λ now. (depth steps,
+          λ time late.
+            ap (all λ (write : Message). leb (access_count (run.state now)) write.access)
+              (settled steps time late).1);
+    };
+    clock = clock;
+    never_goes_back = λ time. omega;
+    never_stops = λ target. (target, omega);
+    explains = explains;
+  } ∣₁
+
+pub allowed :
+    (answer : Reply) → valid count answer → Allows source (λ _ _. false) (terminal (result answer))
+allowed answer ok = finished (result answer) (join prefix (suffix answer ok))

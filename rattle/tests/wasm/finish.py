@@ -13,12 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 ENGINE = os.environ.get("WASMEDGE", "wasmedge")
 
 
-def check(folder, name, size, status):
-    module = folder / f"{name}-{size}.wasm"
-    label = f"tests/prover/claims/{name}:{name}"
-    subprocess.run(["./wasm.sh", label, module, "--stack-size", str(size)], cwd=ROOT, check=True)
-    if module_imports(module, "wasi_snapshot_preview1") != {"proc_exit"}:
-        raise SystemExit(f"{label} now needs host calls outside the exit model")
+def run_modes(module):
     subprocess.run([ENGINE, "validate", "--wasm-2", module], check=True)
     for mode in ("interpreter", "jit", "aot"):
         target = module
@@ -26,8 +21,17 @@ def check(folder, name, size, status):
             target = module.with_suffix(".aot.wasm")
             subprocess.run([ENGINE, "compile", "--wasm-2", "--log-level", "error", module, target],
                            check=True, timeout=60)
-        run = subprocess.run([ENGINE, "--log-level", "error", "--run-mode", mode, target],
-                             capture_output=True, timeout=60)
+        yield mode, subprocess.run([ENGINE, "--log-level", "error", "--run-mode", mode, target],
+                                   capture_output=True, timeout=60)
+
+
+def check(folder, name, size, status):
+    module = folder / f"{name}-{size}.wasm"
+    label = f"tests/prover/claims/{name}:{name}"
+    subprocess.run(["./wasm.sh", label, module, "--stack-size", str(size)], cwd=ROOT, check=True)
+    if module_imports(module, "wasi_snapshot_preview1") != {"proc_exit"}:
+        raise SystemExit(f"{label} now needs host calls outside the exit model")
+    for mode, run in run_modes(module):
         log = run.stdout + run.stderr
         expected = 134 if size == 0 else status
         expected_log = b"execution failed: unreachable" in log if size == 0 else not log

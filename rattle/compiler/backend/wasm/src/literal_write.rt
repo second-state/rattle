@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! A closed lowering for one write to stdout whose result main ignores.
+//! Match the entire reachable MIR slice in refinement/hello/src/Program.antt,
+//! including the helper bodies, the slice layout and the immutable static.
+
+use crate::code::{Code, ValType};
+use crate::module::{Defined, Import, Module, PAGE, Segment, Signature};
+use crate::{MOST_STACK_BYTES, Options, STACK_BOTTOM, op};
+use base::ItemId;
+use codegen::Unit;
+use mir::Operand::{Constant, Copy};
+use mir::Rvalue::{AddressOf, Construct, Extract, Operand};
+use mir::Statement::{Assign, Call, Return};
+use mir::Ty::{Bool, Int, Isize, NonNull, RawPointer, Unit as Void, Usize};
+use mir::{
+    BinaryOp, BodyBuf, Declaration, Entry, Function, FunctionRef, GenericArg, Generics, IntTy,
+    Intrinsic, List, PackedDeclaration, PackedFunction, Place, Repr, Rvalue, SystemCall, Term, Ty,
+    TypeDefinition,
+};
+
+const BYTE: Ty = Int(IntTy::U8);
+const WORD: Ty = Int(IntTy::U32);
+
+fn function(
+    parameters: &[Ty],
+    result: Ty,
+    count: u32,
+    terms: &[Term<'_>],
+    locals: &[Ty],
+    body: &BodyBuf,
+) -> PackedFunction {
+    let mut variables = locals.to_vec();
+    variables.extend_from_slice(&[NonNull, NonNull, Usize, WORD, Void, RawPointer, NonNull, NonNull]);
+    PackedFunction::new(&Function {
+        generics: Generics { parameter_count: count, terms: List::new(terms) },
+        parameters: List::new(parameters),
+        result,
+        variables: List::new(&variables),
+        entry: Entry::Start,
+        body: body.as_body(),
+    })
+}
+
+fn entry(slice: ItemId, write: ItemId, literal: ItemId, length: u64) -> PackedFunction {
+    let mut body = BodyBuf::new();
+    body.push(&Assign(5, Rvalue::StaticPointer(literal)));
+    for (to, from) in [(4, 5), (3, 4)] {
+        body.push(&Assign(
+            to,
+            AddressOf(Place { pointer: Copy(from), ty: Ty::Term(3), projections: List::empty() }),
+        ));
+    }
+    body.push(&Assign(8, Rvalue::ConstValue(2)));
+    body.push(&Assign(2, Construct(Ty::Term(1), 0, List::new(&[Copy(3), Copy(8)]))));
+    body.push(&Call(
+        1,
+        FunctionRef::Function(write, List::empty()),
+        List::new(&[Constant(WORD, 1), Copy(2)]),
+    ));
+    body.push(&Assign(0, Operand(Constant(BYTE, 0))));
+    body.push(&Return(Copy(0)));
+    function(
+        &[],
+        BYTE,
+        0,
+        &[Term::Type(BYTE), Term::Named(slice, List::new(&[0])), Term::Const(length), Term::Array(0, 2)],
+        &[BYTE, Isize, Ty::Term(1), NonNull, NonNull, NonNull],
+        &body,
+    )
+}
+
+fn writer(slice: ItemId, pointer: ItemId, len: ItemId, start: ItemId) -> PackedFunction {
+    let mut body = BodyBuf::new();
+    for (to, id) in [(3, pointer), (4, len)] {
+        body.push(&Call(
+            to,
+            FunctionRef::Function(id, List::new(&[GenericArg::Known(0)])),
+            List::new(&[Copy(1)]),
+        ));
+    }
+    body.push(&Call(6, FunctionRef::Function(start, List::empty()), List::new(&[Copy(3), Copy(4)])));
+    body.push(&Assign(5, Operand(Copy(6))));
+    body.push(&Assign(
+        2,
+        Rvalue::Intrinsic(
+            Intrinsic::SystemCall(SystemCall::new(b"write")),
+            List::new(&[Copy(0), Copy(5), Copy(4)]),
+        ),
+    ));
+    body.push(&Return(Copy(2)));
+    function(
+        &[WORD, Ty::Term(1)],
+        Isize,
+        0,
+        &[Term::Type(BYTE), Term::Named(slice, List::new(&[0]))],
+        &[Isize, RawPointer, Usize, RawPointer, RawPointer],
+        &body,
+    )
+}
+
+fn as_ptr(slice: ItemId) -> PackedFunction {
+    let mut body = BodyBuf::new();
+    body.push(&Assign(2, Extract(Copy(0), 0, 0)));
+    body.push(&Assign(1, Operand(Copy(2))));
+    body.push(&Return(Copy(1)));
+    function(
+        &[Ty::Term(1)],
+        RawPointer,
+        1,
+        &[Term::Named(slice, List::new(&[0])), Term::Type(NonNull), Term::Type(RawPointer)],
+        &[RawPointer, NonNull],
+        &body,
+    )
+}
+
+fn length(slice: ItemId) -> PackedFunction {
+    let mut body = BodyBuf::new();
+    body.push(&Assign(1, Extract(Copy(0), 0, 1)));
+    body.push(&Return(Copy(1)));
+    function(&[Ty::Term(1)], Usize, 1, &[Term::Named(slice, List::new(&[0]))], &[Usize], &body)
+}
+
+fn start_for() -> PackedFunction {
+    let mut body = BodyBuf::new();
+    body.push(&Assign(3, Rvalue::Binary(BinaryOp::Eq, Usize, Copy(1), Constant(Usize, 0))));
+    let mut yes = BodyBuf::new();
+    yes.push(&Assign(
+        4,
+        Rvalue::Intrinsic(Intrinsic::WithAddr, List::new(&[Copy(0), Constant(Usize, 1)])),
+    ));
+    yes.push(&Return(Copy(4)));
+    body.push_cond(Copy(3), &mut yes, &mut BodyBuf::new());
+    body.push(&Assign(2, Operand(Copy(0))));
+    body.push(&Return(Copy(2)));
+    function(
+        &[RawPointer, Usize],
+        RawPointer,
+        0,
+        &[Term::Type(BYTE)],
+        &[RawPointer, Bool, RawPointer],
+        &body,
+    )
+}
+
+fn slice_type() -> PackedDeclaration {
+    PackedDeclaration::new(&Declaration::Type(TypeDefinition {
+        generics: Generics { parameter_count: 1, terms: List::new(&[Term::Type(NonNull)]) },
+        variants: List::new(&[List::new(&[NonNull, Usize])]),
+        repr: Repr::default(),
+        hides_niche: false,
+    }))
+}
+
+fn unique(units: &[Unit], id: ItemId) -> Option<&PackedFunction> {
+    let mut found = None;
+    for unit in units {
+        for it in unit.functions() {
+            if it.id() == id {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(it.item());
+            }
+        }
+    }
+    found
+}
+
+fn message(units: &[Unit], id: ItemId, slice: ItemId) -> Option<Vec<u8>> {
+    let mut layout = false;
+    let mut text = None;
+    for unit in units {
+        for it in unit.declarations() {
+            if it.id() == slice {
+                if layout || !it.item().is_same(&slice_type()) {
+                    return None;
+                }
+                layout = true;
+            }
+            if let Declaration::Static(item) = it.item().get() {
+                if item.id != id {
+                    continue;
+                }
+                let mut terms = item.terms.clone();
+                let Some(Term::FixedArray(BYTE, size)) = terms.next() else {
+                    return None;
+                };
+                let mir::Constant::Aggregate(Ty::Term(0), 0, fields) = item.initial else {
+                    return None;
+                };
+                let bytes = fields.as_bytes()?;
+                if text.is_some()
+                    || item.writable
+                    || item.ty != Ty::Term(0)
+                    || terms.next().is_some()
+                    || size == 0
+                    || size > 64
+                    || size != bytes.len() as u64
+                {
+                    return None;
+                }
+                text = Some(bytes.to_vec());
+            }
+        }
+    }
+    if layout { text } else { None }
+}
+
+pub fn literal_write(units: &[Unit], main: ItemId, options: &Options) -> Option<(Vec<u8>, Vec<u8>)> {
+    let size = options.stack_size;
+    if size == 0 || size > MOST_STACK_BYTES - STACK_BOTTOM as u64 {
+        return None;
+    }
+    let entry_point = unique(units, main)?;
+    let Some(Assign(5, Rvalue::StaticPointer(id))) = entry_point.get().body.clone().next() else {
+        return None;
+    };
+    let core = ItemId::root("core").child("slice");
+    let slice = core.child("RefSlice");
+    let pointer = core.child("impl-RefSlice-a-T").child("as_ptr");
+    let len = core.child("impl-RefSlice-a-T-3").child("len");
+    let start = ItemId::root("std").child("io").child("start_for");
+    let write = ItemId::root("std").child("os").child("linux").child("write");
+    let text = message(units, id, slice)?;
+    if !entry_point.is_same(&entry(slice, write, id, text.len() as u64))
+        || !unique(units, write)?.is_same(&writer(slice, pointer, len, start))
+        || !unique(units, pointer)?.is_same(&as_ptr(slice))
+        || !unique(units, len)?.is_same(&length(slice))
+        || !unique(units, start)?.is_same(&start_for())
+    {
+        return None;
+    }
+    let top = STACK_BOTTOM + size.next_multiple_of(16) as u32;
+    Some((emit(top, &text), text))
+}
+
+// One ciovec, then the four-byte count slot, padding, and the literal.
+// There are no live frames. A normal return from _start supplies status 0.
+fn emit(top: u32, text: &[u8]) -> Vec<u8> {
+    let mut data = Vec::new();
+    data.extend_from_slice(&(top + 16).to_le_bytes());
+    data.extend_from_slice(&(text.len() as u32).to_le_bytes());
+    data.extend_from_slice(&[0u8; 8]);
+    data.extend_from_slice(text);
+    let mut code = Code::new();
+    for word in [1, top, 1, top + 8] {
+        code.u32(word);
+    }
+    code.op(op::CALL);
+    code.number(0);
+    code.op(op::DROP);
+    Module {
+        signatures: vec![
+            Signature { parameters: vec![ValType::I32; 4], results: vec![ValType::I32] },
+            Signature { parameters: Vec::new(), results: Vec::new() },
+        ],
+        imports: vec![Import {
+            module: String::from("wasi_snapshot_preview1"),
+            name: String::from("fd_write"),
+            signature: 0,
+        }],
+        functions: vec![Defined {
+            name: String::from("_start"),
+            signature: 1,
+            locals: Vec::new(),
+            code: code.bytes().to_vec(),
+        }],
+        pointed_to: Vec::new(),
+        least_memory: ((top as u64 + data.len() as u64).div_ceil(PAGE)) as u32,
+        segments: vec![Segment { address: top, bytes: data }],
+        stack_pointer: top,
+        start: 1,
+    }
+    .encode()
+}

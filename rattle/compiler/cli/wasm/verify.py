@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Certify a constant MIR entry against the complete bytes of one WebAssembly module."""
+"""Certify a supported MIR entry against the complete bytes of one WebAssembly module."""
 
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 
-from checker import REFINEMENT, check, project
+from checker import HELLO, REFINEMENT, check, hello_project, project
 
 
 def numbers(data):
@@ -38,17 +39,50 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def single_write(work, module, stack, payload):
+    inputs = f"""from Prim.Native.Nat use ℕ
+from std.List use List, [], ◌∷◌
+
+abbrev pub text : List ℕ
+text = {numbers(payload)}
+
+abbrev pub stack : ℕ
+stack = {stack}
+"""
+    proof = f"""from RattleWasm.Module use Bytes
+from RattleWasmHello.Verify use Refines, certify
+from std.List use [], ◌∷◌
+from std.Path use refl
+
+abbrev bytes : Bytes
+bytes = {numbers(module)}
+
+proof : Refines bytes {numbers(payload)} {stack}
+proof = certify bytes refl
+"""
+    source = hello_project(work, inputs, proof)
+    verdict = check(source, HELLO | {"RattleWasmHello.Certificate"})
+    return verdict, proof, {
+        "input_module": inputs,
+        "request": {"import": "fd_write", "calls": 1, "descriptor": 1, "bytes": list(payload)},
+        "reply": "return 0 even on a short write or error",
+    }
+
+
 def verify(mode, crate, candidate, output, *inputs):
     if mode not in ("verify-mir", "recheck-mir"):
         raise ValueError("unknown verification mode")
     work = candidate.parent
-    kind, code, requested, depth = (work / "witness").read_text().split()
+    kind, code, requested, depth, *literal = (work / "witness").read_text().split()
     code, requested = int(code), int(requested)
-    if kind != "constant-u8-v1" or not 0 <= code <= 255 or depth != "128":
+    payload = bytes(map(int, literal))
+    constant = kind == "constant-u8-v1" and not payload and 0 <= code <= 255
+    writing = kind == "literal-write-v1" and 1 <= len(payload) <= 64 and code == 0
+    if not (constant or writing) or depth != "128":
         raise ValueError("unsupported MIR witness or type depth")
     stack = (requested + 15) // 16 * 16
     if not 16 <= stack <= 2**30 - 1024:
-        raise ValueError("MIR verification requires room for the 16-byte finish frame")
+        raise ValueError("expected a nonzero stack with room for the 16-byte finish frame")
     if inputs[:1] == ("--stack-size",):
         inputs = inputs[2:]
     if not inputs or not all(path.endswith(".mir") for path in inputs):
@@ -59,11 +93,18 @@ def verify(mode, crate, candidate, output, *inputs):
     path = output if recheck else candidate
     # Bound rechecking costs even if the supplied file isn't a candidate.
     if path.stat().st_size > 512 or len(crate.encode()) > 128:
-        raise ValueError("outside the constant-entry certificate size limit")
+        raise ValueError("outside the MIR certificate size limit")
     module = path.read_bytes()
-    text = certificate(module, crate, stack, code)
-    verdict = check(project(work, text), REFINEMENT | {"WasmCertificate"})
+    if writing:
+        verdict, text, details = single_write(work, module, stack, payload)
+        host = "WASI fd_write returns an error or a count within the request, normal _start return"
+    else:
+        text = certificate(module, crate, stack, code)
+        verdict = check(project(work, text), REFINEMENT | {"WasmCertificate"})
+        details = {}
+        host = "WASI proc_exit and normal _start return"
     report = {
+        **details,
         "scope": kind,
         "entry": crate + "::main",
         "mir_target": "x86_64-linux",
@@ -79,7 +120,7 @@ def verify(mode, crate, candidate, output, *inputs):
         "certificate": text,
         "source_contracts_checked": False,
         "assumptions": ["trusted frontend, MIR projection and proof driver", "Wasm fragment semantics",
-                        "successful instantiation", "WASI proc_exit and normal _start return"],
+                        "successful instantiation", host],
     }
     encoded = json.dumps(report, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
     if recheck:
@@ -97,12 +138,12 @@ def verify(mode, crate, candidate, output, *inputs):
             proof.write_text(encoded)
             proof.replace(evidence)
             wasm.replace(output)
-    print(f"AnTT accepted {crate}::main -> exit {code} (constant MIR, {len(module)} Wasm bytes).")
+    print(f"AnTT accepted {crate}::main -> exit {code} ({kind}, {len(module)} Wasm bytes).")
     print(f"Proof report: {evidence}")
 
 
 if __name__ == "__main__":
     try:
         verify(sys.argv[1], sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), *sys.argv[5:])
-    except (OSError, ValueError, KeyError) as error:
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         sys.exit(f"MIR verification failed: {error}")

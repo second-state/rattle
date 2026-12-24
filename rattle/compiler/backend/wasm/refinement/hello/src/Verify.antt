@@ -1,0 +1,53 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from RattleBehavior.Behavior use Allows, Status, exited
+from RattleDenotation.Platform use SystemRequest
+from RattleWasm.Module use Bytes
+from RattleWasmHello.Behavior use allowed
+from RattleWasmHello.Host use permits, translate, translated
+from RattleWasmHello.Input use stack, text
+from RattleWasmHello.Program use count, source, top
+from RattleWasmHello.Wasm use binary, execute, observed
+from RattleWasmWrite use request
+from std.Bool use false
+from std.Option use some, some-injective
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev wanted : Status × SystemRequest
+wanted = (exited 0, request 1 text)
+
+-- These closed obligations are recomputed for each literal and stack size.
+pub progress : (errno : ℕ) → execute errno ≡ some wanted
+progress errno = refl
+
+pub record Refines (bytes literal : Bytes) (size : ℕ) : Type 0 where
+  pub entry : literal ≡ text
+  pub bounds : size ≡ stack
+  pub nonempty : 0 < count
+  pub limit : count ≤ 64
+  pub room : 16 ≤ stack
+  pub fits : top ≤ 1073741824
+  pub emitted : bytes ≡ binary
+  pub reaches : (errno : ℕ) → execute errno ≡ some (exited 0, request 1 literal)
+  pub explains : (errno : ℕ) (seen : Status × SystemRequest)
+      → execute errno ≡ some seen
+      → (written : ℕ) → permits count errno written
+      → Allows source (λ _ _. false) (observed seen (translate errno written))
+
+pub certify : (bytes : Bytes) → bytes ≡ binary → Refines bytes text stack
+certify bytes emitted = record {
+  entry = refl;
+  bounds = refl;
+  nonempty = omega;
+  limit = omega;
+  room = omega;
+  fits = omega;
+  emitted = emitted;
+  reaches = progress;
+  explains = λ errno seen reached written ok.
+      let answer = translate errno written in
+      subst (λ actual. Allows source (λ _ _. false) (observed actual answer))
+        (some-injective wanted seen (sym (progress errno) ∙ reached))
+        (allowed answer (translated count errno written ok));
+}

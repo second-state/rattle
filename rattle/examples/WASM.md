@@ -104,6 +104,20 @@ wasmedge hello.wasm
 
 Replace `hello.rt` with your own single-file program or [build any of the five included demos](../tests/wasm/SDK.md). The SDK skips proofs. Use it with trusted code only.
 
+## Verified Hello World
+
+The [source](verified_hello.rt) asks to write `Hello, World!\n` to stdout once and returns 0. From `rattle/`, use the compiler from [source setup](#build-from-source) and AnTT at `build/cargo/release/antt` or set `ANTT` to its path.
+
+```sh
+./wasm.sh verify-mir examples/verified_hello.rt build/verified_hello.wasm
+./wasm.sh recheck-mir examples/verified_hello.rt build/verified_hello.wasm
+wasmedge build/verified_hello.wasm
+```
+
+With a working stdout you should see `Hello, World!`. The [AnTT certificate](../compiler/backend/wasm/refinement/README.md#check-hello-world) ties the complete Wasm file to the MIR write request and exit status. A short write or error still leads to exit 0. The program never retries. Source contracts and WasmEdge itself are outside this proof.
+
+To run it without a compiler, download the **verified-hello** artifact from a successful [WasmEdge workflow run](https://github.com/second-state/rattle/actions/workflows/wasmedge.yml), unpack it and run `wasmedge verified_hello.wasm`. The adjacent `.proof.json` records the inputs and verdict. Rechecking requires a source checkout at that revision.
+
 ## Source and proofs
 
 The table describes what Bazel checks in the native build. The SDK and `wasm.sh` skip proof checking for all five demos.
@@ -118,7 +132,7 @@ The table describes what Bazel checks in the native build. The SDK and `wasm.sh`
 
 Rattle proves contracts about MIR, the compiler's intermediate representation. For a verified build without foreign code, the [native backend theorem](../compiler/backend/refinement/README.md) carries those guarantees to the executable under the x86-64/Linux model. The [trusted base](../docs/THREAT_MODEL.md#what-is-trusted) includes source-to-MIR translation and the compiler binary. Programs with foreign code have guarantees only at the MIR level and rely on the foreign functions' contracts.
 
-The WebAssembly backend and WASI runtime have no corresponding proof. Even if you verify a program separately with Bazel, its `.wasm` module is only tested. In plain Rattle (`.rt`) an overflow or a bad index is a proof obligation with no runtime check. In the dialect (`.rs`), both panic.
+The WebAssembly backend and WASI runtime have no general theorem carrying these guarantees to the five demo modules. Their Wasm builds are tested on WasmEdge. In plain Rattle (`.rt`) an overflow or a bad index is a proof obligation with no runtime check. In the dialect (`.rs`), both panic.
 
 ## Build from source
 

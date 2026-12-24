@@ -2,7 +2,7 @@
 
 This turns the MIR of a whole program into one WebAssembly module, which imports only WASI's first preview, and WasmEdge's sockets if the program opens one. We test the modules with WasmEdge 0.19.0, and they need no more than WebAssembly 2.0.
 
-**The default build skips proofs.** In a source checkout, [`./wasm.sh verify-mir`](refinement/README.md) checks an exact module against a constant-return MIR entry with AnTT. Use `recheck-mir` to check a saved module and report against a fresh build. This covers the exit path only. Source contracts, general programs and the rest of [the runtime](../../../library/wasi) remain outside this check.
+**The default build skips proofs.** In a source checkout, [`./wasm.sh verify-mir`](refinement/README.md) checks an exact module against MIR with AnTT. It accepts a constant return or [one literal write to stdout](../../../examples/WASM.md#verified-hello-world) followed by a return of 0. The write uses a specialized lowering. Use `recheck-mir` to check a saved module and report against a fresh build. Source contracts, general programs and the full [WASI runtime](../../../library/wasi) remain outside this check.
 
 On Linux x86-64 with AVX2, [try the prebuilt SDK](../../../examples/WASM.md#compile-with-the-prebuilt-sdk) to compile a program immediately. To build the backend in this checkout with an existing Rattle compiler, run these commands from `rattle/`.
 
@@ -53,7 +53,7 @@ WasmEdge has no per-call `MSG_DONTWAIT`. On a blocking socket the runtime sets t
 
 ## Evaluation priorities
 
-1. **Carry verified MIR guarantees to Wasm.** The [phase one checklist](refinement/README.md) starts with programs that return a byte. It treats WasmEdge and specified host operations as trusted. Proving the engine implements those specifications is a separate phase.
+1. **Carry verified MIR guarantees to Wasm.** The [phase one checklist](refinement/README.md) covers constant returns and one output request so far. It treats WasmEdge and specified host operations as trusted. Proving the engine implements those specifications is a separate phase.
 2. **Close compatibility gaps.** Track stack limits, scheduling, descriptors and sockets against the [known failures](../../../tests/wasm/unsupported.txt). Keep unsupported behavior and skipped cases visible in regression reports.
 3. **Keep the SDK reproducible.** Rebuild the compiler, run the five demos in all three modes and reproduce their modules from the unpacked SDK before publishing a release.
 

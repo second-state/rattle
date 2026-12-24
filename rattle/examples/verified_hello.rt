@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! A single write to stdout. Return success even on a short write or error.
+fn main() -> u8 {
+    let _ = std::os::linux::write(1, b"Hello, World!\n");
+    0
+}

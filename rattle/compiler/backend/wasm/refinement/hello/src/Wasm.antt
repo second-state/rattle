@@ -1,0 +1,103 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One imported fd_write, one active segment and a straight-line _start.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from RattleBehavior.Behavior use Behavior, Status, exited
+from RattleDenotation.Platform use SystemRequest, replied, requested
+from RattleWasm.Module use
+    Bytes, Instruction, call, const, discard, encode, leb, section, sized, start_name
+from RattleWasmHello.Input use text
+from RattleWasmHello.Program use count, top
+from RattleWasmWrite use Reply, result
+from native.Bool use leb as at_most
+from native.List use drop, get_or, length, take
+from std.Bool use cond, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev little : ℕ → Bytes
+little n = [ n % 256, (n / 256) % 256, (n / 65536) % 256, (n / 16777216) % 256 ]
+
+abbrev segment : Bytes
+segment = little (top + 16) ++ little count ++ [ 0, 0, 0, 0, 0, 0, 0, 0 ] ++ text
+
+abbrev pages : ℕ
+pages = (top + length segment + 65535) / 65536
+
+abbrev body : List Instruction
+body = [ const 1, const top, const 1, const (top + 8), call 0, discard ]
+
+abbrev name : Bytes
+name = sized [ 102, 100, 95, 119, 114, 105, 116, 101 ]
+
+abbrev pub binary : Bytes
+binary =
+    [ 0, 97, 115, 109, 1, 0, 0, 0 ]
+    ++ section 1 [ 2, 96, 4, 127, 127, 127, 127, 1, 127, 96, 0, 0 ]
+    ++ section 2 (
+        [ 1 ]
+        ++ sized [ 119, 97, 115, 105, 95, 115, 110, 97, 112, 115, 104, 111, 116, 95, 112, 114, 101,
+            118, 105, 101, 119, 49 ]
+        ++ name
+        ++ [ 0, 0 ])
+    ++ section 3 [ 1, 1 ]
+    ++ section 4 [ 1, 112, 1, 1, 1 ]
+    ++ section 5 ([ 1, 0 ] ++ leb 4 128 pages)
+    ++ section 6 ([ 2, 127, 1 ] ++ encode [ const top ] ++ [ 127, 1 ] ++ encode [ const 1024 ])
+    ++ section 7
+        ([ 2 ] ++ sized [ 109, 101, 109, 111, 114, 121 ] ++ [ 2, 0 ] ++ start_name ++ [ 0, 1 ])
+    ++ section 10 ([ 1 ] ++ sized (0 ∷ encode body))
+    ++ section 11 ([ 1, 0 ] ++ encode [ const top ] ++ sized segment)
+    ++ section 0
+        (sized [ 110, 97, 109, 101 ] ++ section 1 ([ 2, 0 ] ++ name ++ [ 1 ] ++ start_name))
+
+-- The active segment is the only initialized region. All loads below
+-- must be inside it. The count slot is writable and precedes the payload.
+abbrev load32 : ℕ → ℕ
+load32 address =
+    let read = λ (i : ℕ). get_or segment (address - top + i) 0 in
+    read 0 + 256 * read 1 + 65536 * read 2 + 16777216 * read 3
+
+abbrev write_request : (fd vector slot : ℕ) → Option SystemRequest
+write_request fd vector slot =
+    let start = load32 vector in
+    let size = load32 (vector + 4) in
+    let end = top + length segment in
+    cond
+      (at_most top vector
+        && at_most (vector + 8) slot
+        && at_most (slot + 4) start
+        && at_most (start + size) end
+        && at_most end (pages * 65536)
+        && at_most pages 65536)
+      (some (record {
+        name = "write";
+        arguments = [ fd, size ];
+        sent = [ take size (drop (start - top) segment) ];
+      }))
+      none
+
+-- Interpret the actual argument stack. fd_write returns an errno i32.
+-- The caller discards it and never reads memory again, so the count slot
+-- may receive any valid count on success and remain unspecified on failure.
+abbrev run :
+    (errno : ℕ) → List Instruction → List ℕ → Option SystemRequest → Option (Status × SystemRequest)
+run _ [] [] (some sent) = some (exited 0, sent)
+run errno (const n ∷ rest) stack seen = run errno rest (n ∷ stack) seen
+run errno (call zero ∷ rest) [ slot, suc zero, vector, fd ] none =
+    run errno rest [ errno ] (write_request fd vector slot)
+run errno (discard ∷ rest) (_ ∷ stack) seen = run errno rest stack seen
+run _ _ _ _ = none
+
+abbrev pub execute : ℕ → Option (Status × SystemRequest)
+execute errno = run errno body [] none
+
+-- Project the same host reply into the Linux vocabulary. There is no
+-- retry, even when a successful write only consumes a prefix.
+abbrev pub observed : (Status × SystemRequest) → Reply → Behavior
+observed (status, sent) answer _ = record {
+  status = status;
+  trace = [ requested 0 sent,
+      replied 0 (record { request = sent; received = []; result = result answer }) ];
+  ledger = record { asked = λ _. 0; refused_maps = λ _. 0; refused_threads = 0 };
+}

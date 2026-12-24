@@ -58,12 +58,22 @@ fn write_module(arguments: &Arguments<'_>, witness: bool) -> Result<(), String> 
         limits: arguments.limits,
     };
     if witness {
-        let Some(code) = wasm::constant_entry(&units, main) else {
-            return Err(String::from("error: unsupported MIR (expected a constant u8 entry)"));
-        };
         let depth = options.limits.max_type_depth();
         let stack = options.stack_size;
-        println!("constant-u8-v1 {code} {stack} {depth}");
+        if let Some(code) = wasm::constant_entry(&units, main) {
+            println!("constant-u8-v1 {code} {stack} {depth}");
+        } else if let Some((module, bytes)) = wasm::literal_write(&units, main, &options) {
+            let mut line = format!("literal-write-v1 0 {stack} {depth}");
+            for byte in bytes {
+                line.push_str(&format!(" {byte}"));
+            }
+            println!("{line}");
+            return disk::write(arguments.output, &module);
+        } else {
+            return Err(String::from(
+                "error: unsupported MIR (expected a constant u8 or a single literal write)",
+            ));
+        }
     }
     let module = wasm::compile(&units, main, &options).map_err(
         |message| format!("error: {message}"),

@@ -12,18 +12,18 @@ abbrev pub Bytes : Type 0
 Bytes = List ℕ
 
 -- At most five bytes, with a sign bit reserved in the final group of s32.
-abbrev leb : (more limit n : ℕ) → Bytes
+abbrev pub leb : (more limit n : ℕ) → Bytes
 leb zero _ n = [ n ]
 leb (suc more) limit n = cond (ltb n limit) [ n ] ((128 + n % 128) ∷ leb more limit (n / 128))
 
-abbrev sized : Bytes → Bytes
+abbrev pub sized : Bytes → Bytes
 sized bytes = leb 4 128 (length bytes) ++ bytes
 
-abbrev section : ℕ → Bytes → Bytes
+abbrev pub section : ℕ → Bytes → Bytes
 section id bytes = id ∷ sized bytes
 
 pub data Instruction : Type 0 where
-  unreachable if_then end_if return sub add lt_u ne : Instruction
+  discard unreachable if_then end_if return sub add lt_u ne : Instruction
   call local_get local_tee global_get global_set const : ℕ → Instruction
 
 abbrev opcode : Instruction → Bytes
@@ -31,6 +31,7 @@ opcode unreachable = [ 0 ]
 opcode if_then = [ 4, 64 ]
 opcode end_if = [ 11 ]
 opcode return = [ 15 ]
+opcode discard = [ 26 ]
 opcode (call n) = [ 16, n ]
 opcode (local_get n) = [ 32, n ]
 opcode (local_tee n) = [ 34, n ]
@@ -42,7 +43,7 @@ opcode lt_u = [ 73 ]
 opcode add = [ 106 ]
 opcode sub = [ 107 ]
 
-abbrev encode : List Instruction → Bytes
+abbrev pub encode : List Instruction → Bytes
 encode [] = [ 11 ]
 encode (i ∷ rest) = opcode i ++ encode rest
 
@@ -62,7 +63,7 @@ start = [ call 1, call 2 ]
 abbrev proc_exit_name : Bytes
 proc_exit_name = sized [ 112, 114, 111, 99, 95, 101, 120, 105, 116 ]
 
-abbrev start_name : Bytes
+abbrev pub start_name : Bytes
 start_name = sized [ 95, 115, 116, 97, 114, 116 ]
 
 abbrev names : Bytes → Bytes

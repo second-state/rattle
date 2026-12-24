@@ -8,7 +8,7 @@
 #   ./wasm.sh runtime library/wasi     rebuilds the runtime alone
 #   ./wasm.sh SOURCE.rt OUTPUT.wasm    compiles a program that needs only the standard library
 #   ./wasm.sh FOLDER:NAME OUTPUT.wasm  compiles the program that a BUILD.bazel calls so
-#   ./wasm.sh verify-mir INPUT OUTPUT  checks the constant entry fragment before publishing
+#   ./wasm.sh verify-mir INPUT OUTPUT  checks a constant return or one literal write before publishing
 #   ./wasm.sh recheck-mir INPUT OUTPUT  verifies an existing module and report against fresh MIR
 #
 # Words after these are options of the last step, such as `--stack-size BYTES`.

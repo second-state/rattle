@@ -8,22 +8,28 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "compiler/cli/wasm"))
-from checker import ANTT, REFINEMENT, ROOT, THEORY, check, project
+from checker import (ANTT, HELLO, REFINEMENT, ROOT, THEORY, WRITE, check, ensure_table,
+                     hello_project, project)
 
 
 def check_write():
-    # The bootstrap normally generates the pinned syscall table. A clean
-    # proof runner needs only this step, not the bootstrap compiler.
-    table = ROOT / "build/call-table"
-    if not table.exists():
-        with tempfile.TemporaryDirectory(dir=table.parent) as work:
-            generated = Path(work) / "call-table"
-            subprocess.run(["bash", "-ec", 'source bootstrap/steps.sh; write_call_table "$1/src"',
-                            "write-table", generated], cwd=ROOT, check=True)
-            generated.rename(table)
-    report = check(THEORY / "write/src", {"RattleWasmWrite", "RattleLinux.SystemCalls"},
-                   ROOT / "build/wasm/proofs/write.json")
+    ensure_table()
+    report = check(THEORY / "write/src", WRITE, ROOT / "build/wasm/proofs/write.json")
     print(f"AnTT accepted {report['sums']['admitted']} declarations for single-buffer writes.")
+    report = check(THEORY / "hello/src", HELLO, ROOT / "build/wasm/proofs/hello.json")
+    print(f"AnTT accepted {report['sums']['admitted']} declarations for Hello World.")
+    # Change the encoded vector and the model together. Byte equality alone
+    # would still hold, but execution must disagree with the MIR request.
+    with tempfile.TemporaryDirectory() as work:
+        inputs = (THEORY / "hello/src/Input.antt").read_text()
+        source = hello_project(Path(work), inputs, "")
+        wasm = source / "Wasm.antt"
+        wasm.write_text(wasm.read_text().replace("little count", "little (count - 1)"))
+        result = subprocess.run([ANTT, "check", "--no-cache", source], capture_output=True, text=True)
+        log = result.stdout + result.stderr
+        if result.returncode != 1 or "TypeMismatch: in `progress`" not in log:
+            sys.exit(f"expected a failed proof of the write request\n{log}")
+        print("AnTT rejected the shortened write request in the instruction model.")
 
 
 def main():

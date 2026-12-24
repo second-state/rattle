@@ -80,6 +80,7 @@ jobs:
           path: |
             rattle/build/wasm/proofs/refinement.json
             rattle/build/wasm/proofs/write.json
+            rattle/build/wasm/proofs/hello.json
           if-no-files-found: warn
 
   integration:
@@ -112,11 +113,19 @@ jobs:
               cp -R /seed/build/compiler build/
               ./wasm.sh setup /seed/build/wasm/compiler/wasm_compiler
             '
-      - name: Run WasmEdge tests and five demos in interpreter, JIT and AOT modes
+      - name: Check Hello World and run the five demos in interpreter, JIT and AOT modes
         run: |
           docker run --rm --network none --user "$(id -u):$(id -g)" \
             --volume "$GITHUB_WORKSPACE:/work" --workdir /work/rattle \
             --env ANTT=/work/rattle/build/cargo/release/antt rattle-checks tests/wasm/check.sh
+      - name: Save the checked Hello World module and its MIR certificate
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: verified-hello
+          path: |
+            rattle/build/wasm/proofs/verified_hello.wasm
+            rattle/build/wasm/proofs/verified_hello.wasm.proof.json
+          if-no-files-found: error
       - name: Verify the unpacked SDK and reproduce the five demo modules
         env:
           SDK_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
