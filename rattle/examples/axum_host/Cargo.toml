@@ -13,6 +13,6 @@ description = "An axum server that answers requests with Rattle programs, in a W
 
 [dependencies]
 axum = "0.8"
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 # `bundled` downloads WasmEdge 0.19.0 as a static library when this builds, and links it into the executable.
 wasmedge-sdk = { version = "0.19.0", default-features = false, features = ["bundled"] }

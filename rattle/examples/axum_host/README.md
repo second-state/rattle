@@ -32,7 +32,7 @@ curl --data-binary $'one\ntwo\n' http://127.0.0.1:3000/lines     # 2
 
 The first step compiles the handlers without checking their proofs. [Checking the proofs](#checking-the-proofs) is a separate step, with Bazel.
 
-Pass another address as the first argument, as in `cargo run --release -- 0.0.0.0:8080`. The server speaks plain HTTP, so use a trusted network.
+The server listens on `127.0.0.1:3000`, over plain HTTP.
 
 | What you need | Why |
 |---|---|
@@ -125,7 +125,7 @@ The proofs are in each crate's `proofs/`. `Invariants.antt` gives each loop its 
 
 - **The proofs are about the source.** More exactly, they are about its MIR, the compiler's intermediate representation, and they carry to the x86-64 executable that Bazel links, by [the backend's theorem](../../compiler/backend/refinement/README.md).
 - **Each WebAssembly module is a tested translation of the same MIR.** [No theorem covers the WebAssembly backend](../WASM.md#source-and-proofs) for a program of this size, and `build-wasm.sh` checks no proof. So prove with Bazel, and then compile. The requests above give the same answers from the proved executables and from the modules.
-- **WasmEdge confines a module whatever it does.** It reaches the host only through the WASI calls that the server grants, which are three pipes.
+- **WasmEdge confines a module whatever it does.** It reaches the host only through what the server grants: two pipes, and its own standard error.
 
 ## Rattle source in a Rust crate
 
@@ -165,15 +165,20 @@ wasmedge fib.wasm 186
 
 ## How a request reaches Rattle
 
-1. axum matches the route, and refuses a body of more than 64 KiB. It answers 404 and 405 itself, and refuses an index of `/fib` that is no `u32`.
-2. The route's function calls [`run`](src/main.rs) with its module. `run` makes three pipes and a WASI instance over them with `WasiModule::create_with_fds`. The index is an argument, and a body is the standard input.
-3. It instantiates the module in a new `Store` and `Vm`, and calls `_start`, which is the handler's `main`.
-4. What the module wrote to its standard output is the function's result, which the server sends back as plain text. For `fibonacci`, a status of 1 means that it returned `None`.
+[`src/main.rs`](src/main.rs) has about 150 lines, and one function, `run`, does all the work with WasmEdge.
 
-Each request gets a fresh instance, with its own linear memory, so no state passes from one request to the next. An instance is given no directory, no environment variable and no socket. The modules are read and validated once, when the server starts. A request takes about 1.5 ms on an Apple M-series laptop, in WasmEdge's interpreter.
+1. axum matches the route. It answers 404 and 405 itself, and refuses an index of `/fib` that is no `u32`.
+2. The route's function calls `run` with its module. `run` makes two pipes and a WASI instance over them with `WasiModule::create_with_fds`. The index is an argument, and a body is the standard input.
+3. It loads the module into a new `Store` and `Vm`, and calls `_start`, which is the handler's `main`.
+4. What the module wrote to its standard output is the function's result, which the server sends back. For `fibonacci`, a status of 1 means that it returned `None`.
 
-## Limits
+Each request gets a fresh instance, with its own linear memory, so no state passes from one request to the next. An instance is given no directory, no environment variable and no socket. A request takes 2 to 3 ms on an Apple M-series laptop, in WasmEdge's interpreter.
 
-- **Nothing stops a module that doesn't end.** `Vm::run_func_with_timeout` exists on Linux with glibc only, so this example doesn't use it. The four handlers are proved to end, and their `main`s are not.
-- **The modules run interpreted.** The SDK also has an `aot` feature, which this example doesn't turn on.
-- **Eight modules run at once at most**, and each keeps a thread until its `main` returns.
+## What a real server would add
+
+The host is kept short, to show the path of a request. It leaves these out:
+
+- **A limit on how long a module runs.** A module that doesn't end keeps a thread. `Vm::run_func_with_timeout` exists on Linux with glibc only. The four handlers are proved to end, and their `main`s are not.
+- **A limit on how many modules run at once**, such as a semaphore around `call`.
+- **Reading and validating each module once**, when the server starts. Here every request does it again.
+- **Compiling the modules ahead of time.** They run interpreted. The SDK has an `aot` feature, which this example doesn't turn on.
