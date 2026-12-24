@@ -26,6 +26,7 @@ mod operators;
 mod program;
 mod statements;
 mod vectors;
+mod write_all;
 
 use base::ItemId;
 use code::{Code, Hole};
@@ -38,6 +39,7 @@ pub use literal_write::literal_write;
 use mir::{IntTy, Ty};
 use module::{Defined, Module, PAGE};
 use program::Program;
+pub use write_all::write_all;
 
 pub struct Options {
     /// How much memory the functions' frames may take.

@@ -1,0 +1,43 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Standalone excerpt from library/std/specs/System/Io.antt. The checker
+-- compares these declarations with the originals before certification.
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
+from RattleDenotation.Platform use Exchange
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from native.List use drop, length
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub count_of : Exchange → ℕ
+count_of call = elim call.result [ pos count ↦ count | _ ↦ 0 ]
+
+abbrev pub decode : {A : Type 0} (on_count on_error : ℕ → A) → ℤ → A
+decode on_count _ (pos count) = on_count count
+decode _ on_error (negsuc n) = on_error (suc n)
+
+pub record Writes (file : ℕ) (bytes : List ℕ) (before after : List Exchange) : Type 0 where
+  pub call : Exchange
+  pub is_next : before ++ [ call ] ≡ after
+  pub name : call.request.name ≡ "write"
+  pub arguments : call.request.arguments ≡ [ file, length bytes ]
+  pub not_empty : 0 < length bytes
+  pub sent : call.request.sent ≡ [ bytes ]
+  pub at_most : count_of call ≤ length bytes
+
+-- Each call since `before` was a write of all that was then left of the bytes.
+pub data WritesOn (file : ℕ) (bytes : List ℕ) (before : List Exchange)
+    : (after : List Exchange) (left : List ℕ) → Type 0 where
+  no_write_yet : WritesOn file bytes before before bytes
+  one_more_write : (middle after : List Exchange) (left : List ℕ)
+      → WritesOn file bytes before middle left
+      → (it : Writes file left middle after)
+      → WritesOn file bytes before after (drop (count_of it.call) left)
+
+-- The last of those writes took nothing. The error is its number, or 0 if it didn't fail.
+abbrev pub GivesUp : (file : ℕ) (bytes : List ℕ) (before after : List Exchange) (error : ℕ) → Type 0
+GivesUp file bytes before after error =
+    (middle : List Exchange) × (left : List ℕ) × WritesOn file bytes before middle left
+    × (it : Writes file left middle after) × (count_of it.call ≡ 0)
+    × (error ≡ decode (λ _. 0) (λ number. number) it.call.result)

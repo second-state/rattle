@@ -1,0 +1,160 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A finite prefix has one exchange per fd_write. The index k counts
+-- calls that were not interrupted. There is no artificial retry limit.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleDenotation.Platform use Exchange, SystemRequest
+from RattleWasm.Module use Bytes
+from RattleWasmHello.Host use permits, translate
+from RattleWasmWhole.Contract use
+    GivesUp, Writes, WritesOn, count_of, decode, no_write_yet, one_more_write
+from RattleWasmWhole.Input use text
+from RattleWasmWhole.Machine use
+    Control, advances, again, done, error, invalid, next, send, sends_suffix
+from RattleWasmWhole.Module use count
+from RattleWasmWrite use request, result
+from native.Bool use eqb, ltb
+from native.List use
+    drop, drop-drop, drop_of_length-le, get_or, length, length-drop, take, take-append-drop
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Calls : Type 0
+Calls = List Exchange
+
+abbrev ack : Exchange → Bytes
+ack call = take (count_of call) (get_or call.request.sent 0 [])
+
+abbrev pub output : Calls → Bytes
+output [] = []
+output (x ∷ xs) = ack x ++ output xs
+
+more : (xs : Calls) (x : Exchange) → output (xs ++ [ x ]) ≡ output xs ++ ack x
+more [] x = append-nil (ack x)
+more (y ∷ ys) x = ap (ack y ++◌) (more ys x) ∙ sym (append_assoc (ack y) (output ys) (ack x))
+
+pub prefix : {xs : Calls} {left : Bytes} → WritesOn 1 text [] xs left → output xs ++ left ≡ text
+prefix no_write_yet = refl
+prefix (one_more_write middle after left previous it) =
+    let n = count_of it.call in
+    let chunk : ack it.call ≡ take n left = rw it.sent refl in
+    let appended =
+      ap output (sym it.is_next) ∙ more middle it.call ∙ ap (output middle ++◌) chunk in
+    ap (◌++ drop n left) appended
+    ∙ append_assoc (output middle) _ _
+    ∙ ap (output middle ++◌) (take-append-drop n left)
+    ∙ prefix previous
+
+abbrev pub record_call : (sent : SystemRequest) (errno written : ℕ) → Exchange
+record_call sent e w = record { request = sent; received = []; result = result (translate e w) }
+
+abbrev bump : ℕ → ℕ → ℕ
+bump k e = cond (eqb e 27) k (suc k)
+
+pub data Runs : Calls → ℕ → Control → Type 0 where
+  start : Runs [] 0 (again 0)
+  respond : {xs : Calls} {k i : ℕ}
+      → Runs xs k (again i)
+      → (sent : SystemRequest) → send i ≡ some sent
+      → (e w : ℕ) → permits (count - i) e w
+      → Runs (xs ++ [ record_call sent e w ]) (bump k e) (next i e w)
+
+pub record Ready (xs : Calls) (k i : ℕ) : Type 0 where
+  pub live : i < count
+  pub progress : k ≤ i
+  pub writes : WritesOn 1 text [] xs (drop i text)
+
+abbrev pub Safe : Calls → ℕ → Control → Type 0
+Safe xs k (again i) = Ready xs k i
+Safe xs k (done zero) = (WritesOn 1 text [] xs []) × (output xs ≡ text)
+Safe xs k (done (suc n)) =
+    (n ≡ 0)
+    × ((err : ℕ) × GivesUp 1 text [] xs err)
+    × ((left : Bytes) × (0 < length left) × WritesOn 1 text [] xs left × (output xs ++ left ≡ text))
+Safe _ _ invalid = ⊥
+
+abbrev call : (i e w : ℕ) → Exchange
+call i = record_call (request 1 (drop i text))
+
+abbrev took : (i e w : ℕ) → permits (count - i) e w → count_of (call i e w) ≤ length (drop i text)
+took i zero w ok = omega (length-drop i text)
+took i (suc e) w ok = omega
+
+mod _ {xs : Calls} {k i : ℕ} (ready : Ready xs k i) where
+  abbrev appended :
+      (e w : ℕ) → permits (count - i) e w → Writes 1 (drop i text) xs (xs ++ [ call i e w ])
+  appended e w ok = record {
+    call = call i e w;
+    is_next = refl;
+    name = refl;
+    arguments = refl;
+    not_empty = omega (ready.live, length-drop i text);
+    sent = refl;
+    at_most = took i e w ok;
+  }
+
+  failed : (e w : ℕ) (ok : permits (count - i) e w)
+      → count_of (call i e w) ≡ 0
+      → Safe (xs ++ [ call i e w ]) (bump k e) (done 1)
+  failed e w ok nothing =
+      let it = appended e w ok in
+      let code = decode (λ _. 0) (λ number. number) it.call.result in
+      let step = one_more_write xs _ _ ready.writes it in
+      let same =
+        subst (WritesOn 1 text [] (xs ++ [ it.call ])) (ap (λ n. drop n (drop i text)) nothing)
+          step in
+      (refl, (code, (xs, drop i text, ready.writes, it, nothing, refl)), (drop i text, it.not_empty,
+        same, prefix same))
+
+  moved : (n : ℕ)
+      → 0 < n
+      → n ≤ count - i
+      → Safe (xs ++ [ call i 0 n ]) (suc k) (cond (ltb (i + n) count) (again (i + n)) (done 0))
+  moved n positive fits =
+      let ys = xs ++ [ call i 0 n ] in
+      let writes = one_more_write xs ys (drop i text) ready.writes (appended 0 n fits) in
+      let advanced = subst (WritesOn 1 text [] ys) (drop-drop n i text) writes in
+      finish (ltb (i + n) count) refl advanced
+    where
+      finish : (test : Bool)
+          → ltb (i + n) count ≡ test
+          → WritesOn 1 text [] (xs ++ [ call i 0 n ]) (drop (i + n) text)
+          → Safe (xs ++ [ call i 0 n ]) (suc k) (cond test (again (i + n)) (done 0))
+      finish true short writes = record {
+        live = grind_qf;
+        progress = omega ready.progress;
+        writes = writes;
+      }
+      finish false full writes =
+          let empty = drop_of_length-le text {i = i + n} grind_qf in
+          let all = subst (WritesOn 1 text [] (xs ++ [ call i 0 n ])) empty writes in
+          (all, sym (append-nil _) ∙ prefix all)
+
+  preserve :
+      (e w : ℕ) → permits (count - i) e w → Safe (xs ++ [ call i e w ]) (bump k e) (next i e w)
+  preserve zero zero ok = failed 0 0 ok refl
+  preserve zero (suc n) ok = rw (advances i (suc n) ready.live omega ok) (moved (suc n) omega ok)
+  preserve (suc e) w ok = branch (eqb (suc e) 27) refl
+    where
+      branch : (test : Bool)
+          → eqb (suc e) 27 ≡ test
+          → Safe (xs ++ [ call i (suc e) w ]) (bump k (suc e)) (next i (suc e) w)
+      branch true intr =
+          let same : suc e ≡ 27 = grind_qf in
+          subst (λ code. Safe (xs ++ [ call i code w ]) (bump k code) (next i code w)) (sym same)
+            (record {
+              live = ready.live;
+              progress = ready.progress;
+              writes = one_more_write xs _ _ ready.writes (appended 27 w tt);
+            })
+      branch false fatal = rw (error i e w fatal) (failed (suc e) w ok refl)
+
+pub safe : {xs : Calls} {k : ℕ} {state : Control} → Runs xs k state → Safe xs k state
+safe start = record { live = omega; progress = omega; writes = no_write_yet }
+safe (respond {xs} {k} {i} earlier sent got e w ok) =
+    let ready = safe earlier in
+    let same = some-injective _ _ (sym (sends_suffix i ready.live) ∙ got) in
+    subst (λ req. Safe (xs ++ [ record_call req e w ]) (bump k e) (next i e w)) same
+      (preserve ready e w ok)

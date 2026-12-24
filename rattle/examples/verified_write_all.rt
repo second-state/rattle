@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Retry interrupted and short writes. Report a failed or stalled write.
+fn main() -> u8 {
+    match std::io::write_all(1, b"Hello, World!\n") {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}

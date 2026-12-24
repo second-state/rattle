@@ -4,6 +4,8 @@ This turns the MIR of a whole program into one WebAssembly module, which imports
 
 **The default build skips proofs.** In a source checkout, [`./wasm.sh verify-mir`](refinement/README.md) checks an exact module against MIR with AnTT. It accepts a constant return or [one literal write to stdout](../../../examples/WASM.md#verified-hello-world) followed by a return of 0. The write uses a specialized lowering. Use `recheck-mir` to check a saved module and report against a fresh build. Source contracts, general programs and the full [WASI runtime](../../../library/wasi) remain outside this check.
 
+[`./wasm.sh verify-write-all`](refinement/README.md#check-write_all) checks a specialized output loop against the descriptor write contract. It covers partial writes, interrupts and failures. The separate `recheck-write-all` command requires that same contract scope.
+
 On Linux x86-64 with AVX2, [try the prebuilt SDK](../../../examples/WASM.md#compile-with-the-prebuilt-sdk) to compile a program immediately. To build the backend in this checkout with an existing Rattle compiler, run these commands from `rattle/`.
 
 ```sh
@@ -53,7 +55,7 @@ WasmEdge has no per-call `MSG_DONTWAIT`. On a blocking socket the runtime sets t
 
 ## Evaluation priorities
 
-1. **Carry verified MIR guarantees to Wasm.** The [phase one checklist](refinement/README.md) covers constant returns and one output request so far. It treats WasmEdge and specified host operations as trusted. Proving the engine implements those specifications is a separate phase.
+1. **Carry verified MIR guarantees to Wasm.** The [phase one checklist](refinement/README.md) covers constant returns, one output request and a contract check for repeated writes. It treats WasmEdge and specified host operations as trusted. Proving the engine implements those specifications is a separate phase.
 2. **Close compatibility gaps.** Track stack limits, scheduling, descriptors and sockets against the [known failures](../../../tests/wasm/unsupported.txt). Keep unsupported behavior and skipped cases visible in regression reports.
 3. **Keep the SDK reproducible.** Rebuild the compiler, run the five demos in all three modes and reproduce their modules from the unpacked SDK before publishing a release.
 
@@ -87,6 +89,8 @@ The checkout is mounted, so what a command writes to `build/` is there afterward
 Run `tests/wasm/check.sh --quick` from `rattle/` to check the scripts, the inventory and the imports without a compiler. It needs Git, Python 3.10+, WABT, WasmEdge 0.19.0 and a loopback interface. Set `WASMEDGE` to the executable path if it isn't on `PATH`.
 
 After `./wasm.sh setup`, run `tests/wasm/check.sh` for the same checks plus the compiled programs and examples. The host test and 13 programs must pass in both interpreter and JIT modes, including sockets, nested threads, stack overflow and allocation failure. The reports are in `build/wasm/tests/report.interpreter` and `report.jit`. WABT checks the linked stack bounds, all 69 host imports and a socket-free `hello`. The same five portable demo modules run in interpreter and JIT modes and are compiled to separate AOT modules under `build/wasm/examples/aot/`.
+
+With AnTT installed, the suite also checks the output examples. The scripted `write_all` host test needs `cc` and WasmEdge 0.19.0 headers and libraries. Set `WASMEDGE_SDK` to the installation root to require it, as CI does. Otherwise it runs when both are found alongside the CLI and on `PATH`.
 
 The [GitHub Actions workflow](../../../../.github/workflows/wasmedge.yml) requires a fresh AnTT proof job before integration, checks real module certificates and verifies the downloads on pull requests and pushes to `main` affecting Rattle or AnTT. Pushes to `main`, SDK tags, manual runs and the weekly schedule also run the full inventory. Specify a runner label on manual dispatch for an additional build from AnTT stage one. That Linux x86-64 runner needs Docker and at least 32 GiB of RAM.
 

@@ -41,7 +41,7 @@ Open [http://127.0.0.1:18080/](http://127.0.0.1:18080/), enter `Hello WasmEdge` 
 
 To compile your own program on Linux x86-64 with AVX2, [download the SDK and build `hello.rt`](rattle/examples/WASM.md#compile-with-the-prebuilt-sdk). It includes the compiler, libraries and sources for all five demos. The experimental SDK and the five demo builds skip proofs.
 
-For a proof you can run, try [Verified Hello World](rattle/examples/WASM.md#verified-hello-world) in a source checkout. AnTT checks the exact module bytes against a small MIR program that requests one write of `Hello, World!\n` to stdout and returns 0. The host can write fewer bytes or report an error.
+For a proof you can run, try [Verified Hello World](rattle/examples/WASM.md#verified-hello-world) in a source checkout. AnTT checks the exact module bytes against a small MIR program that requests one write of `Hello, World!\n` to stdout and returns 0. A [second example](rattle/examples/WASM.md#retry-short-writes) checks the `write_all` contract, retries short writes and reports failure with exit status 1.
 
 ## Overview
 

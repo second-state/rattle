@@ -19,10 +19,10 @@ use mir::{
     TypeDefinition,
 };
 
-const BYTE: Ty = Int(IntTy::U8);
-const WORD: Ty = Int(IntTy::U32);
+pub(super) const BYTE: Ty = Int(IntTy::U8);
+pub(super) const WORD: Ty = Int(IntTy::U32);
 
-fn function(
+pub(super) fn function(
     parameters: &[Ty],
     result: Ty,
     count: u32,
@@ -152,7 +152,7 @@ fn slice_type() -> PackedDeclaration {
     }))
 }
 
-fn unique(units: &[Unit], id: ItemId) -> Option<&PackedFunction> {
+pub(super) fn unique(units: &[Unit], id: ItemId) -> Option<&PackedFunction> {
     let mut found = None;
     for unit in units {
         for it in unit.functions() {
@@ -167,7 +167,7 @@ fn unique(units: &[Unit], id: ItemId) -> Option<&PackedFunction> {
     found
 }
 
-fn message(units: &[Unit], id: ItemId, slice: ItemId) -> Option<Vec<u8>> {
+pub(super) fn message(units: &[Unit], id: ItemId, slice: ItemId) -> Option<Vec<u8>> {
     let mut layout = false;
     let mut text = None;
     for unit in units {

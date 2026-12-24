@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Contract specialization for a call to std::io::write_all. The proof
+//! checks the descriptor contract. It trusts std and Result cleanup.
+
+use crate::code::{Code, ValType};
+use crate::literal_write::{BYTE, WORD, function, message, unique};
+use crate::module::{Defined, Import, Module, PAGE, Segment, Signature};
+use crate::{MOST_STACK_BYTES, Options, STACK_BOTTOM, op};
+use base::ItemId;
+use codegen::Unit;
+use mir::Operand::{Constant, Copy};
+use mir::Rvalue::{AddressOf, Construct, Operand, StaticPointer, VariantAt};
+use mir::Statement::{Assign, Call, Return, Store, Unreachable, WithStorage};
+use mir::Ty::{NonNull, Unit as Void};
+use mir::{ArmBuf, BodyBuf, FunctionRef, GenericArg, List, PackedFunction, Place, Term, Ty};
+
+// Match the entire caller, including the switch, the two exit codes and
+// the generated drop of Result<(), Error>. No source strings are parsed.
+fn caller(slice: ItemId, write: ItemId, literal: ItemId, length: u64) -> PackedFunction {
+    let core = ItemId::root("core");
+    let result = core.child("result").child("Result");
+    let error = ItemId::root("std").child("io").child("error").child("Error");
+    let cleanup = result.child("impl-Drop");
+    let result_place = || Place { pointer: Copy(1), ty: Ty::Term(2), projections: List::empty() };
+    let mut scope = BodyBuf::new();
+    scope.push(&Assign(5, StaticPointer(literal)));
+    for (to, from) in [(4, 5), (3, 4)] {
+        scope.push(&Assign(
+            to,
+            AddressOf(Place { pointer: Copy(from), ty: Ty::Term(6), projections: List::empty() }),
+        ));
+    }
+    scope.push(&Assign(9, mir::Rvalue::ConstValue(5)));
+    scope.push(&Assign(2, Construct(Ty::Term(4), 0, List::new(&[Copy(3), Copy(9)]))));
+    scope.push(&Call(
+        6,
+        FunctionRef::Function(write, List::empty()),
+        List::new(&[Constant(WORD, 1), Copy(2)]),
+    ));
+    scope.push(&Store(result_place(), Copy(6)));
+    scope.push(&Assign(10, VariantAt(result_place())));
+    let mut arms = ArmBuf::new();
+    for code in [0u128, 1] {
+        let mut arm = BodyBuf::new();
+        arm.push(&Assign(0, Operand(Constant(BYTE, code as u64))));
+        arms.push_arm(List::new(&[code]), &mut arm);
+    }
+    let mut invalid = BodyBuf::new();
+    invalid.push(&Unreachable);
+    scope.push_switch(Copy(10), &mut arms, &mut invalid);
+    scope.push(&Assign(7, AddressOf(result_place())));
+    let args = [GenericArg::Known(0), GenericArg::Known(1), GenericArg::Known(7), GenericArg::Known(8)];
+    scope.push(&Call(
+        11,
+        FunctionRef::Function(cleanup.child("drop"), List::new(&args)),
+        List::new(&[Copy(7)]),
+    ));
+    let mut body = BodyBuf::new();
+    body.push_storage(1, Ty::Term(2), &mut scope);
+    body.push(&Return(Copy(0)));
+    function(
+        &[],
+        BYTE,
+        0,
+        &[
+            Term::Type(Void),
+            Term::Named(error, List::empty()),
+            Term::Named(result, List::new(&[0, 1])),
+            Term::Type(BYTE),
+            Term::Named(slice, List::new(&[3])),
+            Term::Const(length),
+            Term::Array(3, 5),
+            Term::Impl(core.child("ops").child("impl-Drop-for-T"), List::new(&[0])),
+            Term::Impl(error.child("impl-Drop"), List::empty()),
+            Term::Impl(cleanup, List::new(&[0, 1, 7, 8])),
+        ],
+        &[BYTE, NonNull, Ty::Term(4), NonNull, NonNull, NonNull, Ty::Term(2)],
+        &body,
+    )
+}
+
+pub fn write_all(units: &[Unit], main: ItemId, options: &Options) -> Option<(Vec<u8>, Vec<u8>)> {
+    let size = options.stack_size;
+    if size == 0 || size > MOST_STACK_BYTES - STACK_BOTTOM as u64 {
+        return None;
+    }
+    let entry = unique(units, main)?;
+    let Some(WithStorage(1, Ty::Term(2), mut scope)) = entry.get().body.clone().next() else {
+        return None;
+    };
+    let Some(Assign(5, StaticPointer(id))) = scope.next() else {
+        return None;
+    };
+    let slice = ItemId::root("core").child("slice").child("RefSlice");
+    let write = ItemId::root("std").child("io").child("write_all");
+    let text = message(units, id, slice)?;
+    unique(units, write)?;
+    unique(
+        units,
+        ItemId::root("core").child("result").child("Result").child("impl-Drop").child("drop"),
+    )?;
+    if !entry.is_same(&caller(slice, write, id, text.len() as u64)) {
+        return None;
+    }
+    let top = STACK_BOTTOM + size.next_multiple_of(16) as u32;
+    Some((emit(top, &text), text))
+}
+
+// Local 0 is the completed prefix. Local 1 holds errno, then the
+// count only on success. Branch 0 retries and branch 1 exits with 1.
+fn emit(top: u32, text: &[u8]) -> Vec<u8> {
+    let mut code = Code::new();
+    let size = text.len() as u32;
+    code.op(op::BLOCK);
+    code.op(0x40);
+    code.op(op::LOOP);
+    code.op(0x40);
+    code.u32(top);
+    code.u32(top + 16);
+    code.get(0);
+    code.op(op::I32_ADD);
+    code.access(op::I32_STORE, 4, 0);
+    code.u32(top + 4);
+    code.u32(size);
+    code.get(0);
+    code.op(op::I32_SUB);
+    code.access(op::I32_STORE, 4, 0);
+    for word in [1, top, 1, top + 8] {
+        code.u32(word);
+    }
+    code.op(op::CALL);
+    code.number(0);
+    code.tee(1);
+    code.u32(27); // WASI EINTR
+    code.op(op::I32_EQ);
+    code.branch(op::BR_IF, 0);
+    code.get(1);
+    code.branch(op::BR_IF, 1);
+    code.u32(top + 8);
+    code.access(op::I32_LOAD, 4, 0);
+    code.tee(1);
+    code.op(op::I32_EQZ);
+    code.branch(op::BR_IF, 1);
+    code.u32(size);
+    code.get(0);
+    code.op(op::I32_SUB);
+    code.get(1);
+    code.op(op::I32_LT_U);
+    code.branch(op::BR_IF, 1);
+    code.get(0);
+    code.get(1);
+    code.op(op::I32_ADD);
+    code.tee(0);
+    code.u32(size);
+    code.op(op::I32_LT_U);
+    code.branch(op::BR_IF, 0);
+    code.op(op::RETURN);
+    code.op(op::END);
+    code.op(op::END);
+    code.u32(1);
+    code.op(op::CALL);
+    code.number(1);
+    code.op(op::UNREACHABLE);
+    let wasi = |name: &str, signature: u32| Import {
+        module: String::from("wasi_snapshot_preview1"),
+        name: String::from(name),
+        signature,
+    };
+    Module {
+        signatures: vec![
+            Signature { parameters: vec![ValType::I32; 4], results: vec![ValType::I32] },
+            Signature { parameters: vec![ValType::I32], results: Vec::new() },
+            Signature { parameters: Vec::new(), results: Vec::new() },
+        ],
+        imports: vec![wasi("fd_write", 0), wasi("proc_exit", 1)],
+        functions: vec![Defined {
+            name: String::from("_start"),
+            signature: 2,
+            locals: vec![ValType::I32; 2],
+            code: code.bytes().to_vec(),
+        }],
+        pointed_to: Vec::new(),
+        least_memory: (top as u64 + 16 + text.len() as u64).div_ceil(PAGE) as u32,
+        segments: vec![Segment { address: top + 16, bytes: text.to_vec() }],
+        stack_pointer: top,
+        start: 2,
+    }
+    .encode()
+}

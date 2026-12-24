@@ -1,0 +1,122 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One iteration of the encoded loop. Only the two aligned vector words
+-- survive until the call. Only the count slot is read after it.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleDenotation.Platform use SystemRequest
+from RattleWasm.Execution use sub32
+from RattleWasmWhole.Input use text
+from RattleWasmWhole.Module use
+    Op, add, after, base, before, count, cursor, eq, eqz, exit, fail, failure, load, lt, pages,
+    retry, return, save_cursor, save_temp, store, sub, temp, top, trap, word, write
+from RattleWasmWrite use request
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length-drop, take, take-length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev plus : ℕ → ℕ → ℕ
+plus a b = (a + b) % 4294967296
+
+-- Reject any other memory layout. On entry the scratch space may
+-- contain anything, including the last iteration's write count.
+abbrev issue : (ptr size fd : ℕ) → Option SystemRequest
+issue ptr size fd =
+    cond
+      (leb base ptr
+        && leb (ptr + size) (base + count)
+        && leb (base + count) (pages * 65536)
+        && leb pages 65536)
+      (some (record {
+        name = "write";
+        arguments = [ fd, size ];
+        sent = [ take size (drop (ptr - base) text) ];
+      }))
+      none
+
+abbrev prepare : ℕ → List Op → List ℕ → List (ℕ × ℕ) → Option SystemRequest
+prepare i (word n ∷ ops) s mem = prepare i ops (n ∷ s) mem
+prepare i (cursor ∷ ops) s mem = prepare i ops (i ∷ s) mem
+prepare i (add ∷ ops) (b ∷ a ∷ s) mem = prepare i ops (plus a b ∷ s) mem
+prepare i (sub ∷ ops) (b ∷ a ∷ s) mem = prepare i ops (sub32 a b ∷ s) mem
+prepare i (store ∷ ops) (n ∷ addr ∷ s) mem = prepare i ops s ((addr, n) ∷ mem)
+prepare i [ write ] [ slot, suc zero, vector, fd ] [ (b, size), (a, ptr) ] =
+    cond (eqb vector top && eqb a vector && eqb b (vector + 4) && eqb slot (top + 8))
+      (issue ptr size fd) none
+prepare _ _ _ _ = none
+
+abbrev pub send : ℕ → Option SystemRequest
+send i = prepare i before [] []
+
+pub sends_suffix : (i : ℕ) → i < count → send i ≡ some (request 1 (drop i text))
+sends_suffix i live =
+    let ptr : plus base i ≡ base + i = omega in
+    let size : sub32 count i ≡ count - i = omega in
+    let low : leb base (base + i) ≡ true = grind_qf in
+    let high : leb (base + i + (count - i)) (base + count) ≡ true = grind_qf in
+    let offset : base + i - base ≡ i = omega in
+    let same = length-drop i text in
+    rw (ptr, size, low, high, offset, ← same, take-length (drop i text)) refl
+
+pub data Control : Type 0 where
+  again : ℕ → Control
+  done : ℕ → Control
+  invalid : Control
+
+abbrev on_failure : List Op → Control
+on_failure [ word n, exit, trap ] = done n
+on_failure _ = invalid
+
+abbrev resume : (written i t : ℕ) → List Op → List ℕ → Control
+resume w i t (word n ∷ ops) s = resume w i t ops (n ∷ s)
+resume w i t (cursor ∷ ops) s = resume w i t ops (i ∷ s)
+resume w i t (temp ∷ ops) s = resume w i t ops (t ∷ s)
+resume w i t (save_cursor ∷ ops) (n ∷ s) = resume w n t ops (n ∷ s)
+resume w i t (save_temp ∷ ops) (n ∷ s) = resume w i n ops (n ∷ s)
+resume w i t (load ∷ ops) (a ∷ s) = cond (eqb a (top + 8)) (resume w i t ops (w ∷ s)) invalid
+resume w i t (add ∷ ops) (b ∷ a ∷ s) = resume w i t ops (plus a b ∷ s)
+resume w i t (sub ∷ ops) (b ∷ a ∷ s) = resume w i t ops (sub32 a b ∷ s)
+resume w i t (eq ∷ ops) (b ∷ a ∷ s) = resume w i t ops (cond (eqb a b) 1 0 ∷ s)
+resume w i t (eqz ∷ ops) (a ∷ s) = resume w i t ops (cond (eqb a 0) 1 0 ∷ s)
+resume w i t (lt ∷ ops) (b ∷ a ∷ s) = resume w i t ops (cond (ltb a b) 1 0 ∷ s)
+resume w i t (retry ∷ ops) [ a ] = cond (eqb a 0) (resume w i t ops []) (again i)
+resume w i t (fail ∷ ops) [ a ] = cond (eqb a 0) (resume w i t ops []) (on_failure failure)
+resume _ _ _ [ return ] [] = done 0
+resume _ _ _ _ _ = invalid
+
+abbrev pub next : (i errno written : ℕ) → Control
+next i errno written = resume written i 0 after [ errno ]
+
+pub interrupted : (i w : ℕ) → next i 27 w ≡ again i
+interrupted i w = refl
+
+pub error : (i e w : ℕ) → eqb (suc e) 27 ≡ false → next i (suc e) w ≡ done 1
+error i e w other = let bad : eqb (suc e) 0 ≡ false = grind_qf in rw (other, bad) refl
+
+pub stalled : (i : ℕ) → next i 0 0 ≡ done 1
+stalled i = refl
+
+pub excess : (i n : ℕ) → i < count → count - i < n → next i 0 n ≡ done 1
+excess i n live over =
+    let positive : eqb n 0 ≡ false = grind_qf in
+    let size : sub32 count i ≡ count - i = omega in
+    let large : ltb (count - i) n ≡ true = grind_qf in rw (positive, size, large) refl
+
+pub advances : (i n : ℕ)
+    → i < count
+    → 0 < n
+    → n ≤ count - i
+    → next i 0 n ≡ cond (ltb (i + n) count) (again (i + n)) (done 0)
+advances i n live positive fits =
+    let moving : eqb n 0 ≡ false = grind_qf in
+    let size : sub32 count i ≡ count - i = omega in
+    let large : ltb (count - i) n ≡ false = grind_qf in
+    let small : plus i n ≡ i + n = omega in
+    rw (moving, size, large, small) (by_test (ltb (i + n) count))
+  where
+    by_test : (b : Bool)
+        → cond (eqb (cond b 1 0) 0) (done 0) (again (i + n)) ≡ cond b (again (i + n)) (done 0)
+    by_test true = refl
+    by_test false = refl

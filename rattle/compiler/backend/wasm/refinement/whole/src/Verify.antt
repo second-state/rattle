@@ -1,0 +1,80 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleDenotation.Platform use Event
+from RattleWasm.Module use Bytes
+from RattleWasmHello.Host use is_interrupted, permits, retry_errno, translate, translated
+from RattleWasmWhole.Input use stack, text
+from RattleWasmWhole.Machine use
+    Control, advances, again, done, error, excess, interrupted, next, send, sends_suffix, stalled
+from RattleWasmWhole.Module use binary, count, top
+from RattleWasmWhole.Trace use Calls, Runs, Safe, record_call, respond, safe, start
+from RattleWasmWrite use reply_allowed, request, valid as allowed_count, write
+from native.Bool use eqb, ltb
+from native.List use drop, length-drop
+from std.Bool use cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use refl, subst, sym, ◌≡◌
+
+-- For each live cursor the emitted argument and memory operations yield
+-- exactly the next write, and the Linux syscall table accepts the reply.
+abbrev Step : Type 0
+Step =
+    (i : ℕ)
+    → i < count
+    → (e w : ℕ) → permits (count - i) e w
+    → (events : List Event) → write.allows events (record_call (request 1 (drop i text)) e w) ≡ true
+
+allowed : Step
+allowed i live e w ok events =
+    let same = length-drop i text in
+    let valid = translated (count - i) e w ok in
+    (reply_allowed events 1 (drop i text) (translate e w) (omega same)
+      (subst (λ size. allowed_count size (translate e w)) (sym same) valid)).1
+
+pub record Refines (bytes literal : Bytes) (size : ℕ) : Type 0 where
+  pub entry : literal ≡ text
+  pub bounds : size ≡ stack
+  pub nonempty : 0 < count
+  pub limit : count ≤ 64
+  pub room : 16 ≤ stack
+  pub fits : top ≤ 1073741824
+  pub emitted : bytes ≡ binary
+  pub calls : (i : ℕ) → i < count → send i ≡ some (request 1 (drop i literal))
+  pub replies : Step
+  pub retry_errno : (e w : ℕ) → is_interrupted (translate e w) ≡ cond (eqb e 27) 1 0
+  pub interrupted : (i w : ℕ) → next i 27 w ≡ again i
+  pub fatal : (i e w : ℕ) → eqb (suc e) 27 ≡ false → next i (suc e) w ≡ done 1
+  pub stalled : (i : ℕ) → next i 0 0 ≡ done 1
+  pub oversized : (i n : ℕ) → i < count → count - i < n → next i 0 n ≡ done 1
+  pub progress : (i n : ℕ)
+      → i < count
+      → 0 < n
+      → n ≤ count - i
+      → next i 0 n ≡ cond (ltb (i + n) count) (again (i + n)) (done 0)
+  pub invariant : {xs : Calls} {k : ℕ} {state : Control} → Runs xs k state → Safe xs k state
+  pub bound : {xs : Calls} {k i : ℕ} → Runs xs k (again i) → k < count
+  pub full : Runs [ record_call (request 1 literal) 0 count ] 1 (done 0)
+
+pub certify : (bytes : Bytes) → bytes ≡ binary → Refines bytes text stack
+certify bytes emitted = record {
+  entry = refl;
+  bounds = refl;
+  nonempty = omega;
+  limit = omega;
+  room = omega;
+  fits = omega;
+  emitted = emitted;
+  calls = sends_suffix;
+  replies = allowed;
+  retry_errno = retry_errno;
+  interrupted = interrupted;
+  fatal = error;
+  stalled = stalled;
+  oversized = excess;
+  progress = advances;
+  invariant = safe;
+  bound = λ ran. omega ((safe ran).progress, (safe ran).live);
+  full = respond start (request 1 text) refl 0 count omega;
+}

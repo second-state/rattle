@@ -118,6 +118,19 @@ With a working stdout you should see `Hello, World!`. The [AnTT certificate](../
 
 To run it without a compiler, download the **verified-hello** artifact from a successful [WasmEdge workflow run](https://github.com/second-state/rattle/actions/workflows/wasmedge.yml), unpack it and run `wasmedge verified_hello.wasm`. The adjacent `.proof.json` records the inputs and verdict. Rechecking requires a source checkout at that revision.
 
+## Retry short writes
+
+[This version](verified_write_all.rt) uses `std::io::write_all(1, bytes)`. It retries the remaining bytes after a short write and the same bytes after an interruption. It exits with 0 when the host has acknowledged every byte. Zero progress and other errors give status 1.
+
+```sh
+./wasm.sh verify-write-all examples/verified_write_all.rt build/verified_write_all.wasm
+./wasm.sh recheck-write-all examples/verified_write_all.rt build/verified_write_all.wasm
+wasmedge build/verified_write_all.wasm
+wasmedge build/verified_write_all.wasm > /dev/full  # Linux, expect status 1
+```
+
+The **verified-write-all** workflow artifact contains the module and its report. AnTT checks the exact bytes against the [descriptor write contract](../compiler/backend/wasm/refinement/README.md#check-write_all). This assumes the library contract and cleanup behavior. It leaves the library's MIR execution and the buffered `stdout().write_all()` path outside the proof. A host that blocks or repeatedly interrupts the call can prevent termination.
+
 ## Source and proofs
 
 The table describes what Bazel checks in the native build. The SDK and `wasm.sh` skip proof checking for all five demos.

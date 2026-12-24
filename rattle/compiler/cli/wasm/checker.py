@@ -17,6 +17,10 @@ HELLO = WRITE | {"RattleWasm.Module", "RattleWasmHello", "RattleWasmHello.Input"
                  "RattleWasmHello.Program", "RattleWasmHello.Calls", "RattleWasmHello.Machine",
                  "RattleWasmHello.Behavior", "RattleWasmHello.Host", "RattleWasmHello.Wasm",
                  "RattleWasmHello.Verify"}
+WHOLE = WRITE | {"RattleWasm.Module", "RattleWasm.Execution", "RattleWasmHello.Host",
+                 "RattleWasmWhole", "RattleWasmWhole.Input", "RattleWasmWhole.Contract",
+                 "RattleWasmWhole.Module", "RattleWasmWhole.Machine", "RattleWasmWhole.Trace",
+                 "RattleWasmWhole.Verify"}
 ANTT = os.environ.get("ANTT") or str(ROOT / "build/cargo/release/antt")
 
 
@@ -82,10 +86,30 @@ def project(folder, text):
     return source
 
 
-def hello_project(folder, inputs, certificate):
-    """Re-elaborate the entire single-write proof for this concrete MIR and file."""
+def check_contract():
+    """Keep the standalone AnTT declarations synchronized with the library contract."""
+    def declarations(path):
+        return "\n".join(line for line in path.read_text().splitlines()
+                         if not line.lstrip().startswith("--"))
+
+    original = declarations(ROOT / "library/std/specs/System/Io.antt")
+    excerpt = declarations(THEORY / "whole/src/Contract.antt")
+    parts = []
+    for first, following in [("abbrev pub count_of :", "abbrev pub bytes_read :"),
+                             ("abbrev pub decode :", "abbrev pub error_number :"),
+                             ("pub record Writes ", "pub record Scatters ")]:
+        start = original.index(first)
+        parts.append(original[start:original.index(following, start)])
+    if " ".join(parts).split() != excerpt[excerpt.index("abbrev pub count_of :"):].split():
+        raise ValueError("the standalone write contract differs from std's IO specification")
+
+
+def write_project(folder, inputs, certificate, *, whole=False):
+    """Check a concrete write in a private copy of the selected theory."""
     ensure_table()
-    theory = THEORY / "hello"
+    if whole:
+        check_contract()
+    theory = THEORY / ("whole" if whole else "hello")
     (folder / "antt-project.json").write_text(json.dumps(rebased(theory)))
     source = folder / "src"
     shutil.copytree(theory / "src", source)

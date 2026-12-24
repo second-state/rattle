@@ -8,8 +8,8 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "compiler/cli/wasm"))
-from checker import (ANTT, HELLO, REFINEMENT, ROOT, THEORY, WRITE, check, ensure_table,
-                     hello_project, project)
+from checker import (ANTT, HELLO, REFINEMENT, ROOT, THEORY, WHOLE, WRITE, check, check_contract,
+                     ensure_table, project, write_project)
 
 
 def check_write():
@@ -18,18 +18,26 @@ def check_write():
     print(f"AnTT accepted {report['sums']['admitted']} declarations for single-buffer writes.")
     report = check(THEORY / "hello/src", HELLO, ROOT / "build/wasm/proofs/hello.json")
     print(f"AnTT accepted {report['sums']['admitted']} declarations for Hello World.")
-    # Change the encoded vector and the model together. Byte equality alone
-    # would still hold, but execution must disagree with the MIR request.
+    check_contract()
+    report = check(THEORY / "whole/src", WHOLE, ROOT / "build/wasm/proofs/whole.json")
+    print(f"AnTT accepted {report['sums']['admitted']} declarations for write_all.")
+    # Change the encoding and the instruction model together. Byte equality
+    # alone would still hold, but the behavioral proof must fail.
+    reject_change("hello", "Wasm", "little count", "little (count - 1)", "progress")
+    reject_change("whole", "Module", "word 27, eq, retry", "word 27, eq, fail", "interrupted")
+
+
+def reject_change(theory, module, before, after, lemma):
     with tempfile.TemporaryDirectory() as work:
-        inputs = (THEORY / "hello/src/Input.antt").read_text()
-        source = hello_project(Path(work), inputs, "")
-        wasm = source / "Wasm.antt"
-        wasm.write_text(wasm.read_text().replace("little count", "little (count - 1)"))
+        inputs = (THEORY / theory / "src/Input.antt").read_text()
+        source = write_project(Path(work), inputs, "", whole=theory == "whole")
+        wasm = source / f"{module}.antt"
+        wasm.write_text(wasm.read_text().replace(before, after))
         result = subprocess.run([ANTT, "check", "--no-cache", source], capture_output=True, text=True)
         log = result.stdout + result.stderr
-        if result.returncode != 1 or "TypeMismatch: in `progress`" not in log:
-            sys.exit(f"expected a failed proof of the write request\n{log}")
-        print("AnTT rejected the shortened write request in the instruction model.")
+        if result.returncode != 1 or f"TypeMismatch: in `{lemma}`" not in log:
+            sys.exit(f"expected a failed proof of {lemma}\n{log}")
+        print(f"AnTT rejected the changed {theory} model at {lemma}.")
 
 
 def main():

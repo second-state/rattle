@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Compiles Rattle programs to WebAssembly modules, which WasmEdge and other hosts of WASI's first preview
-# can run. Only the explicit verify-mir path checks a translation certificate.
+# can run. Only the explicit verification commands check certificates.
 #
 #   ./wasm.sh setup COMPILER           builds what the other two need, with build/rattle or an earlier stage
 #   ./wasm.sh runtime library/wasi     rebuilds the runtime alone
@@ -10,6 +10,9 @@
 #   ./wasm.sh FOLDER:NAME OUTPUT.wasm  compiles the program that a BUILD.bazel calls so
 #   ./wasm.sh verify-mir INPUT OUTPUT  checks a constant return or one literal write before publishing
 #   ./wasm.sh recheck-mir INPUT OUTPUT  verifies an existing module and report against fresh MIR
+#
+#   ./wasm.sh verify-write-all INPUT OUTPUT   checks the descriptor write_all contract
+#   ./wasm.sh recheck-write-all INPUT OUTPUT  rechecks a saved contract certificate
 #
 # Words after these are options of the last step, such as `--stack-size BYTES`.
 
@@ -191,9 +194,9 @@ write_module() {
   fi
 }
 
-[ $# -ge 2 ] || fail "usage: ./wasm.sh setup COMPILER | ./wasm.sh runtime library/wasi | ./wasm.sh [verify-mir|recheck-mir] SOURCE.rt|FOLDER:NAME OUTPUT.wasm [OPTION]..."
+[ $# -ge 2 ] || fail "usage: ./wasm.sh setup COMPILER | ./wasm.sh runtime library/wasi | ./wasm.sh [verify-mir|recheck-mir|verify-write-all|recheck-write-all] SOURCE.rt|FOLDER:NAME OUTPUT.wasm [OPTION]..."
 verification=
-if [ "$1" = verify-mir ] || [ "$1" = recheck-mir ]; then
+if [[ $1 = verify-mir || $1 = recheck-mir || $1 = verify-write-all || $1 = recheck-write-all ]]; then
   verification=$1
   shift
   if [[ $# != 2 && ( $# != 4 || $3 != --stack-size ) ]]; then

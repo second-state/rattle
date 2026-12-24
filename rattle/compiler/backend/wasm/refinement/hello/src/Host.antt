@@ -5,9 +5,9 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌<◌, ◌≤◌
 from RattleIntegers.Integer use negsuc, pos
 from RattleWasmWrite use Reply, failed, moved, result, valid
-from native.Bool use ltb
-from native.List use get_or
-from std.Bool use Bool, and-eq-true_iff, true, ◌&&◌
+from native.Bool use eq_of_all_below, eqb, ltb
+from native.List use get_or, get_or-eq_default
+from std.Bool use Bool, and-eq-true_iff, cond, false, true, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Path use refl, ◌≡◌
 
@@ -47,3 +47,23 @@ success n = refl
 
 denied : (n : ℕ) → result (translate 76 n) ≡ negsuc 8
 denied n = refl
+
+-- An interrupted Linux write has errno 4. Check the reverse direction
+-- as well, including the fallback used for unknown Preview 1 errors.
+abbrev pub is_interrupted : Reply → ℕ
+is_interrupted (failed e) = cond (eqb e 3) 1 0
+is_interrupted _ = 0
+
+pub retry_errno : (e w : ℕ) → is_interrupted (translate e w) ≡ cond (eqb e 27) 1 0
+retry_errno zero w = refl
+retry_errno (suc e) w = split (ltb e 76) refl
+  where
+    split : (under : Bool)
+        → ltb e 76 ≡ under
+        → is_interrupted (translate (suc e) w) ≡ cond (eqb (suc e) 27) 1 0
+    split true known =
+        eq_of_all_below 76 (λ i. is_interrupted (translate (suc i) w))
+          (λ i. cond (eqb (suc i) 27) 1 0) refl e grind_qf
+    split false unknown =
+        let other : eqb (suc e) 27 ≡ false = grind_qf in
+        rw (get_or-eq_default errors 22 {n = e} grind_qf, other) refl

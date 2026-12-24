@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 
-from checker import HELLO, REFINEMENT, check, hello_project, project
+from checker import HELLO, REFINEMENT, WHOLE, check, project, write_project
 
 
 def numbers(data):
@@ -39,7 +39,8 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def single_write(work, module, stack, payload):
+def write_certificate(work, module, stack, payload, whole):
+    library = "RattleWasmWhole" if whole else "RattleWasmHello"
     inputs = f"""from Prim.Native.Nat use ℕ
 from std.List use List, [], ◌∷◌
 
@@ -50,7 +51,7 @@ abbrev pub stack : ℕ
 stack = {stack}
 """
     proof = f"""from RattleWasm.Module use Bytes
-from RattleWasmHello.Verify use Refines, certify
+from {library}.Verify use Refines, certify
 from std.List use [], ◌∷◌
 from std.Path use refl
 
@@ -60,8 +61,18 @@ bytes = {numbers(module)}
 proof : Refines bytes {numbers(payload)} {stack}
 proof = certify bytes refl
 """
-    source = hello_project(work, inputs, proof)
-    verdict = check(source, HELLO | {"RattleWasmHello.Certificate"})
+    source = write_project(work, inputs, proof, whole=whole)
+    verdict = check(source, (WHOLE if whole else HELLO) | {library + ".Certificate"})
+    if whole:
+        return verdict, proof, {
+            "input_module": inputs,
+            "contract": "std::io::write_all (WritesOn, GivesUp)",
+            "request": {"import": "fd_write", "descriptor": 1, "bytes": list(payload),
+                        "retry": "remaining suffix on short write, unchanged suffix on EINTR"},
+            "exit_status": {"complete": 0, "zero_progress_or_error": 1},
+            "progress": "termination requires returning host calls and finitely many interruptions",
+            "mir_execution_checked": False,
+        }
     return verdict, proof, {
         "input_module": inputs,
         "request": {"import": "fd_write", "calls": 1, "descriptor": 1, "bytes": list(payload)},
@@ -70,14 +81,17 @@ proof = certify bytes refl
 
 
 def verify(mode, crate, candidate, output, *inputs):
-    if mode not in ("verify-mir", "recheck-mir"):
+    if mode not in ("verify-mir", "recheck-mir", "verify-write-all", "recheck-write-all"):
         raise ValueError("unknown verification mode")
     work = candidate.parent
     kind, code, requested, depth, *literal = (work / "witness").read_text().split()
     code, requested = int(code), int(requested)
     payload = bytes(map(int, literal))
     constant = kind == "constant-u8-v1" and not payload and 0 <= code <= 255
-    writing = kind == "literal-write-v1" and 1 <= len(payload) <= 64 and code == 0
+    whole = kind == "write-all-contract-v1"
+    if whole != mode.endswith("-write-all"):
+        raise ValueError("write_all contract certificates require a matching write_all entry and mode")
+    writing = (whole or kind == "literal-write-v1") and 1 <= len(payload) <= 64 and code == 0
     if not (constant or writing) or depth != "128":
         raise ValueError("unsupported MIR witness or type depth")
     stack = (requested + 15) // 16 * 16
@@ -88,28 +102,33 @@ def verify(mode, crate, candidate, output, *inputs):
     if not inputs or not all(path.endswith(".mir") for path in inputs):
         raise ValueError("expected the compiler's MIR input list")
 
-    recheck = mode == "recheck-mir"
+    recheck = mode.startswith("recheck-")
     evidence = output.with_name(output.name + ".proof.json")
     path = output if recheck else candidate
     # Bound rechecking costs even if the supplied file isn't a candidate.
     if path.stat().st_size > 512 or len(crate.encode()) > 128:
         raise ValueError("outside the MIR certificate size limit")
     module = path.read_bytes()
-    if writing:
-        verdict, text, details = single_write(work, module, stack, payload)
+    if whole:
+        verdict, text, details = write_certificate(work, module, stack, payload, True)
+        host = ("WASI fd_write with a valid count on success, proc_exit and normal _start return. "
+                "Trust the caller projection, std::io::write_all contract and Result cleanup")
+    elif writing:
+        verdict, text, details = write_certificate(work, module, stack, payload, False)
         host = "WASI fd_write returns an error or a count within the request, normal _start return"
     else:
         text = certificate(module, crate, stack, code)
         verdict = check(project(work, text), REFINEMENT | {"WasmCertificate"})
         details = {}
         host = "WASI proc_exit and normal _start return"
+    if not whole:
+        details["exit_status"] = code
     report = {
         **details,
         "scope": kind,
         "entry": crate + "::main",
         "mir_target": "x86_64-linux",
         "module_target": "wasm32-wasip1",
-        "exit_status": code,
         "requested_stack": requested,
         "stack": stack,
         "max_type_depth": int(depth),
@@ -138,7 +157,8 @@ def verify(mode, crate, candidate, output, *inputs):
             proof.write_text(encoded)
             proof.replace(evidence)
             wasm.replace(output)
-    print(f"AnTT accepted {crate}::main -> exit {code} ({kind}, {len(module)} Wasm bytes).")
+    summary = "write_all contract, success 0 or failure 1" if whole else f"exit {code}"
+    print(f"AnTT accepted {crate}::main -> {summary} ({kind}, {len(module)} Wasm bytes).")
     print(f"Proof report: {evidence}")
 
 

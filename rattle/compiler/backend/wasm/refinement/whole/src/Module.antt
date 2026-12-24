@@ -1,0 +1,99 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The two locals are the acknowledged prefix length and a temporary.
+-- The loop is inside one block. Its two branch depths retry and fail.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌/◌
+from RattleWasm.Module use Bytes, leb, section, sized, start_name
+from RattleWasmWhole.Input use stack, text
+from native.List use length
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub top : ℕ
+top = 1024 + stack
+
+abbrev pub base : ℕ
+base = top + 16
+
+abbrev pub count : ℕ
+count = length text
+
+abbrev pub pages : ℕ
+pages = (base + count + 65535) / 65536
+
+pub data Op : Type 0 where
+  word : ℕ → Op
+  cursor temp save_cursor save_temp load store add sub lt eq eqz : Op
+  retry fail return write exit trap : Op
+
+abbrev opcode : Op → Bytes
+opcode (word x) = 65 ∷ leb 4 64 x
+opcode cursor = [ 32, 0 ]
+opcode temp = [ 32, 1 ]
+opcode save_cursor = [ 34, 0 ]
+opcode save_temp = [ 34, 1 ]
+opcode load = [ 40, 2, 0 ]
+opcode store = [ 54, 2, 0 ]
+opcode add = [ 106 ]
+opcode sub = [ 107 ]
+opcode lt = [ 73 ]
+opcode eq = [ 70 ]
+opcode eqz = [ 69 ]
+opcode retry = [ 13, 0 ]
+opcode fail = [ 13, 1 ]
+opcode return = [ 15 ]
+opcode write = [ 16, 0 ]
+opcode exit = [ 16, 1 ]
+opcode trap = [ 0 ]
+
+abbrev encode : List Op → Bytes
+encode [] = []
+encode (op ∷ ops) = opcode op ++ encode ops
+
+abbrev pub before : List Op
+before = [ word top, word base, cursor, add, store, word (top + 4), word count, cursor, sub, store,
+    word 1, word top, word 1, word (top + 8), write ]
+
+abbrev pub after : List Op
+after = [ save_temp, word 27, eq, retry, temp, fail, word (top + 8), load, save_temp, eqz, fail,
+    word count, cursor, sub, temp, lt, fail, cursor, temp, add, save_cursor, word count, lt, retry,
+    return ]
+
+abbrev pub failure : List Op
+failure = [ word 1, exit, trap ]
+
+abbrev body : Bytes
+body =
+    [ 1, 2, 127, 2, 64, 3, 64 ]
+    ++ encode before
+    ++ encode after
+    ++ [ 11, 11 ]
+    ++ encode failure
+    ++ [ 11 ]
+
+abbrev wasi : Bytes
+wasi = sized [ 119, 97, 115, 105, 95, 115, 110, 97, 112, 115, 104, 111, 116, 95, 112, 114, 101, 118,
+    105, 101, 119, 49 ]
+
+abbrev fd_write : Bytes
+fd_write = sized [ 102, 100, 95, 119, 114, 105, 116, 101 ]
+
+abbrev proc_exit : Bytes
+proc_exit = sized [ 112, 114, 111, 99, 95, 101, 120, 105, 116 ]
+
+abbrev pub binary : Bytes
+binary =
+    [ 0, 97, 115, 109, 1, 0, 0, 0 ]
+    ++ section 1 [ 3, 96, 4, 127, 127, 127, 127, 1, 127, 96, 1, 127, 0, 96, 0, 0 ]
+    ++ section 2 ([ 2 ] ++ wasi ++ fd_write ++ [ 0, 0 ] ++ wasi ++ proc_exit ++ [ 0, 1 ])
+    ++ section 3 [ 1, 2 ]
+    ++ section 4 [ 1, 112, 1, 1, 1 ]
+    ++ section 5 ([ 1, 0 ] ++ leb 4 128 pages)
+    ++ section 6
+        ([ 2, 127, 1 ] ++ opcode (word top) ++ [ 11, 127, 1 ] ++ opcode (word 1024) ++ [ 11 ])
+    ++ section 7
+        ([ 2 ] ++ sized [ 109, 101, 109, 111, 114, 121 ] ++ [ 2, 0 ] ++ start_name ++ [ 0, 2 ])
+    ++ section 10 ([ 1 ] ++ sized body)
+    ++ section 11 ([ 1, 0 ] ++ opcode (word base) ++ [ 11 ] ++ sized text)
+    ++ section 0 (
+        sized [ 110, 97, 109, 101 ]
+        ++ section 1 ([ 3, 0 ] ++ fd_write ++ [ 1 ] ++ proc_exit ++ [ 2 ] ++ start_name))

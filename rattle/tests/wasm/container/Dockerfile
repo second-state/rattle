@@ -12,6 +12,12 @@ RUN curl -fsSL https://github.com/WasmEdge/WasmEdge/releases/download/0.19.0/Was
     && echo '975db8d1f126d3f86c3bcea793c497db47197b5d0f8ac8d451e9a085923ab9ee  /tmp/wasmedge.tar.gz' | sha256sum -c - \
     && mkdir -p /opt/wasmedge && tar -xzf /tmp/wasmedge.tar.gz -C /opt/wasmedge && rm /tmp/wasmedge.tar.gz
 ENV PATH=/opt/wasmedge/bin:$PATH LD_LIBRARY_PATH=/opt/wasmedge/lib64:/opt/wasmedge/lib
+ENV WASMEDGE_SDK=/opt/wasmedge
+
+# Exercise the exact modules through the WasmEdge C API with scripted replies.
+FROM checks AS integration
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
 
 FROM checks AS compiler
 RUN apt-get update && apt-get install -y --no-install-recommends \

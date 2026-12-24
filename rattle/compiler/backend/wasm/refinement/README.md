@@ -22,6 +22,31 @@ The kernel checks [`Refines`](hello/src/Verify.antt) for each file. The proof ha
 2. [Host.antt](hello/src/Host.antt) projects the WASI errno and count into a Linux reply. On success the count must be at most the length requested. On failure the count slot is irrelevant. The projection maps missing rights to `EBADF`. The module drops the errno and never reads the count.
 3. [Program.antt](hello/src/Program.antt) reifies the matching MIR. [Calls.antt](hello/src/Calls.antt) and [Machine.antt](hello/src/Machine.antt) follow the real MIR denotation through the static lookup, helper calls, Linux write and return. [Behavior.antt](hello/src/Behavior.antt) exhibits a fair run explaining the terminal request, reply and exit status under `RattleBehavior.Allows`.
 
+## Check write_all
+
+The [descriptor example](../../../../examples/verified_write_all.rt) returns 0 for `Ok(())` and 1 for `Err(_)`. The contract commands are deliberately separate from `verify-mir`. Each mode rejects an entry or report for the other scope.
+
+```sh
+./wasm.sh verify-write-all examples/verified_write_all.rt build/verified_write_all.wasm
+./wasm.sh recheck-write-all examples/verified_write_all.rt build/verified_write_all.wasm
+wasmedge build/verified_write_all.wasm
+```
+
+The [caller projection](../src/write_all.rt) checks the packed MIR of the entire entry, including the slice, descriptor, result switch and cleanup call. It accepts an immutable literal of 1 through 64 bytes. The specialized loop imports `fd_write` and `proc_exit`. AnTT checks [`Refines`](whole/src/Verify.antt) for the complete file against the descriptor contract.
+
+| Host reply | Next action |
+|---|---|
+| Positive count within the request | Advance by that many bytes. Return 0 when the suffix is empty. |
+| WASI `EINTR` (27) | Retry the same suffix. The Linux projection gives `EINTR` (4). |
+| Zero progress or any other error | Stop with status 1. Ignore the count on an error. |
+| Count exceeding the request | Reject with status 1. The host contract rules this out. |
+
+[Module.antt](whole/src/Module.antt) encodes the instructions that [Machine.antt](whole/src/Machine.antt) evaluates. The evaluator checks both aligned stores to the vector, the call arguments, the count load, 32-bit arithmetic and the branch depths. For any live cursor the request contains the entire remaining suffix. The Linux write table permits each translated reply.
+
+[Trace.antt](whole/src/Trace.antt) proves the loop invariant for arbitrary finite sequences of permitted replies. A successful trace satisfies `WritesOn` with no bytes left. Concatenating the acknowledged prefixes yields exactly the original bytes. A failed trace satisfies `GivesUp` and leaves a nonempty suffix. For a payload of length N, fewer than N non-interrupted replies can have occurred while the loop is still running. Termination requires returning host calls and only finitely many interruptions. There is no retry cap.
+
+The [checker](../../../cli/wasm/checker.py) compares the standalone [contract definitions](whole/src/Contract.antt) with [the library's definitions](../../../../library/std/specs/System/Io.antt) before checking a certificate. This scope trusts the projection of the caller, the [function's I/O contract](../../../../library/std/src/io.rt) and cleanup of its result. It leaves the library's MIR machine steps, source contract verification and the buffered `stdout().write_all()` implementation open. The report records `mir_execution_checked: false`.
+
 ## Check a constant return
 
 ```sh
@@ -34,9 +59,9 @@ This case accepts an exact MIR entry returning any constant `u8`. It needs enoug
 
 ## Build and recheck
 
-Both commands accept a source file or a target, with an optional `--stack-size BYTES`. The first writes the checked bytes and an adjacent `.proof.json` only after a fresh AnTT verdict. The second rebuilds the MIR, checks the bytes **on disk** against a newly generated theorem, then compares the module and report with the rebuild. Use the same options. The checker never executes a proof from the report. Treat a missing or mismatched report as a failed recheck. The SHA-256 values identify the inputs and module for auditing.
+Each command pair accepts a source file or a target, with an optional `--stack-size BYTES`. The first writes the checked bytes and an adjacent `.proof.json` only after a fresh AnTT verdict. The second rebuilds the MIR, checks the bytes **on disk** against a newly generated theorem, then compares the module and report with the rebuild. Use the same options. The checker never executes a proof from the report. Treat a missing or mismatched report as a failed recheck. The SHA-256 values identify the inputs and module for auditing.
 
-Both fragments use a single thread with no foreign code, input or heap. The driver requires a nonzero stack and caps crate names at 128 UTF-8 bytes and modules at 512 bytes. It rejects other MIR. Ordinary `./wasm.sh INPUT OUTPUT` and the prebuilt SDK still skip verification.
+All three fragments use a single thread with no foreign code, input or heap. The driver requires a nonzero stack and caps crate names at 128 UTF-8 bytes and modules at 512 bytes. It rejects other MIR. Ordinary `./wasm.sh INPUT OUTPUT` and the prebuilt SDK still skip verification.
 
 ## First milestone
 
@@ -56,7 +81,8 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 
 - [x] [Check the single-buffer write contract](write/src/Lib.antt) against the Linux syscall table used by MIR. Given a nonempty buffer with representable fields and matching memory, the model preserves the requested length. It admits partial writes, zero progress and translated Linux errors, including the mapping of missing rights to `EBADF`. A successful count larger than the request is rejected.
 - [x] Connect the specialized `fd_write` module to the MIR trace for [Hello World](#check-hello-world). [hello.py](../../../../tests/wasm/hello.py) checks real modules, compares the ordinary build in all three modes, exercises the two length limits and rejects altered inputs, files and reports.
-- [ ] Cover the general [WASI write implementation](../../../../library/wasi/src/files.rt), including how callers use the count and handle errors. Extend the proof to `write_all` with retries and explicit progress assumptions.
+- [x] Prove the [descriptor write_all contract](#check-write_all) for the specialized loop. [write_all_host.c](../../../../tests/wasm/write_all_host.c) feeds the same scripted replies to this module and an ordinary build of the example under WasmEdge.
+- [ ] Relate all iterations to the MIR machine and prove the general [WASI write implementation](../../../../library/wasi/src/files.rt). Cover the buffered path with its locking and flush behavior.
 - [ ] Prove scalar operations, calls, control flow, memory bounds and the representation of MIR's 64-bit pointers in Wasm32 linear memory.
 - [ ] Define how traps, resource refusals, divergence and scheduling relate to MIR. Restrict claims to supported programs until the serial scheduler can justify the required progress properties.
 
@@ -66,7 +92,8 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 python3 -B tests/wasm/proofs.py
 python3 -B tests/wasm/certificates.py
 python3 -B tests/wasm/hello.py
+python3 -B tests/wasm/write_all.py
 python3 -B tests/wasm/finish.py
 ```
 
-The Bazel targets under `//compiler/backend/wasm/refinement` are `:refinement_test`, `/write:write_test` and `/hello:hello_test`. The [workflow](../../../../../.github/workflows/wasmedge.yml) builds AnTT from source. Integration requires the proof job and checks each module with that checker. It saves the sample module and its report as the `verified-hello` artifact. The [local suite](../../../../tests/wasm/check.sh) runs the proof checks when AnTT is installed or `ANTT` is set. Both verification commands always require AnTT.
+The Bazel targets under `//compiler/backend/wasm/refinement` are `:refinement_test`, `/write:write_test`, `/hello:hello_test` and `/whole:whole_test`. The [workflow](../../../../../.github/workflows/wasmedge.yml) builds AnTT from source. Integration requires the proof job and checks each module with that checker. It saves each sample module with its report in the `verified-hello` and `verified-write-all` artifacts. The [local suite](../../../../tests/wasm/check.sh) runs the proof checks when AnTT is installed or `ANTT` is set. All verification commands require AnTT.
