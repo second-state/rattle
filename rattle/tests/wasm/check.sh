@@ -29,11 +29,11 @@ for mode in interpreter jit; do
 done
 if "$quick"; then exit 0; fi
 
-# A source bootstrap provides AnTT. The standalone SDK has no proof checker.
-if [ -x build/cargo/release/antt ]; then
-  build/cargo/release/antt check --no-cache compiler/backend/wasm/refinement/src
+# An explicit checker path is mandatory in CI. A local SDK may lack AnTT.
+if [ -n "${ANTT:-}" ] || [ -x build/cargo/release/antt ]; then
+  python3 -B tests/wasm/proofs.py
 else
-  echo "Skipping the AnTT exit model check (no bootstrap AnTT binary)"
+  echo "Local runtime tests only. Set ANTT to check the refinement proofs."
 fi
 python3 -B tests/wasm/finish.py
 

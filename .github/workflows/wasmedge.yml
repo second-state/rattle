@@ -3,12 +3,14 @@ name: WasmEdge
 on:
   pull_request:
     paths:
+      - 'antt/**'
       - 'rattle/**'
       - '.github/workflows/wasmedge.yml'
   push:
     branches: [main]
     tags: ['wasmedge-sdk-v*']
     paths:
+      - 'antt/**'
       - 'rattle/**'
       - '.github/workflows/wasmedge.yml'
   schedule:
@@ -42,14 +44,51 @@ jobs:
               tests/wasm/check.sh --quick
             '
 
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build the checker with antt/rust-toolchain.toml
+        working-directory: antt
+        run: |
+          cargo build --locked --release -p antt --config profile.release.lto=false \
+            --config profile.release.codegen-units=16 --config profile.release.opt-level=1
+      - name: Check all Wasm refinement proofs without cached verdicts
+        working-directory: rattle
+        env:
+          ANTT: ${{ github.workspace }}/antt/target/release/antt
+        run: python3 -B tests/wasm/proofs.py
+      - name: Pass the checked revision's AnTT binary to the module tests
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: antt-linux
+          path: antt/target/release/antt
+          if-no-files-found: error
+          retention-days: 1
+      - name: Save AnTT verdict
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: wasmedge-proof-report
+          path: rattle/build/wasm/proofs/refinement.json
+          if-no-files-found: warn
+
   integration:
-    needs: quick
+    needs: [quick, proof]
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: antt-linux
+          path: rattle/build/cargo/release
+      - run: chmod +x rattle/build/cargo/release/antt
       - name: Verify the seed compiler and generated inputs
         working-directory: ${{ runner.temp }}
         run: |
@@ -71,7 +110,7 @@ jobs:
         run: |
           docker run --rm --network none --user "$(id -u):$(id -g)" \
             --volume "$GITHUB_WORKSPACE:/work" --workdir /work/rattle \
-            rattle-checks tests/wasm/check.sh
+            --env ANTT=/work/rattle/build/cargo/release/antt rattle-checks tests/wasm/check.sh
       - name: Verify the unpacked SDK and reproduce the five demo modules
         env:
           SDK_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
