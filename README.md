@@ -21,6 +21,24 @@ This repository contains several major artifacts:
 | [`antt/`](antt/README.md) | AnTT, the dependent type theory and proof assistant in which contracts and proofs are written |
 | [`x86-model/`](x86-model/README.md) | A formal model of x86 processors and Linux processes, in both Lean and AnTT |
 
+## Quick start with WasmEdge
+
+Run a Rattle HTTP server from a single WebAssembly module. Install [WasmEdge 0.19.0](https://github.com/WasmEdge/WasmEdge/releases/tag/0.19.0) and [download the five prebuilt demos](https://github.com/second-state/rattle/releases/download/wasmedge-demo-v1/rattle-wasmedge-demo.zip). You can skip building the Rattle compiler.
+
+From the folder containing the ZIP, run these commands on a trusted network. The server listens on all interfaces.
+
+```sh
+unzip rattle-wasmedge-demo.zip
+cd rattle-wasmedge-demo
+wasmedge wasi_http.wasm 18080
+```
+
+Open [http://127.0.0.1:18080/](http://127.0.0.1:18080/), enter `Hello WasmEdge` and click **Upper case**. The browser shows `HELLO WASMEDGE` and the terminal logs `POST /upper`. Press Ctrl+C to stop the server.
+
+<img src="rattle/examples/wasmedge/wasmedge-http.gif" width="520" alt="The Rattle HTTP server handles Upper case, Reverse, Count and Echo requests from the browser. The terminal shows each POST.">
+
+[Try the notes app, calculator, text tools and terminal task list](rattle/examples/WASM.md) or [read the server source](rattle/examples/wasi_http/src/main.rs). The WebAssembly backend is experimental. Rattle's proofs do not cover the generated Wasm modules.
+
 ## Overview
 
 Rattle functions are annotated with `requires` and `ensures` contracts, which are expressed in AnTT. For example, this accessor of [a `Vec`](rattle/tests/programs/vec/vec/src/lib.rt) has no bounds check, since each caller proves that the index is in bounds.

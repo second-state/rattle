@@ -1,6 +1,52 @@
 # Examples for WebAssembly
 
-Programs that are written for the `wasm32-wasi` target and run in [WasmEdge](https://github.com/WasmEdge/WasmEdge). Each uses only the standard library.
+These five Rattle programs run on [WasmEdge](https://github.com/WasmEdge/WasmEdge). Each uses only the standard library.
+
+## Run the prebuilt demos
+
+Install [WasmEdge 0.19.0](https://github.com/WasmEdge/WasmEdge/releases/tag/0.19.0) and put `wasmedge` on your PATH. [Download the ZIP](https://github.com/second-state/rattle/releases/download/wasmedge-demo-v1/rattle-wasmedge-demo.zip) or use the commands below. The [release](https://github.com/second-state/rattle/releases/tag/wasmedge-demo-v1) includes the ZIP checksum and a [Markdown snippet for pull requests](wasmedge/PR-DEMO.md).
+
+```sh
+curl -fLO https://github.com/second-state/rattle/releases/download/wasmedge-demo-v1/rattle-wasmedge-demo.zip
+unzip rattle-wasmedge-demo.zip
+cd rattle-wasmedge-demo
+```
+
+Both servers listen on all network interfaces and serve one connection at a time without TLS. Use a trusted network and stop each server with Ctrl+C.
+
+### A web page and its server in one module
+
+```sh
+wasmedge wasi_http.wasm 18080
+```
+
+Open [the text demo](http://127.0.0.1:18080/), type `Hello WasmEdge` and click **Upper case**. The browser posts the text to the Rattle program running in WasmEdge. Watch for `POST /upper` in the terminal. To send the same request from another terminal, run `curl -d 'Hello WasmEdge' http://127.0.0.1:18080/upper`.
+
+![Text transformations in the browser alongside the WasmEdge HTTP request log](wasmedge/wasmedge-http.gif)
+
+### A notes app with a JSON API
+
+```sh
+wasmedge --dir public:public:readonly web_demo.wasm 18081 public
+```
+
+Open [the notes app](http://127.0.0.1:18081/), add a note and reload the page. Read it back at [`/api/notes`](http://127.0.0.1:18081/api/notes). Remove it in the app and refresh the JSON to see the change. The server keeps notes in memory until it exits. The `--dir` option gives it read-only access to the bundled web assets.
+
+![Two notes in the browser and the corresponding POST and GET requests in the server log](wasmedge/wasmedge-notes.png)
+
+### Three terminal programs
+
+```sh
+wasmedge wasi_calc.wasm eval "2 * (3 + 4) ^ 2 - 10 / 4"
+wasmedge wasi_calc.wasm fib 186
+wasmedge wasi_calc.wasm fib 187
+echo "Hello, WasmEdge" | wasmedge wasi_text.wasm reverse
+wasmedge wasi_tui.wasm
+```
+
+The expression evaluates to `95.5`. Fibonacci number 186 fits in an unsigned 128-bit integer and 187 exceeds the limit. The text tool prints `egdEmsaW ,olleH`. In the task list, enter `add Show WasmEdge`, `done 4` and `quit` on separate lines.
+
+## Source and proofs
 
 | Example | What it is | Proofs |
 |---|---|---|
@@ -12,24 +58,23 @@ Programs that are written for the `wasm32-wasi` target and run in [WasmEdge](htt
 
 A proof is about the source, and about the x86-64 executable that Bazel links. No theorem covers the WebAssembly backend, so a module is a tested translation of proved code. In plain Rattle (`.rt`) an overflow or a bad index is a goal for a proof, and nothing checks it as the program runs, so build such a program with Bazel before trusting its module. In the dialect (`.rs`), both panic.
 
+## Build from source
+
+From `rattle/`, follow the [bootstrap prerequisites](../README.md#building-from-source). If you already have the full compiler, use `./wasm.sh setup build/rattle` in place of the first two commands.
+
 ```sh
-./wasm.sh setup build/rattle    # once
+./bootstrap.sh --stage1
+./wasm.sh setup build/stage1/bootstrap
 ./wasm.sh examples/wasi_calc:wasi_calc wasi_calc.wasm
 ./wasm.sh examples/wasi_http:wasi_http wasi_http.wasm
+./wasm.sh examples/web/demo:web_demo web_demo.wasm
 ./wasm.sh examples/wasi_text:wasi_text wasi_text.wasm
 ./wasm.sh examples/wasi_tui:wasi_tui wasi_tui.wasm
 ```
 
-[`tests/wasm/examples.sh`](../tests/wasm/examples.sh) compiles and tests all of them. On a machine that isn't x86-64 Linux, [a container](../compiler/backend/wasm/README.md#on-another-machine) runs these commands.
+For the notes app, the web assets are in the source tree. Run `wasmedge --dir public:examples/web/demo/public:readonly web_demo.wasm 18081 public` from `rattle/`.
 
-```sh
-wasmedge wasi_calc.wasm eval "2 * (3 + 4) ^ 2 - 10 / 4"      # 95.5
-wasmedge wasi_calc.wasm fib 150
-echo "Hello, wide World" | wasmedge wasi_text.wasm reverse
-wasmedge wasi_http.wasm 8080 &
-curl -d 'some text' http://127.0.0.1:8080/echo
-wasmedge wasi_tui.wasm
-```
+[`tests/wasm/examples.sh`](../tests/wasm/examples.sh) compiles and tests all of them. On a machine that isn't x86-64 Linux, [a container](../compiler/backend/wasm/README.md#on-another-machine) runs these commands.
 
 ## What a module can show
 
