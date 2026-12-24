@@ -2,9 +2,23 @@
 
 These five Rattle programs run on [WasmEdge](https://github.com/WasmEdge/WasmEdge). Each uses only the standard library.
 
+## Watch all five demos
+
+[Download the full video (MP4, 1 min 28 s)](https://github.com/second-state/rattle/releases/download/wasmedge-demo-v1/rattle-wasmedge-demos.mp4) or select a demo to watch it below. We recorded the prebuilt modules running on WasmEdge 0.19.0, edited the timing and added English captions. The videos are silent.
+
+| Start | Demo | Download |
+|---|---|---|
+| 0:00 | [HTTP server](#a-web-page-and-its-server-in-one-module) | [MP4 · 17 s](https://github.com/second-state/rattle/releases/download/wasmedge-demo-v1/wasi_http.mp4) |
+| 0:17 | [Notes app and JSON API](#a-notes-app-with-a-json-api) | [MP4 · 19 s](https://github.com/second-state/rattle/releases/download/wasmedge-demo-v1/web_demo.mp4) |
+| 0:36 | [Calculator](#calculator) | [MP4 · 17 s](https://github.com/second-state/rattle/releases/download/wasmedge-demo-v1/wasi_calc.mp4) |
+| 0:53 | [Text tools](#text-tools) | [MP4 · 15 s](https://github.com/second-state/rattle/releases/download/wasmedge-demo-v1/wasi_text.mp4) |
+| 1:08 | [Terminal task list](#terminal-task-list) | [MP4 · 20 s](https://github.com/second-state/rattle/releases/download/wasmedge-demo-v1/wasi_tui.mp4) |
+
+[Copy the previews into a pull request](wasmedge/PR-DEMO.md) or [verify the MP4 downloads with SHA-256](https://github.com/second-state/rattle/releases/download/wasmedge-demo-v1/videos.sha256).
+
 ## Run the prebuilt demos
 
-Install [WasmEdge 0.19.0](https://github.com/WasmEdge/WasmEdge/releases/tag/0.19.0) and put `wasmedge` on your PATH. [Download the ZIP](https://github.com/second-state/rattle/releases/download/wasmedge-demo-v1/rattle-wasmedge-demo.zip) or use the commands below. The [release](https://github.com/second-state/rattle/releases/tag/wasmedge-demo-v1) includes the ZIP checksum and a [Markdown snippet for pull requests](wasmedge/PR-DEMO.md).
+Install [WasmEdge 0.19.0](https://github.com/WasmEdge/WasmEdge/releases/tag/0.19.0) and put `wasmedge` on your PATH. [Download the ZIP](https://github.com/second-state/rattle/releases/download/wasmedge-demo-v1/rattle-wasmedge-demo.zip) or use the commands below. The [release](https://github.com/second-state/rattle/releases/tag/wasmedge-demo-v1) includes the ZIP checksum.
 
 ```sh
 curl -fLO https://github.com/second-state/rattle/releases/download/wasmedge-demo-v1/rattle-wasmedge-demo.zip
@@ -32,19 +46,42 @@ wasmedge --dir public:public:readonly web_demo.wasm 18081 public
 
 Open [the notes app](http://127.0.0.1:18081/), add a note and reload the page. Read it back at [`/api/notes`](http://127.0.0.1:18081/api/notes). Remove it in the app and refresh the JSON to see the change. The server keeps notes in memory until it exits. The `--dir` option gives it read-only access to the bundled web assets.
 
-![Two notes in the browser and the corresponding POST and GET requests in the server log](wasmedge/wasmedge-notes.png)
+![Adding, reloading and removing notes updates the list in the browser and the JSON returned by the API](wasmedge/wasmedge-notes.gif)
 
-### Three terminal programs
+### Calculator
 
 ```sh
 wasmedge wasi_calc.wasm eval "2 * (3 + 4) ^ 2 - 10 / 4"
+wasmedge wasi_calc.wasm primes 30
 wasmedge wasi_calc.wasm fib 186
 wasmedge wasi_calc.wasm fib 187
+```
+
+The expression evaluates to `95.5`. The calculator lists the ten primes below 30. Fibonacci number 186 fits in an unsigned 128-bit integer and 187 exceeds the limit.
+
+![The calculator evaluates an expression, lists primes and reports overflow for Fibonacci number 187](wasmedge/wasmedge-calc.gif)
+
+### Text tools
+
+```sh
 echo "Hello, WasmEdge" | wasmedge wasi_text.wasm reverse
+echo "Never odd or even" | wasmedge wasi_text.wasm palindrome
+echo "red blue red gold blue red" | wasmedge wasi_text.wasm words
+```
+
+The first command prints `egdEmsaW ,olleH`. The second recognizes a palindrome, ignoring spaces and case. The last lists words by frequency, starting with `3 red`.
+
+![Piping text into WasmEdge to reverse a line, check a palindrome and count words](wasmedge/wasmedge-text.gif)
+
+### Terminal task list
+
+```sh
 wasmedge wasi_tui.wasm
 ```
 
-The expression evaluates to `95.5`. Fibonacci number 186 fits in an unsigned 128-bit integer and 187 exceeds the limit. The text tool prints `egdEmsaW ,olleH`. In the task list, enter `add Show WasmEdge`, `done 4` and `quit` on separate lines.
+Enter `add Record a demo`, `done 3` and `done 4` on separate lines. The progress bar fills as you finish the tasks. Enter `clear` to remove completed tasks and `quit` to exit.
+
+![The terminal task list redraws the progress bar as tasks are added, completed and cleared](wasmedge/wasmedge-tui.gif)
 
 ## Source and proofs
 

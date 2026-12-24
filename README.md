@@ -35,9 +35,11 @@ wasmedge wasi_http.wasm 18080
 
 Open [http://127.0.0.1:18080/](http://127.0.0.1:18080/), enter `Hello WasmEdge` and click **Upper case**. The browser shows `HELLO WASMEDGE` and the terminal logs `POST /upper`. Press Ctrl+C to stop the server.
 
-<img src="rattle/examples/wasmedge/wasmedge-http.gif" width="520" alt="The Rattle HTTP server handles Upper case, Reverse, Count and Echo requests from the browser. The terminal shows each POST.">
+<img src="rattle/examples/wasmedge/wasmedge-http.gif" width="800" alt="The Rattle HTTP server handles Upper case, Reverse, Count and Echo requests from the browser. The terminal shows each POST.">
 
-[Try the notes app, calculator, text tools and terminal task list](rattle/examples/WASM.md) or [read the server source](rattle/examples/wasi_http/src/main.rs). The WebAssembly backend is experimental. Rattle's proofs do not cover the generated Wasm modules.
+[Watch all five demos](rattle/examples/WASM.md#watch-all-five-demos) · [Download the 88-second video](https://github.com/second-state/rattle/releases/download/wasmedge-demo-v1/rattle-wasmedge-demos.mp4) · [Read the HTTP server source](rattle/examples/wasi_http/src/main.rs)
+
+The WebAssembly backend is experimental. Rattle's proofs do not cover the generated Wasm modules.
 
 ## Overview
 
