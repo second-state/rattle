@@ -157,16 +157,16 @@ The **verified-write-all** workflow artifact contains the module and its report.
 
 ## Handlers in a Rust web server
 
-[`axum_host`](axum_host/README.md) is a web server in ordinary Rust, on [axum](https://github.com/tokio-rs/axum), that answers each request with a Rattle program. The [WasmEdge Rust SDK](https://github.com/WasmEdge/wasmedge-rust-sdk) 0.19.0 links WasmEdge into the server, and the server holds the calculator's module and a request handler's. It needs neither a WasmEdge installation nor the Rattle compiler.
+[`axum_host`](axum_host/README.md) is a web server in Rust, on [axum](https://github.com/tokio-rs/axum), whose request handlers are Rattle functions. The [WasmEdge Rust SDK](https://github.com/WasmEdge/wasmedge-rust-sdk) 0.19.0 links WasmEdge into the server, and the server holds the handlers' module. It needs neither a WasmEdge installation nor the Rattle compiler.
 
 ```sh
 cd examples/axum_host
 cargo run --release
-curl 'http://127.0.0.1:3000/calc/fib?q=186'
-curl -d 'red blue red gold blue red' http://127.0.0.1:3000/api/words
+curl http://127.0.0.1:3000/fib/186
+curl -d 'Hello, WasmEdge' http://127.0.0.1:3000/upper
 ```
 
-Each request runs a program's `main` in a fresh instance, whose arguments and standard input are the request and whose standard output is the answer.
+The handlers are a crate of plain Rattle inside the Cargo package. Each has a contract that says what it returns, and [Bazel builds the crate only if every contract is proved](axum_host/README.md#checking-the-proofs). Each request runs the crate's `main` in a fresh instance, whose arguments and standard input are the request and whose standard output is the answer.
 
 ## Source and proofs
 

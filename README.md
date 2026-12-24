@@ -115,16 +115,18 @@ Open [http://127.0.0.1:18080/](http://127.0.0.1:18080/), enter `Hello WasmEdge` 
 
 The [notes app](rattle/examples/WASM.md#a-notes-app-with-a-json-api) is a larger server, on [a web framework in the style of Axum](rattle/examples/web/README.md) that is written in Rattle.
 
-### 6. Rattle handlers in a Rust web server
+### 6. Verified Rattle handlers in a Rust web server
 
-[`axum_host`](rattle/examples/axum_host/README.md) is a web server in ordinary Rust, on [axum](https://github.com/tokio-rs/axum), that answers each request with a Rattle program. The [WasmEdge Rust SDK](https://github.com/WasmEdge/wasmedge-rust-sdk) 0.19.0 links WasmEdge into the server, which also holds the compiled calculator and a request handler. One command builds and starts all of it, with no WasmEdge installation and no Rattle compiler.
+[`axum_host`](rattle/examples/axum_host/README.md) is a web server in Rust, on [axum](https://github.com/tokio-rs/axum), whose request handlers are Rattle functions. The Rust code passes each request to a WebAssembly module and sends back its answer. The [WasmEdge Rust SDK](https://github.com/WasmEdge/wasmedge-rust-sdk) 0.19.0 links WasmEdge into the server, which also holds the compiled module. One command builds and starts all of it, with no WasmEdge installation and no Rattle compiler.
 
 ```sh
 cd rattle/examples/axum_host
 cargo run --release
-curl 'http://127.0.0.1:3000/calc/fib?q=186'                             # from another terminal
-curl -d 'red blue red gold blue red' http://127.0.0.1:3000/api/words
+curl http://127.0.0.1:3000/fib/186                         # from another terminal
+curl -d 'Hello, WasmEdge' http://127.0.0.1:3000/upper
 ```
+
+The handlers are a [crate of plain Rattle](rattle/examples/axum_host/README.md#rattle-source-in-a-rust-crate) inside the Cargo package. Each one has a contract, such as `result ≡ specs.upper text.now`, and [Bazel builds the crate only if every contract is proved](rattle/examples/axum_host/README.md#checking-the-proofs).
 
 ### Without Docker
 

@@ -14,51 +14,39 @@
   small { color: #555; }
 </style>
 <h1>Rattle handlers in a Rust server</h1>
-<p>axum routes each request to a Rattle program, which runs in the WasmEdge that is linked into this server.</p>
+<p>Each button calls a Rattle function whose contract is proved. It runs in the WasmEdge that is linked into this server, which only passes the request on.</p>
 
-<h2>The proved calculator</h2>
+<h2><code>GET /fib/INDEX</code></h2>
 <div class="row">
-  <select id="command" aria-label="Command">
-    <option value="eval">eval</option>
-    <option value="fib">fib</option>
-    <option value="primes">primes</option>
-    <option value="stats">stats</option>
-  </select>
-  <button id="calculate">Calculate</button>
+  <input type="text" id="index" aria-label="Index" value="186" style="width: 8rem">
+  <button id="fib">Fibonacci</button>
 </div>
-<input type="text" id="words" aria-label="Arguments" value="2 * (3 + 4) ^ 2 - 10 / 4">
-<pre id="calc-out" aria-live="polite"></pre>
+<pre id="fib-out" aria-live="polite"></pre>
 
-<h2>The request handler</h2>
-<textarea id="text" rows="3" aria-label="Text">red blue red gold blue red</textarea>
+<h2><code>POST /upper</code>, <code>/reverse</code> and <code>/lines</code></h2>
+<textarea id="text" rows="3" aria-label="Text">Hello, WasmEdge
+from Rattle</textarea>
 <div class="row">
   <button data-route="upper">Upper case</button>
   <button data-route="reverse">Reverse</button>
-  <button data-route="count">Count</button>
-  <button data-route="words">Words</button>
-  <button id="hello">Hello</button>
+  <button data-route="lines">Count lines</button>
 </div>
 <pre id="api-out" aria-live="polite"></pre>
-<small>Each click starts a fresh instance of a WebAssembly module.</small>
+<small>Each click starts a fresh instance of the WebAssembly module.</small>
 
 <script>
   const show = async (target, response) => {
     document.getElementById(target).textContent = `${response.status}\n${await response.text()}`;
   };
-  document.getElementById("calculate").onclick = async () => {
-    const command = document.getElementById("command").value;
-    const words = encodeURIComponent(document.getElementById("words").value);
-    show("calc-out", await fetch(`/calc/${command}?q=${words}`));
+  document.getElementById("fib").onclick = async () => {
+    const index = encodeURIComponent(document.getElementById("index").value);
+    show("fib-out", await fetch(`/fib/${index}`));
   };
   for (const button of document.querySelectorAll("[data-route]")) {
     button.onclick = async () => {
       const body = document.getElementById("text").value;
-      show("api-out", await fetch(`/api/${button.dataset.route}`, { method: "POST", body }));
+      show("api-out", await fetch(`/${button.dataset.route}`, { method: "POST", body }));
     };
   }
-  document.getElementById("hello").onclick = async () => {
-    const name = encodeURIComponent(document.getElementById("text").value);
-    show("api-out", await fetch(`/api/hello?name=${name}`));
-  };
 </script>
 </html>

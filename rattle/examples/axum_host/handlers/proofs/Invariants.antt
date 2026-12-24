@@ -1,0 +1,44 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.handlers.crate.given use count-given, fibonacci-given, reversed-given, upper-given
+from Rattle.handlers.specs use backwards, fib
+use Rattle.handlers.specs as specs
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- `last` is the number at `step`, and `before` is the one before it.
+abbrev pub fibonacci {𝓁} : fibonacci-given {𝓁, _}
+fibonacci = record {
+  loop-step = λ now. (1 ≤ now.step) × (now.before ≡ fib (now.step - 1)) × (now.last ≡ fib now.step);
+}
+
+-- What is written, and then the capitals of what is left, are the capitals of the whole text.
+abbrev pub upper {𝓁} : upper-given {𝓁, _}
+upper = record {
+  loop-byte = λ now. now.out ++ specs.upper now.byte-iterator ≡ specs.upper now.text.now;
+}
+
+-- What is written is the text from `at` on, backwards.
+abbrev pub reversed {𝓁} : reversed-given {𝓁, _}
+reversed = record {
+  loop-at = λ now. (now.at ≤ length now.text.now) × (now.out ≡ backwards (drop now.at now.text.now));
+  loop-at-measure = λ now. now.at;
+}
+
+-- What is found, and then what is left to find, is the count of the whole text.
+abbrev pub count {𝓁} : count-given {𝓁, _}
+count = record {
+  loop-byte = λ now. (now.found + specs.count now.wanted now.byte-iterator ≡ specs.count now.wanted now.text.now);
+}

@@ -1,15 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! An axum server whose requests are answered by Rattle programs.
+//! An axum server whose request handlers are Rattle functions.
 //!
-//! WasmEdge is linked into this executable, and so are the two WebAssembly modules that the Rattle compiler
-//! wrote. Each request gets a fresh instance of a module, with its own memory, arguments and standard
-//! streams, and no directory or socket of the host.
-//!
-//! | Route | Module | Source |
-//! |---|---|---|
-//! | `GET /calc/{command}?q=..` | `wasi_calc.wasm` | `../wasi_calc/src/main.rt`, the proved calculator |
-//! | any method on `/api/{route}` | `api.wasm` | `handlers/api.rs`, in Rattle's Rust dialect |
+//! This file has no handler of its own. It passes each request to the WebAssembly module that the Rattle
+//! compiler wrote from `handlers/src/main.rt`, and sends back what the module answers. WasmEdge is linked
+//! into this executable, and so is the module. Each request gets a fresh instance of it, with its own
+//! memory, arguments and standard streams, and no directory or socket of the host.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -18,21 +14,20 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, RawQuery, State};
-use axum::http::{header, Method, StatusCode};
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{header, Method, StatusCode, Uri};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{any, get};
+use axum::routing::get;
 use axum::Router;
 use tokio::sync::Semaphore;
 use wasmedge_sdk::vm::SyncInst;
 use wasmedge_sdk::wasi::WasiModule;
 use wasmedge_sdk::{params, LogManager, Module, Store, Vm};
 
-/// The modules, as `build-wasm.sh` compiled them from Rattle.
-static CALCULATOR: &[u8] = include_bytes!("../wasm/wasi_calc.wasm");
-static API: &[u8] = include_bytes!("../wasm/api.wasm");
+/// The handlers, as `build-wasm.sh` compiled them from Rattle.
+static HANDLERS: &[u8] = include_bytes!("../wasm/handlers.wasm");
 
-/// The most bytes of a request's body, which `handlers/api.rs` also checks.
+/// The most bytes of a request's body.
 const MOST_BYTES: usize = 64 * 1024;
 /// The most bytes of a module's output that are kept. It may write more, which is read and dropped.
 const MOST_OUTPUT: usize = 1024 * 1024;
@@ -46,23 +41,14 @@ struct Finished {
     errors: Vec<u8>,
 }
 
-/// A module that was read and validated once. Each request makes its own instance of it.
-fn module(cell: &'static OnceLock<Module>, bytes: &[u8]) -> Result<Module, String> {
-    if let Some(module) = cell.get() {
+/// The module, which is read and validated once. Each request makes its own instance of it.
+fn handlers() -> Result<Module, String> {
+    static CELL: OnceLock<Module> = OnceLock::new();
+    if let Some(module) = CELL.get() {
         return Ok(module.clone());
     }
-    let module = Module::from_bytes(None, bytes).map_err(|error| format!("the module is invalid: {error}"))?;
-    Ok(cell.get_or_init(|| module).clone())
-}
-
-fn calculator() -> Result<Module, String> {
-    static CELL: OnceLock<Module> = OnceLock::new();
-    module(&CELL, CALCULATOR)
-}
-
-fn api() -> Result<Module, String> {
-    static CELL: OnceLock<Module> = OnceLock::new();
-    module(&CELL, API)
+    let module = Module::from_bytes(None, HANDLERS).map_err(|error| format!("the module is invalid: {error}"))?;
+    Ok(CELL.get_or_init(|| module).clone())
 }
 
 /// Reads a pipe to its end, and keeps its first bytes.
@@ -130,105 +116,38 @@ fn run(module: Module, arguments: &[&str], input: &[u8]) -> Result<Finished, Str
     })
 }
 
-/// Runs a module off the threads that serve connections, and at most `MOST_GUESTS` at once.
-async fn run_blocking(
-    guests: Arc<Semaphore>,
-    module: fn() -> Result<Module, String>,
-    arguments: Vec<String>,
-    input: Bytes,
-) -> Result<Finished, Response> {
+/// Passes a request to the Rattle handlers: `handlers METHOD PATH`, with the body as the standard input.
+/// They pick the route, and write a line with the status and then the body.
+async fn rattle(State(guests): State<Arc<Semaphore>>, method: Method, uri: Uri, body: Bytes) -> Response {
+    let plain = |status: StatusCode, body: Vec<u8>| {
+        (status, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], body).into_response()
+    };
     let failed = |message: String| {
         eprintln!("error: {message}");
-        (StatusCode::INTERNAL_SERVER_ERROR, "the Rattle module failed\n").into_response()
+        plain(StatusCode::BAD_GATEWAY, b"the Rattle handlers gave no answer\n".to_vec())
     };
-    // An argument reaches WASI as a C string, and a path can hold `%00`.
+    let arguments = [String::from("handlers"), method.to_string(), uri.path().to_string()];
+    // An argument reaches WASI as a C string.
     if arguments.iter().any(|it| it.contains('\0')) {
-        return Err((StatusCode::BAD_REQUEST, "a NUL byte isn't allowed\n").into_response());
+        return plain(StatusCode::BAD_REQUEST, b"a NUL byte isn't allowed\n".to_vec());
     }
-    let _permit = guests.acquire_owned().await.map_err(|error| failed(error.to_string()))?;
+    // A module runs off the threads that serve connections, and at most `MOST_GUESTS` run at once.
+    let Ok(_permit) = guests.acquire_owned().await else {
+        return failed(String::from("the server is stopping"));
+    };
     let task = tokio::task::spawn_blocking(move || {
         let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
-        run(module()?, &arguments, &input)
+        run(handlers()?, &arguments, &body)
     });
-    task.await.map_err(|error| failed(error.to_string()))?.map_err(failed)
-}
-
-fn plain(status: StatusCode, body: Vec<u8>) -> Response {
-    (status, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], body).into_response()
-}
-
-/// The value of a query's first field of this name, decoded.
-fn field(query: &str, name: &str) -> Option<String> {
-    let decode = |text: &str| {
-        let bytes = text.as_bytes();
-        let hex = |byte: u8| (byte as char).to_digit(16);
-        let (mut out, mut at) = (Vec::new(), 0);
-        while at < bytes.len() {
-            if bytes[at] == b'%' && at + 2 < bytes.len() {
-                if let (Some(high), Some(low)) = (hex(bytes[at + 1]), hex(bytes[at + 2])) {
-                    out.push((high * 16 + low) as u8);
-                    at += 3;
-                    continue;
-                }
-            }
-            out.push(if bytes[at] == b'+' { b' ' } else { bytes[at] });
-            at += 1;
-        }
-        String::from_utf8_lossy(&out).into_owned()
+    let finished = match task.await.map_err(|error| error.to_string()) {
+        Ok(Ok(finished)) => finished,
+        Ok(Err(message)) | Err(message) => return failed(message),
     };
-    query.split('&').find_map(|pair| {
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        (decode(key) == name).then(|| decode(value))
-    })
-}
-
-/// `GET /calc/eval?q=2*(3+4)`, `/calc/fib?q=186`, `/calc/primes?q=30` and `/calc/stats?q=3 1.5 8`: the
-/// calculator's command line. It prints an answer and returns 0, or prints a reason and returns 2.
-async fn calc(
-    State(guests): State<Arc<Semaphore>>,
-    Path(command): Path<String>,
-    RawQuery(query): RawQuery,
-) -> Response {
-    let words = field(query.as_deref().unwrap_or(""), "q").unwrap_or_default();
-    let mut arguments = vec![String::from("calc"), command.clone()];
-    if command == "eval" {
-        arguments.push(words);
-    } else {
-        arguments.extend(words.split_whitespace().map(String::from));
-    }
-    match run_blocking(guests, calculator, arguments, Bytes::new()).await {
-        Ok(finished) if finished.status == 0 => plain(StatusCode::OK, finished.output),
-        Ok(finished) => plain(StatusCode::BAD_REQUEST, finished.errors),
-        Err(response) => response,
-    }
-}
-
-/// Everything under `/api` goes to the Rattle handler, which routes it and writes the status, the content
-/// type and the body.
-async fn rattle_api(
-    State(guests): State<Arc<Semaphore>>,
-    method: Method,
-    Path(route): Path<String>,
-    RawQuery(query): RawQuery,
-    body: Bytes,
-) -> Response {
-    let arguments = vec![String::from("api"), method.to_string(), format!("/{route}"), query.unwrap_or_default()];
-    let finished = match run_blocking(guests, api, arguments, body).await {
-        Ok(finished) => finished,
-        Err(response) => return response,
-    };
-    let mut lines = finished.output.splitn(3, |byte| *byte == b'\n');
+    let mut lines = finished.output.splitn(2, |byte| *byte == b'\n');
     let status = lines.next().and_then(|it| std::str::from_utf8(it).ok()).and_then(|it| it.parse::<u16>().ok());
-    let kind = lines.next().and_then(|it| std::str::from_utf8(it).ok());
-    let (Some(status), Some(kind), 0) = (status.and_then(|it| StatusCode::from_u16(it).ok()), kind, finished.status)
-    else {
-        eprintln!("error: the handler returned {}: {}", finished.status, String::from_utf8_lossy(&finished.errors));
-        return (StatusCode::BAD_GATEWAY, "the Rattle handler gave no answer\n").into_response();
-    };
-    let body = lines.next().unwrap_or_default().to_vec();
-    match header::HeaderValue::from_str(kind) {
-        Ok(kind) => (status, [(header::CONTENT_TYPE, kind)], body).into_response(),
-        Err(_) => (StatusCode::BAD_GATEWAY, "the Rattle handler gave a bad content type\n").into_response(),
+    match (status.and_then(|it| StatusCode::from_u16(it).ok()), finished.status) {
+        (Some(status), 0) => plain(status, lines.next().unwrap_or_default().to_vec()),
+        (_, status) => failed(format!("status {status}: {}", String::from_utf8_lossy(&finished.errors))),
     }
 }
 
@@ -241,14 +160,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // WasmEdge otherwise logs each instance that it makes.
     LogManager::log_error_info();
     // A module that doesn't validate should stop the server before it listens.
-    calculator()?;
-    api()?;
+    handlers()?;
 
     let address = std::env::args().nth(1).unwrap_or_else(|| String::from("127.0.0.1:3000"));
     let app = Router::new()
         .route("/", get(|| async { Html(include_str!("index.html")) }))
-        .route("/calc/{command}", get(calc))
-        .route("/api/{*route}", any(rattle_api))
+        .fallback(rattle)
         .layer(DefaultBodyLimit::max(MOST_BYTES))
         .with_state(Arc::new(Semaphore::new(MOST_GUESTS)));
     let listener = tokio::net::TcpListener::bind(&address).await?;

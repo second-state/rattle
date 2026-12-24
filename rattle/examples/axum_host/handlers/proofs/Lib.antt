@@ -1,0 +1,71 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.handlers.crate.needs use
+    count-overflow_add-found-goal, fibonacci-returns-in_err-next-clause-too_large-goal,
+    reversed-loop-at-preserved-goal
+from Rattle.handlers.specs use backwards, count, fib
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+-- Each number after the first is the sum of the two before it.
+pub fib-next : (index : ℕ) → 1 ≤ index → fib (index - 1) + fib index ≡ fib (index + 1)
+fib-next zero positive = absurd omega
+fib-next (suc before) positive =
+  let down : suc before - 1 ≡ before = omega in
+  let up : suc before + 1 ≡ suc (suc before) = omega in
+  rw (down, up) refl
+
+pub fib-grows : (index : ℕ) → fib index ≤ fib (suc index)
+fib-grows zero = omega
+fib-grows (suc before) = omega
+
+-- A later number is no smaller, so one that doesn't fit is followed by none that does.
+pub fib-ordered : (early late : ℕ) → early ≤ late → fib early ≤ fib late
+fib-ordered early zero below = let same : early ≡ 0 = omega in rw same omega
+fib-ordered early (suc late) below =
+  let cases : (early ≤ late) ⊎ (early ≡ suc late) = omega in
+  elim cases [ inl under ↦ omega (fib-ordered early late under, fib-grows late) | inr same ↦ rw same omega ]
+
+-- No more bytes match than there are.
+pub matches-bound : (wanted : ℕ) (bytes : List ℕ) → count wanted bytes ≤ length bytes
+matches-bound wanted [] = omega
+matches-bound wanted (byte ∷ rest) = grind (lengths, matches-bound wanted rest)
+
+pub ruleset default_tactic = (auto, fib-next, append-nil, append_assoc)
+
+-- The sum that doesn't fit is the number after `step`, which is at the index or before it.
+pub fibonacci-returns-in_err-next-clause-too_large {𝓁} : fibonacci-returns-in_err-next-clause-too_large-goal {𝓁}
+fibonacci-returns-in_err-next-clause-too_large known =
+  let later : fib (known.loop-step.step + 1) ≤ fib known.args.index =
+    fib-ordered (known.loop-step.step + 1) known.args.index (omega known.loop-step-test.is) in
+  let sum : fib (known.loop-step.step - 1) + fib known.loop-step.step ≡ fib (known.loop-step.step + 1) =
+    fib-next known.loop-step.step known.loop-step.invariant.0 in
+  grind (auto, later, sum, known.loop-step.invariant.1, known.loop-step.invariant.2, known.checked_add-next.ensures.value, known.in_err-next.is)
+
+-- The byte before `at` goes behind what is written, which is in front of it in the text.
+pub reversed-loop-at-preserved {𝓁} : reversed-loop-at-preserved-goal {𝓁}
+reversed-loop-at-preserved known =
+  let next : known.at.result + 1 ≡ known.loop-at.at = omega (known.at.is, known.loop-at-test.is) in
+  let split : drop known.at.result known.args.text.now
+      ≡ known.element-text.value ∷ drop (known.at.result + 1) known.args.text.now =
+    drop_next known.args.text.now known.at.result known.element-text.is in
+  grind (auto, next, split, known.push.ensures.value, known.loop-at.invariant.0, known.loop-at.invariant.1, known.at.is)
+
+-- What is found is no more than the text's length, which is far below what a `usize` holds.
+pub count-overflow_add-found {𝓁} : count-overflow_add-found-goal {𝓁}
+count-overflow_add-found known =
+  let bound : count known.args.wanted known.args.text.now ≤ length known.args.text.now =
+    matches-bound known.args.wanted known.args.text.now in
+  omega (bound, known.loop-byte.invariant, known.ranges.text-length, known.wide_words.address_space)
