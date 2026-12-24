@@ -2,10 +2,17 @@
 
 //! An axum server whose request handlers are Rattle functions.
 //!
-//! This file has no handler of its own. It passes each request to the WebAssembly module that the Rattle
-//! compiler wrote from `handlers/src/main.rt`, and sends back what the module answers. WasmEdge is linked
-//! into this executable, and so is the module. Each request gets a fresh instance of it, with its own
-//! memory, arguments and standard streams, and no directory or socket of the host.
+//! axum maps each route to one Rattle function. Each function is a program of its own under `handlers/`,
+//! which the Rattle compiler wrote as a WebAssembly module, and a route runs its module. WasmEdge is linked
+//! into this executable, and so are the modules. Each call gets a fresh instance, with its own memory,
+//! arguments and standard streams, and no directory or socket of the host.
+//!
+//! | Route | Module | Rattle function |
+//! |---|---|---|
+//! | `GET /fib/{index}` | `fib.wasm` | `fibonacci(index)` |
+//! | `POST /upper` | `upper.wasm` | `upper(body)` |
+//! | `POST /reverse` | `reverse.wasm` | `reversed(body)` |
+//! | `POST /lines` | `lines.wasm` | `count(body, b'\n')` |
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -14,18 +21,34 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{header, Method, StatusCode, Uri};
+use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
 use tokio::sync::Semaphore;
 use wasmedge_sdk::vm::SyncInst;
 use wasmedge_sdk::wasi::WasiModule;
 use wasmedge_sdk::{params, LogManager, Module, Store, Vm};
 
-/// The handlers, as the first step of the README compiled them from Rattle.
-static HANDLERS: &[u8] = include_bytes!("../handlers.wasm");
+/// A Rattle handler: the module that the first step of the README compiled from `handlers/NAME/src/main.rt`,
+/// and what is left of reading and validating it, which happens once.
+struct Handler {
+    name: &'static str,
+    bytes: &'static [u8],
+    module: OnceLock<Module>,
+}
+
+macro_rules! handler {
+    ($name:literal) => {
+        Handler { name: $name, bytes: include_bytes!(concat!("../", $name, ".wasm")), module: OnceLock::new() }
+    };
+}
+
+static FIB: Handler = handler!("fib");
+static UPPER: Handler = handler!("upper");
+static REVERSE: Handler = handler!("reverse");
+static LINES: Handler = handler!("lines");
 
 /// The most bytes of a request's body.
 const MOST_BYTES: usize = 64 * 1024;
@@ -41,14 +64,16 @@ struct Finished {
     errors: Vec<u8>,
 }
 
-/// The module, which is read and validated once. Each request makes its own instance of it.
-fn handlers() -> Result<Module, String> {
-    static CELL: OnceLock<Module> = OnceLock::new();
-    if let Some(module) = CELL.get() {
-        return Ok(module.clone());
+impl Handler {
+    /// The module. Each request makes its own instance of it.
+    fn module(&self) -> Result<Module, String> {
+        if let Some(module) = self.module.get() {
+            return Ok(module.clone());
+        }
+        let module = Module::from_bytes(None, self.bytes)
+            .map_err(|error| format!("{}.wasm is invalid: {error}", self.name))?;
+        Ok(self.module.get_or_init(|| module).clone())
     }
-    let module = Module::from_bytes(None, HANDLERS).map_err(|error| format!("the module is invalid: {error}"))?;
-    Ok(CELL.get_or_init(|| module).clone())
 }
 
 /// Reads a pipe to its end, and keeps its first bytes.
@@ -116,38 +141,77 @@ fn run(module: Module, arguments: &[&str], input: &[u8]) -> Result<Finished, Str
     })
 }
 
-/// Passes a request to the Rattle handlers: `handlers METHOD PATH`, with the body as the standard input.
-/// They pick the route, and write a line with the status and then the body.
-async fn rattle(State(guests): State<Arc<Semaphore>>, method: Method, uri: Uri, body: Bytes) -> Response {
-    let plain = |status: StatusCode, body: Vec<u8>| {
-        (status, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], body).into_response()
-    };
+/// The status of a handler whose Rattle function returned a value, and of one whose function returned `None`.
+const RETURNED: u32 = 0;
+const NOTHING: u32 = 1;
+
+type Guests = State<Arc<Semaphore>>;
+
+fn plain(status: StatusCode, body: impl Into<Vec<u8>>) -> Response {
+    (status, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], body.into()).into_response()
+}
+
+/// Runs a handler's module: `NAME ARGUMENT..`, with `text` as the standard input. It runs off the threads
+/// that serve connections, and at most `MOST_GUESTS` run at once.
+async fn call(
+    guests: Arc<Semaphore>,
+    handler: &'static Handler,
+    arguments: &[String],
+    text: Bytes,
+) -> Result<Finished, Response> {
     let failed = |message: String| {
-        eprintln!("error: {message}");
-        plain(StatusCode::BAD_GATEWAY, b"the Rattle handlers gave no answer\n".to_vec())
+        eprintln!("error: {}: {message}", handler.name);
+        plain(StatusCode::BAD_GATEWAY, "the Rattle function gave no answer\n")
     };
-    let arguments = [String::from("handlers"), method.to_string(), uri.path().to_string()];
-    // An argument reaches WASI as a C string.
-    if arguments.iter().any(|it| it.contains('\0')) {
-        return plain(StatusCode::BAD_REQUEST, b"a NUL byte isn't allowed\n".to_vec());
-    }
-    // A module runs off the threads that serve connections, and at most `MOST_GUESTS` run at once.
-    let Ok(_permit) = guests.acquire_owned().await else {
-        return failed(String::from("the server is stopping"));
-    };
+    let mut words = vec![String::from(handler.name)];
+    words.extend_from_slice(arguments);
+    let _permit = guests.acquire_owned().await.map_err(|error| failed(error.to_string()))?;
     let task = tokio::task::spawn_blocking(move || {
-        let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
-        run(handlers()?, &arguments, &body)
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        run(handler.module()?, &words, &text)
     });
-    let finished = match task.await.map_err(|error| error.to_string()) {
-        Ok(Ok(finished)) => finished,
-        Ok(Err(message)) | Err(message) => return failed(message),
-    };
-    let mut lines = finished.output.splitn(2, |byte| *byte == b'\n');
-    let status = lines.next().and_then(|it| std::str::from_utf8(it).ok()).and_then(|it| it.parse::<u16>().ok());
-    match (status.and_then(|it| StatusCode::from_u16(it).ok()), finished.status) {
-        (Some(status), 0) => plain(status, lines.next().unwrap_or_default().to_vec()),
-        (_, status) => failed(format!("status {status}: {}", String::from_utf8_lossy(&finished.errors))),
+    let finished = task.await.map_err(|error| failed(error.to_string()))?.map_err(failed)?;
+    match finished.status {
+        RETURNED | NOTHING => Ok(finished),
+        status => Err(failed(format!("status {status}: {}", String::from_utf8_lossy(&finished.errors)))),
+    }
+}
+
+/// `GET /fib/{index}` is `fibonacci(index)`. axum refuses an index that is no `u32`.
+async fn fib(State(guests): Guests, Path(index): Path<u32>) -> Response {
+    match call(guests, &FIB, &[index.to_string()], Bytes::new()).await {
+        Ok(Finished { status: NOTHING, .. }) => {
+            plain(StatusCode::BAD_REQUEST, format!("fib({index}) doesn't fit in 128 bits\n"))
+        }
+        Ok(finished) => plain(StatusCode::OK, format!("fib({index}) = {}\n", String::from_utf8_lossy(&finished.output))),
+        Err(response) => response,
+    }
+}
+
+/// `POST /upper` is `upper(body)`.
+async fn upper(State(guests): Guests, body: Bytes) -> Response {
+    match call(guests, &UPPER, &[], body).await {
+        Ok(finished) => plain(StatusCode::OK, finished.output),
+        Err(response) => response,
+    }
+}
+
+/// `POST /reverse` is `reversed(body)`.
+async fn reverse(State(guests): Guests, body: Bytes) -> Response {
+    match call(guests, &REVERSE, &[], body).await {
+        Ok(finished) => plain(StatusCode::OK, finished.output),
+        Err(response) => response,
+    }
+}
+
+/// `POST /lines` is `count(body, b'\n')`.
+async fn lines(State(guests): Guests, body: Bytes) -> Response {
+    match call(guests, &LINES, &[], body).await {
+        Ok(mut finished) => {
+            finished.output.push(b'\n');
+            plain(StatusCode::OK, finished.output)
+        }
+        Err(response) => response,
     }
 }
 
@@ -160,12 +224,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // WasmEdge otherwise logs each instance that it makes.
     LogManager::log_error_info();
     // A module that doesn't validate should stop the server before it listens.
-    handlers()?;
+    for handler in [&FIB, &UPPER, &REVERSE, &LINES] {
+        handler.module()?;
+    }
 
     let address = std::env::args().nth(1).unwrap_or_else(|| String::from("127.0.0.1:3000"));
     let app = Router::new()
         .route("/", get(|| async { Html(include_str!("index.html")) }))
-        .fallback(rattle)
+        .route("/fib/{index}", get(fib))
+        .route("/upper", post(upper))
+        .route("/reverse", post(reverse))
+        .route("/lines", post(lines))
         .layer(DefaultBodyLimit::max(MOST_BYTES))
         .with_state(Arc::new(Semaphore::new(MOST_GUESTS)));
     let listener = tokio::net::TcpListener::bind(&address).await?;

@@ -1,0 +1,7 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, [], cond, eqb, leb, ℕ, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌∷◌
+
+-- The bytes from the last to the first.
+abbrev pub backwards : List ℕ → List ℕ
+backwards [] = []
+backwards (byte ∷ rest) = backwards rest ++ [ byte ]

@@ -117,19 +117,21 @@ The [notes app](rattle/examples/WASM.md#a-notes-app-with-a-json-api) is a larger
 
 ### 6. Verified Rattle handlers in a Rust web server
 
-[`axum_host`](rattle/examples/axum_host/README.md) is a web server in Rust, on [axum](https://github.com/tokio-rs/axum), whose request handlers are Rattle functions. The Rust code passes each request to a WebAssembly module and sends back its answer. The first step compiles the handlers from Rattle to that module, with the image of step 2. The second has Cargo link WasmEdge into the server with the [WasmEdge Rust SDK](https://github.com/WasmEdge/wasmedge-rust-sdk) 0.19.0, embed the module, and run it.
+[`axum_host`](rattle/examples/axum_host/README.md) is a web server in Rust, on [axum](https://github.com/tokio-rs/axum), whose request handlers are Rattle functions. axum does the routing, and each route calls one Rattle function, which is a program in one file and a WebAssembly module of its own. The first step compiles each handler from Rattle to its module, with the image of step 2. The second has Cargo link WasmEdge into the server with the [WasmEdge Rust SDK](https://github.com/WasmEdge/wasmedge-rust-sdk) 0.19.0, embed the modules, and run it.
 
 ```sh
 cd rattle/examples/axum_host
-docker run --rm --platform linux/amd64 --user "$(id -u):$(id -g)" -v "$PWD:/src" \
-    rattle-wasm-sdk handlers/src/main.rt handlers.wasm         # Rattle to WebAssembly
-cargo run --release                                                 # the server, with WasmEdge and the module in it
+for name in fib upper reverse lines; do                             # Rattle to WebAssembly
+  docker run --rm --platform linux/amd64 --user "$(id -u):$(id -g)" -v "$PWD:/src" \
+      rattle-wasm-sdk handlers/$name/src/main.rt $name.wasm
+done
+cargo run --release                                                 # the server, with WasmEdge and the modules in it
 
 curl http://127.0.0.1:3000/fib/186                                  # from another terminal
 curl -d 'Hello, WasmEdge' http://127.0.0.1:3000/upper
 ```
 
-The handlers are a [crate of plain Rattle](rattle/examples/axum_host/README.md#rattle-source-in-a-rust-crate) inside the Cargo package. Each one has a contract, such as `result ≡ specs.upper text.now`, and [Bazel builds the crate only if every contract is proved](rattle/examples/axum_host/README.md#checking-the-proofs).
+The handlers are [crates of plain Rattle](rattle/examples/axum_host/README.md#rattle-source-in-a-rust-crate) inside the Cargo package. Each one has a contract, such as `result ≡ specs.upper text.now`, and [Bazel builds a crate only if its contract is proved](rattle/examples/axum_host/README.md#checking-the-proofs).
 
 ### The five demos without Docker
 

@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The handler of `POST /reverse` in `axum_host`. The host starts this module once for each request, with
+//! the body as the standard input. The answer goes to the standard output.
+//!
+//! ```sh
+//! echo "Hello" | wasmedge reverse.wasm
+//! ```
+//!
+//! `reversed` has a contract, which says what it returns in terms of `specs/Lib.antt`. Bazel builds this
+//! crate only if the contract is proved, along with the absence of overflows and of bad indices.
+
+#![targets("x86_64-linux")]
+
+use std::io::{self, Read, Write};
+
+/// The text's bytes from the last to the first.
+#[total]
+fn reversed(text: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.backwards text.now }
+{
+    let mut out = Vec::new();
+    let mut at = text.len();
+    while at > 0 {
+        at -= 1;
+        out.push(text[at]);
+    }
+    out
+}
+
+/// Calls `reversed` with the host's text, and writes what it returns.
+#[unconfined]
+fn main() -> u8 {
+    let mut text = Vec::new();
+    if io::stdin().read_to_end(&mut text).is_err() {
+        eprintln!("the text can't be read");
+        return 2;
+    }
+    let returned = reversed(&text);
+    match io::stdout().write_all(&returned) {
+        Ok(()) => 0,
+        Err(_) => 2,
+    }
+}

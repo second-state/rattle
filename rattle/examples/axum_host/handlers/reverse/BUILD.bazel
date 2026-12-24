@@ -2,8 +2,8 @@
 
 load("//bazel:rules.bzl", "rattle_binary")
 
-# The build fails unless every proof checks. `../build-wasm.sh` compiles the same source to WebAssembly.
+# The build fails unless every proof checks. `../../build-wasm.sh` compiles the same source to WebAssembly.
 rattle_binary(
-    name = "handlers",
+    name = "reverse",
     deps = ["//library/std"],
 )
