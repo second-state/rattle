@@ -7,15 +7,18 @@ on:
       - '.github/workflows/wasmedge.yml'
   push:
     branches: [main]
+    tags: ['wasmedge-sdk-v*']
     paths:
       - 'rattle/**'
       - '.github/workflows/wasmedge.yml'
+  schedule:
+    - cron: '17 3 * * 1'
   workflow_dispatch:
     inputs:
       runner:
-        description: Linux x86-64 runner label with Docker and at least 32 GiB of RAM
+        description: Optional Linux x86-64 runner label for a full bootstrap with Docker and 32 GiB of RAM
         type: string
-        required: true
+        required: false
 
 permissions:
   contents: read
@@ -40,7 +43,67 @@ jobs:
             '
 
   integration:
-    if: github.event_name == 'workflow_dispatch'
+    needs: quick
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verify the seed compiler and generated inputs
+        working-directory: ${{ runner.temp }}
+        run: |
+          archive=rattle-wasm-linux-x86_64.tar.gz
+          curl -fsSL --retry 3 "https://github.com/second-state/rattle/releases/download/wasmedge-sdk-v1/$archive" -o "$archive"
+          echo "3f2a1dc8202ad69534a1979b0936d362f6f5dd7fb21a24c52bb276882829819d  $archive" | sha256sum -c -
+          tar -xzf "$archive" rattle-wasm-linux-x86_64/build/wasm/compiler/wasm_compiler rattle-wasm-linux-x86_64/build/compiler
+      - name: Rebuild the compiler and libraries from the checkout
+        run: |
+          docker build --target checks --tag rattle-checks rattle/tests/wasm/container
+          docker run --rm --network none --user "$(id -u):$(id -g)" \
+            --volume "$GITHUB_WORKSPACE:/work" --workdir /work/rattle \
+            --volume "$RUNNER_TEMP/rattle-wasm-linux-x86_64:/seed:ro" rattle-checks bash -ec '
+              mkdir -p build
+              cp -R /seed/build/compiler build/
+              ./wasm.sh setup /seed/build/wasm/compiler/wasm_compiler
+            '
+      - name: Run WasmEdge tests and five demos in interpreter, JIT and AOT modes
+        run: |
+          docker run --rm --network none --user "$(id -u):$(id -g)" \
+            --volume "$GITHUB_WORKSPACE:/work" --workdir /work/rattle \
+            rattle-checks tests/wasm/check.sh
+      - name: Verify the unpacked SDK and reproduce the five demo modules
+        env:
+          SDK_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          docker run --rm --network none --user "$(id -u):$(id -g)" --env SDK_TAG \
+            --volume "$GITHUB_WORKSPACE:/work" --workdir /work/rattle \
+            rattle-checks python3 -B tests/wasm/package.py
+      - name: Run the full program test inventory
+        if: github.event_name != 'pull_request'
+        run: |
+          docker run --rm --network none --user "$(id -u):$(id -g)" \
+            --volume "$GITHUB_WORKSPACE:/work" --workdir /work/rattle \
+            --env SECONDS_EACH=1200 --env WAIT_SECONDS=60 rattle-checks tests/wasm/regression.sh
+      - name: Save test reports
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: wasmedge-reports
+          path: |
+            rattle/build/wasm/tests/report*
+            rattle/build/wasm/tests/inventory.*
+            rattle/build/wasm/examples/**/wasi_http.log
+          if-no-files-found: warn
+      - name: Save tested release files
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: wasmedge-dist
+          path: rattle/build/wasm/dist/
+          if-no-files-found: error
+
+  bootstrap:
+    if: github.event_name == 'workflow_dispatch' && inputs.runner != ''
     needs: quick
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 360
@@ -56,3 +119,32 @@ jobs:
           '
       - name: Run Rattle programs and examples on WasmEdge
         run: rattle/tests/wasm/container/run.sh tests/wasm/check.sh
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/wasmedge-sdk-v')
+    needs: integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Require a commit on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...main" --jq .status)
+          [[ "$status" == identical || "$status" == ahead ]]
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: wasmedge-dist
+      - name: Publish the tested SDK, portable demos and PR snippet
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sdk=rattle-wasm-linux-x86_64.tar.gz
+          demo=rattle-wasmedge-demo.zip
+          sha256sum -c "$sdk.sha256" "$demo.sha256"
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Rattle on WasmEdge · $GITHUB_REF_NAME" --generate-notes \
+            --notes "Linux x86-64 SDK and five portable demos. Tested on WasmEdge 0.19.0. The SDK skips proofs. See https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/rattle/tests/wasm/SDK.md" \
+            "$sdk" "$sdk.sha256" "$demo" "$demo.sha256" PR-DEMO.md
