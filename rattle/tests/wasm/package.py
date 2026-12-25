@@ -45,7 +45,7 @@ def files():
         source = ROOT / name
         if "third_party" in source.parts and source.name.startswith(("LICENSE", "COPYING", "NOTICE", "UNLICENSE")):
             common["licenses/" + name] = source
-        if name.startswith(("examples/web/", "examples/wasi_")):
+        if name.startswith(("examples/web/", "examples/wasi_", "examples/axum_host/handlers/")):
             if source.name == "BUILD.bazel" or source.suffix in {".rt", ".rs"} or "/demo/public/" in name:
                 sdk[name] = source
         if name.startswith("examples/web/demo/public/"):
@@ -117,6 +117,12 @@ def verify(archive, bundle, work):
         subprocess.run(["./wasm.sh", f"examples/{folder}:{name}", name + ".wasm"], cwd=sdk, check=True)
         if digest(sdk / (name + ".wasm")) != digest(demo / (name + ".wasm")):
             raise SystemExit(f"the SDK did not reproduce {name}.wasm")
+    # A release has to have `--export`, which the axum host's handlers are compiled with.
+    subprocess.run(["./wasm.sh", "examples/axum_host/handlers:handlers", "handlers.wasm",
+                    "--export", "fibonacci"], cwd=sdk, check=True)
+    called = subprocess.check_output([engine, "--reactor", "handlers.wasm", "fibonacci", "10"], cwd=sdk)
+    if called.split() != [b"1", b"0", b"55", b"0"]:
+        raise SystemExit(f"the SDK's exported fibonacci gave {called!r}")
     if len(list((demo / "wasmedge").glob("*.gif"))) != 5 or not (demo / "public/index.html").is_file():
         raise SystemExit("missing demo assets")
 

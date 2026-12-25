@@ -185,4 +185,6 @@ After `tests/wasm/check.sh`, run `python3 -B tests/wasm/package.py`. It unpacks 
 
 For regular CI builds the workflow checks a pinned SDK digest before extracting its compiler, ABI table listings and compiler source hash. It rebuilds the compiler and libraries from the checkout inside a container with external networking disabled. Changes to the generated inputs require a fresh bootstrap. To update the seed, verify the new SDK independently and change both its URL and digest in the workflow.
 
-Pushing a new `wasmedge-sdk-v*` tag on a commit reachable from `main` runs the full suite. After it passes, a separate job with release permissions publishes the tested artifacts. Use a fresh tag for each release.
+Pushing a new `wasmedge-sdk-v*` tag on a commit reachable from `main` runs the full suite. After it passes, a separate job with release permissions publishes the tested artifacts. Use a fresh tag for each release. The packaging step compiles the axum host's handlers with `--export` from the unpacked SDK and calls one, so a release without that option fails before it is published.
+
+`examples/wasmedge/Dockerfile` pins a release by URL and digest, as the workflow does for its seed. After a release, change both pins there to use its compiler in the examples.

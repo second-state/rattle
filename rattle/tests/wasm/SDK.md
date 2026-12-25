@@ -1,7 +1,7 @@
 # Rattle to WebAssembly on Linux x86-64
 
 This research preview includes the compiler, precompiled libraries, a sample
-program and sources for five demos. Use Bash, GNU coreutils, awk and Python
+program and sources for five demos and for a crate of exported functions. Use Bash, GNU coreutils, awk and Python
 3.10+ on Linux x86-64 with AVX2. Install [WasmEdge 0.19.0](https://github.com/WasmEdge/WasmEdge/releases/tag/0.19.0)
 to run the results. No Rust, Bazel or bootstrap build is required.
 
@@ -40,6 +40,19 @@ Open [the text demo](http://127.0.0.1:18080/) or try the notes app at
 ./wasm.sh examples/web/demo:web_demo notes.wasm
 wasmedge --dir public:examples/web/demo/public:readonly notes.wasm 18081 public
 ```
+
+A host can also call a function by its name, with no `main` in the crate.
+`--export` takes the function's name, once for each. Here `fibonacci` gives an
+`Option<u128>`, which is four numbers: 1 for `Some`, one that is unused, then
+the low and the high half of the value, so this prints 1, 0, 55 and 0.
+
+```sh
+./wasm.sh examples/axum_host/handlers:handlers handlers.wasm --export fibonacci --export upper
+wasmedge --reactor handlers.wasm fibonacci 10
+```
+
+The [backend guide](https://github.com/second-state/rattle/blob/main/rattle/compiler/backend/wasm/README.md#exported-functions)
+has the types a host passes and gets.
 
 The driver skips proofs. Neither the Wasm backend nor the WASI runtime has a
 proof. Use trusted sources only. Threads run serially and the web examples
