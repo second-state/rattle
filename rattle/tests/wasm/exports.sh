@@ -61,12 +61,12 @@ if command -v wasm-objdump > /dev/null; then
   [ "$(wasm-objdump -x -j import "$module" | grep -c ' <- ')" = 0 ] || fail "the module imports something"
 fi
 
-refuses 'has no function `missing` to export' --export missing
-refuses '`same` to export is both `exports::first::same` and `exports::second::same`' --export same
+refuses "has no function \`missing\` to export" --export missing
+refuses "\`same\` to export is both \`exports::first::same\` and \`exports::second::same\`" --export same
 refuses 'takes or gives a value of more than 32 bytes' --export large
 refuses 'has generic parameters' --export generic
-refuses 'the module has an export `allocate` of its own' --export allocate
-refuses 'two exported functions are called `same`' --export first::same --export second::same
+refuses "the module has an export \`allocate\` of its own" --export allocate
+refuses "two exported functions are called \`same\`" --export first::same --export second::same
 refuses 'must be defined in the crate'"'"'s root'
 
 # A program keeps its `_start` beside what it exports.
