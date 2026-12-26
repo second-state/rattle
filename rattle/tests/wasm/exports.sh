@@ -62,6 +62,9 @@ if command -v wasm-objdump > /dev/null; then
 fi
 
 refuses "has no function \`missing\` to export" --export missing
+refuses 'needs a function' --export
+refuses 'needs a function' --export --export sum
+refuses 'must take and return nothing' --export _initialize
 refuses "\`same\` to export is both \`exports::first::same\` and \`exports::second::same\`" --export same
 refuses 'takes or gives a value of more than 32 bytes' --export large
 refuses 'has generic parameters' --export generic
@@ -69,12 +72,20 @@ refuses "the module has an export \`allocate\` of its own" --export allocate
 refuses "two exported functions are called \`same\`" --export first::same --export second::same
 refuses 'must be defined in the crate'"'"'s root'
 
-# A program keeps its `_start` beside what it exports.
+# The host can call an export without calling `_start`, even when there is a main.
+module=$work/environment.wasm
+./wasm.sh "$source" "$module" --export mode_length
+gives 0 mode_length
+options+=(--env MODE=test)
+gives 4 mode_length
+
 module=$work/with_main.wasm
-./wasm.sh tests/wasm/exports/with_main.rt "$module" --export doubled
+./wasm.sh tests/wasm/exports/with_main.rt "$module" --export doubled --export argument_count
 status=0
 "$WASMEDGE" "${options[@]}" --log-level error "$module" || status=$?
 [ "$status" = 8 ] || fail "the program exited with $status, not with 8"
 gives 42 doubled 21
+# WasmEdge passes the module name and the exported function name.
+gives 2 argument_count
 
 echo "the exported functions pass"

@@ -11,6 +11,11 @@ use crate::pages;
 /// It finds six addresses there: where the arguments' text starts, where the environment's does and where that
 /// ends, and then the same for the pointers to each string. Each of the two lists of pointers ends with a null.
 pub fn prepare(bounds: usize) {
+    // The bounds start zeroed. Even an empty argument list has a nonzero text
+    // address once prepared. Keep those same bytes alive across exported calls.
+    if read::<usize>(bounds) != 0 {
+        return;
+    }
     // How many arguments there are, how much text they have, and the same for the environment.
     let sizes = [0u32; 4];
     let at = address_of(&raw const sizes);

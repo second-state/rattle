@@ -28,7 +28,10 @@ fn main() -> ExitCode {
         // The other steps don't know this option.
         while let Some(at) = words.iter().position(|word| word == "--export") {
             words.remove(at);
-            if at == words.len() {
+            // The driver appends the MIR inputs after the caller's options.
+            if at == words.len() || words[at].is_empty() || words[at].starts_with('-')
+                || words[at].ends_with(".mir")
+            {
                 return cli::finish(Err(String::from("error: `--export` needs a function's name")));
             }
             exports.push(words.remove(at));

@@ -178,6 +178,10 @@ pub fn compile(
         }
         let instance = as_message(shared.instance(export.function, Vec::new()))?;
         let (parameters, result) = shared.kinds_of_instance(instance);
+        // A WASI reactor runs this export before calling any other function.
+        if export.name == "_initialize" && (!parameters.is_empty() || result != Kind::Nothing) {
+            return Err(String::from("a reactor's `_initialize` must take and return nothing"));
+        }
         if result.is_in_memory() || parameters.iter().any(|it| it.is_in_memory()) {
             return Err(format!(
                 "`{}` to export takes or gives a value of more than {MOST_WORD_BYTES} bytes",
@@ -204,23 +208,31 @@ pub fn compile(
     };
     shared.run()?;
 
+    // A host can enter through any export without ever calling `_start`. Prepare the
+    // arguments and environment on first use, after the host has access to memory.
     let mut start = Code::new();
-    if let Some((main, finish)) = main {
-        // Only a program that asks for its arguments needs them prepared.
-        if let Some(address) = shared.inputs {
-            let prepare = as_message(shared.runtime("start", "prepare"))?;
-            shared.run()?;
-            start.u64(address as u64);
-            start.call(Hole::Defined(prepare));
-        }
-        start.call(Hole::Defined(main));
-        start.call(Hole::Defined(finish));
+    if let Some(address) = shared.inputs {
+        let prepare = as_message(shared.runtime("start", "prepare"))?;
+        shared.run()?;
+        start.u64(address as u64);
+        start.call(Hole::Defined(prepare));
     }
 
     let mut functions = shared.finish()?;
+    if shared.inputs.is_some() {
+        // Only the requested functions need the prefix. The host can allocate first.
+        for (_, instance) in exported.iter().take(exports.len()) {
+            let body = &mut functions[*instance as usize].code;
+            let mut code = shared.number_calls(&start, &[]);
+            code.append(body);
+            *body = code;
+        }
+    }
     let imported = shared.imports.len() as u32;
     let mut start_number = None;
-    if main.is_some() {
+    if let Some((main, finish)) = main {
+        start.call(Hole::Defined(main));
+        start.call(Hole::Defined(finish));
         let signature = shared.signature(Vec::new(), Vec::new());
         start_number = Some(imported + functions.len() as u32);
         functions.push(Defined {

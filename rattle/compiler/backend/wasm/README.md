@@ -51,7 +51,8 @@ So a `Vec<u8>` or a `String` comes back as three `i64`s, which are its address, 
 - **Memory**: A module with an export also exports `allocate`, which takes a length and gives the address of that many zero bytes. The host writes a slice's bytes there before the call. Nothing gives this room back, and nothing drops a `Vec` that the host was given, so make an instance for a call or for a few.
 - **The allocator**: A crate without a `main` names its allocator, as with `#[global_allocator] static HEAP: std::alloc::Heap = std::alloc::Heap;`.
 - **Contracts**: The host has to keep what an exported function `requires`, as any caller does, and nothing checks that it does. One that never returns a reference to the host's bytes keeps the borrow rules.
-- **WASI**: A module imports only what its code reaches. One whose exports do no input or output imports nothing, so a host needs no WASI for it.
+- **WASI**: A module imports only what its reachable code needs. If that includes arguments or environment variables, the module reads them from WASI once on the first call to `_start` or a requested export. Calling `allocate` first is safe. The axum handlers need no WASI.
+- **Reactor initialization**: WasmEdge's `--reactor` calls `_initialize` automatically when present. An export with this name must take no arguments and return `()`.
 
 [`examples/axum_host`](../../../examples/axum_host/README.md) calls exported functions from Rust, and [`tests/wasm/exports.sh`](../../../tests/wasm/exports.sh) from WasmEdge's command line.
 

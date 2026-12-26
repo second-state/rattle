@@ -8,6 +8,10 @@ pub fn doubled(number: u32) -> u32 {
     number * 2
 }
 
+pub fn argument_count() -> usize {
+    std::env::args().len()
+}
+
 fn main() -> u8 {
     doubled(4) as u8
 }

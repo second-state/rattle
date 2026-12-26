@@ -58,3 +58,16 @@ pub fn generic<T>(it: T) -> T {
 }
 
 pub fn allocate() {}
+
+/// WasmEdge calls this with no arguments when a reactor exports it.
+pub fn _initialize(number: u32) -> u32 {
+    number
+}
+
+/// Reached only in the module that imports WASI.
+pub fn mode_length() -> usize {
+    match std::env::var_bytes(b"MODE") {
+        Some(text) => text.len(),
+        None => 0,
+    }
+}
