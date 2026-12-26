@@ -45,6 +45,7 @@ pub mod Nested
 pub mod Execution
 pub mod Mir
 pub mod Checks
+pub mod WideWord
 pub mod Wide
 pub mod DynamicMir
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌

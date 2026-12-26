@@ -21,11 +21,13 @@ from RattleWasm.LinearMemory use
     ByteImage, MemoryStateImage, PointerImage, StoreEffect, after_store, load8_matches,
     load_bytes_matches, loaded_bytes, put_effect, store_matches
 from RattleWasm.Machine use Frame, Image, State as Wasm, Store, active, run, step
-from RattleWasm.Memory use Memory, byte, fits, put, put_word, word
-from RattleWasm.Module use Instruction, WordAlignment, load32_with, load8, store32_with, store8
+from RattleWasm.Memory use Memory, byte, fits, put, put_word, put_word64, word, word64
+from RattleWasm.Module use
+    Instruction, WordAlignment, load32_with, load64_with, load8, store32_with, store64_with, store8
 from RattleWasm.PointerOffset use add32, offset_effective_address, offset_pointer_image, pointer_offset
 from RattleWasm.Simulation use Move, Path, schedule, segment
 from RattleWasm.Word use WordImage, load32_matches, word_effect
+from RattleWasm.WideWord use WideWordImage, load64_matches, wide_word_effect
 from native.Bool use eqb
 from std.Bool use Bool, false, true
 from std.List use List, [], ◌∷◌
@@ -33,44 +35,53 @@ from std.Logic use inl
 from std.Path use refl, subst, sym, ◌≡◌
 
 -- Select the instruction, value relation and footprint together. A word
--- always records one four-byte access in the history.
+-- records one little-endian access in the history.
 pub data Width : Type 0 where
   one : Width
   four : WordAlignment → Width
+  eight : WordAlignment → Width
 
 abbrev pub size : Width → ℕ
 size one = 1
 size (four _) = 4
+size (eight _) = 8
 
 positive : (width : Width) → 0 < size width
 positive one = omega
 positive (four _) = omega
+positive (eight _) = omega
 
 abbrev save : Width → Memory → ℕ → ℕ → Memory
 save one = put
 save (four _) = put_word
+save (eight _) = put_word64
 
 abbrev fetch : Width → Memory → ℕ → ℕ
 fetch one = byte
 fetch (four _) = word
+fetch (eight _) = word64
 
 abbrev saving : Width → ℕ → Instruction
 saving one = store8
 saving (four hint) = store32_with hint
+saving (eight hint) = store64_with hint
 
 abbrev fetching : Width → ℕ → Instruction
 fetching one = load8
 fetching (four hint) = load32_with hint
+fetching (eight hint) = load64_with hint
 
 abbrev pub Represents : Width → Bytes → ℕ → Type 0
 Represents one bytes value = ByteImage (bytes 0) (value % 256)
 Represents (four _) bytes value = WordImage bytes value
+Represents (eight _) bytes value = WideWordImage bytes value
 
 effect : (width : Width) (mem : Memory) (address value : ℕ) (bytes : Bytes)
     → Represents width bytes value
     → StoreEffect mem (save width mem address value) address (size width) bytes
 effect one = put_effect
 effect (four _) = word_effect
+effect (eight _) = wide_word_effect
 
 observed :
     (width : Width) (mir : MirMemory) (mem : Memory) (pointer : Pointer)
@@ -81,6 +92,7 @@ observed one mir mem pointer w =
     let reduced : byte mem pointer.address % 256 ≡ byte mem pointer.address = omega in
     rw (same, reduced) (load8_matches mir mem pointer 1 w omega)
 observed (four _) mir mem pointer w = load32_matches mir mem pointer w
+observed (eight _) mir mem pointer w = load64_matches mir mem pointer w
 
 mod _ (image : Image) (s : Store) (f : Frame) (back : List Frame) (base offset addr : ℕ)
     (address : base + offset ≡ addr) where
@@ -93,6 +105,7 @@ mod _ (image : Image) (s : Store) (f : Frame) (back : List Frame) (base offset a
         ≡ active (record s { memory = save width s.memory addr value }) f back
   write_step one _ bound = rw (address, bound) refl
   write_step (four _) _ bound = rw (address, bound) refl
+  write_step (eight _) _ bound = rw (address, bound) refl
 
   read_step : (width : Width)
       → fits s.memory addr (size width) ≡ true
@@ -103,6 +116,7 @@ mod _ (image : Image) (s : Store) (f : Frame) (back : List Frame) (base offset a
         ≡ active s (record f { stack = fetch width s.memory addr ∷ f.stack }) back
   read_step one bound = rw (address, bound) refl
   read_step (four _) bound = rw (address, bound) refl
+  read_step (eight _) bound = rw (address, bound) refl
 
 abbrev pub access : Width → BlockId → Pointer → Bool → Access
 access width id pointer writes = record {
