@@ -575,19 +575,20 @@ def check_accesses(theory):
                      "i32.const 0x89abcdef i32.eq", 1)
 
 
-def slot_claim(module, table, a, b, stack):
+def frame_claim(module, table, stack, model, arguments, rule, expected, definitions=""):
     main, = table
-    text = reference.IMPORTS + """from RattleWasm.Command use initial
+    text = reference.IMPORTS + f"""from RattleWasm.Command use initial
 from RattleWasm.Execution use outcome, trap
 from RattleWasm.Machine use run
 from RattleWasm.Module use Bytes, command_binary
 from RattleWasm.Packed use lookup
-from RattleWasm.Slot use Certificate, image, prove, short
-from RattleWasm.SlotMir use entry
+from RattleWasm.{model} use Certificate, image, prove, short
+from RattleWasm.{model}Mir use entry
 from RattleWasmReference use same_source, source
 from std.List use [], ◌∷◌
 from std.Option use some
 from std.Path use refl, subst, ◌≡◌
+{definitions}
 """ + reference.alignment(table) + f"""
 abbrev file : Bytes
 file = {reference.literal(module.read_bytes())}
@@ -595,24 +596,60 @@ file = {reference.literal(module.read_bytes())}
 abbrev crate : Bytes
 crate = {reference.literal(module.stem.encode())}
 
-mir_main : lookup entries {main} ≡ some (entry {a} {b})
+mir_main : lookup entries {main} ≡ some (entry {arguments})
 mir_main = refl
 
-encoded : file ≡ command_binary crate {1024 + stack} (image {a} {b})
+encoded : file ≡ command_binary crate {1024 + stack} (image {arguments})
 encoded = refl
 
 """
     if stack < 16:
         return text + f"""
-guard_trap : outcome (run (image {a} {b}) 8 (initial (image {a} {b}) 3 {stack})) ≡ some trap
-guard_trap = short {stack} {a} {b} omega
+guard_trap : outcome (run (image {arguments}) 8 (initial (image {arguments}) 3 {stack})) ≡ some trap
+guard_trap = short {stack} {arguments} omega
 """
     return text + f"""
-certificate : Certificate file crate (source entries {main} {stack}) {stack} {a} {b}
+certificate : Certificate file crate (source entries {main} {stack}) {stack} {arguments}
 certificate =
-    subst (λ src. Certificate file crate src {stack} {a} {b}) (same_source entries {main} {stack} aligned)
-      (prove {stack} omega omega {a} {b} omega omega file crate entries {main} mir_main encoded)
+    subst (λ src. Certificate file crate src {stack} {arguments}) (same_source entries {main} {stack} aligned)
+      (prove {stack} omega omega {rule} file crate entries {main} mir_main encoded)
+
+sample : certificate.refines.code ≡ {expected}
+sample = certificate.status
 """
+
+
+def slot_claim(module, table, a, b, stack):
+    return frame_claim(module, table, stack, "Slot", f"{a} {b}", f"{a} {b} omega omega", b)
+
+
+def pair_claim(module, table, stack, tag, first, value, target):
+    definitions = f"""from RattleWasm.PairMir use Test
+
+abbrev test : Test
+test = record {{
+  tag = {tag}; first = {first}; value = {value}; target = {target};
+  byte = omega; initial = omega; written = omega; compared = omega;
+}}
+"""
+    expected = tag if value == target else 0
+    return frame_claim(module, table, stack, "Pair", "test", "omega test", expected, definitions)
+
+
+def check_frame(theory, module, stack, model, claim, expected):
+    check_ordinary(module, stack)
+    (theory / "Lib.antt").write_text(claim)
+    report = check(theory, reference.REFERENCE | {
+        "WasmCertificate", f"RattleWasm.{model}", f"RattleWasm.{model}Mir", "RattleWasm.StackFrame",
+        "RattleWasm.ByteAccess", "RattleWasm.Simulation",
+    }, declared=True)
+    trap = stack < 16
+    required = {"aligned", "mir_main", "encoded"}
+    required.update({"guard_trap"} if trap else {"certificate", "sample"})
+    missing = required - set(report["declared"]["WasmCertificate"])
+    if missing:
+        raise SystemExit(f"missing stack slot proofs: {sorted(missing)}")
+    check_modes(module, 134 if trap else expected, trap=trap)
 
 
 def exercise_slot(theory, folder, a, b, stack):
@@ -625,18 +662,7 @@ def exercise_slot(theory, folder, a, b, stack):
 }}
 """
     module, table = build(folder, text, stack, name="slot", functions=1)
-    check_ordinary(module, stack)
-    (theory / "Lib.antt").write_text(slot_claim(module, table, a, b, stack))
-    report = check(theory, reference.REFERENCE | {
-        "WasmCertificate", "RattleWasm.Slot", "RattleWasm.SlotMir",
-        "RattleWasm.ByteAccess", "RattleWasm.Simulation",
-    }, declared=True)
-    trap = stack < 16
-    required = {"aligned", "mir_main", "encoded", "guard_trap" if trap else "certificate"}
-    missing = required - set(report["declared"]["WasmCertificate"])
-    if missing:
-        raise SystemExit(f"missing stack slot proofs: {sorted(missing)}")
-    check_modes(module, 134 if trap else b, trap=trap)
+    check_frame(theory, module, stack, "Slot", slot_claim(module, table, a, b, stack), b)
     print(f"AnTT and all three WasmEdge modes agree on the compiled slot {a} -> {b}, stack {stack}.")
     return module, table
 
@@ -649,18 +675,64 @@ def check_slot(theory):
         # Cross two builds whose overwritten initializers cannot affect the exit.
         proof = theory / "Lib.antt"
         proof.write_text(slot_claim(module, changed, 7, 42, 32))
-        reference.expect_failure(theory, "mir_main", "certificate")
+        reference.expect_failure(theory, "mir_main", "certificate", "sample")
         proof.write_text(slot_claim(other, table, 7, 42, 32))
-        reference.expect_failure(theory, "encoded", "certificate")
+        reference.expect_failure(theory, "encoded", "certificate", "sample")
         print("AnTT rejected both mismatches of the overwritten initializer.")
         exercise_slot(theory, folder / "minimum", 255, 0, 16)
         exercise_slot(theory, folder / "two-pages", 0, 255, 65536)
         exercise_slot(theory, folder / "short", 7, 134, 0)
 
 
+def exercise_pair(theory, folder, stack, tag, first, value, target):
+    folder.mkdir()
+    text = f"""fn main() -> u8 {{
+    let mut tag = {tag}u8;
+    let t = &mut tag;
+    let mut slot = {first}u32;
+    let p = &mut slot;
+    *p = {value};
+    let value = *p;
+    let result = *t;
+    if value == {target} {{ result }} else {{ 0 }}
+}}
+"""
+    module, table = build(folder, text, stack, name="words", functions=1)
+    claim = pair_claim(module, table, stack, tag, first, value, target)
+    check_frame(theory, module, stack, "Pair", claim, tag if value == target else 0)
+    print(f"AnTT and WasmEdge agree on the byte and word slots, "
+          f"{value:#x} vs {target:#x}, stack {stack}.")
+    return module, table
+
+
+def check_pair(theory):
+    with tempfile.TemporaryDirectory() as work:
+        folder = Path(work)
+        args = (16, 42, 7, 0x89abcdef, 0x89abcdef)
+        module, table = exercise_pair(theory, folder / "match", *args)
+        # One differing bit in the top byte must change the branch.
+        exercise_pair(theory, folder / "miss", 65536, 42, 7, 0x89abcdef, 0x09abcdef)
+        exercise_pair(theory, folder / "maximum", 32, 255, 0, 0xffffffff, 0xffffffff)
+        exercise_pair(theory, folder / "short", 0, 134, 1, 0, 0)
+
+        # Redirect only the overwritten initializer to frame offset 8.
+        # It still validates and returns 42, but the file proof must fail.
+        original = module.read_bytes()
+        store = bytes([0x36, 2, 4])
+        if original.count(store) != 2:
+            raise ValueError("expected two aligned word stores at offset 4")
+        other = folder / module.name
+        other.write_bytes(original.replace(store, bytes([0x36, 2, 8]), 1))
+        check_modes(other, 42, trap=False)
+        (theory / "Lib.antt").write_text(pair_claim(other, table, *args))
+        reference.expect_failure(theory, "encoded", "certificate", "sample")
+        print("AnTT rejected the changed word offset despite the same exit in every mode.")
+
+
 def main(theory):
     check_accesses(theory)
     check_slot(theory)
+    check_pair(theory)
     check_chains(theory)
     for case in [(7, 32, 42), (0, 32, 0), (24, 65536, 0), (7, 0, 134), (7, 16, 134)]:
         with tempfile.TemporaryDirectory() as work:

@@ -55,19 +55,19 @@ entry a b =
 abbrev Top : Type 0
 Top = Node (Op ⊕ Call) Value Computation
 
-abbrev after_alloc : Top → Pointer → Computation
+abbrev pub after_alloc : Top → Pointer → Computation
 after_alloc (op (inl (on_world (plain (allocate_stack _ _)))) k) = k
 after_alloc _ = λ _. node fault
 
-abbrev after_store : Top → Unit {0} → Computation
+abbrev pub after_store : Top → Unit {0} → Computation
 after_store (op (inl (on_world (plain (write _ _ _ _)))) k) = k
 after_store _ = λ _. node fault
 
-abbrev after_load : Top → Bytes → Computation
+abbrev pub after_load : Top → Bytes → Computation
 after_load (op (inl (on_world (plain (read _ _ _)))) k) = k
 after_load _ = λ _. node fault
 
-abbrev after_free : Top → Unit {0} → Computation
+abbrev pub after_free : Top → Unit {0} → Computation
 after_free (op (inl (on_world (plain (free_stack _ _)))) k) = k
 after_free _ = λ _. node fault
 
@@ -80,13 +80,13 @@ bytes n = number_bytes little_endian 1 n no_provenance
 abbrev pub received : ℕ → Bytes
 received n = replace (range 0 1) (bytes n) λ _. uninit
 
-small : (n : ℕ) → n < 256 → ltb n 256 ≡ true
+pub small : (n : ℕ) → n < 256 → ltb n 256 ≡ true
 small n ok = grind_qf
 
-typed : (n : ℕ) → n < 256 → fits u8 (pos n) ≡ true
+pub typed : (n : ℕ) → n < 256 → fits u8 (pos n) ≡ true
 typed n ok = grind_qf
 
-exact : (n : ℕ) → n < 256 → to_bits u8 (pos n) ≡ n
+pub exact : (n : ℕ) → n < 256 → to_bits u8 (pos n) ≡ n
 exact n ok = omega
 
 mod _ (a b base : ℕ) where

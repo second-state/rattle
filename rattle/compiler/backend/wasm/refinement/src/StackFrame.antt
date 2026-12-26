@@ -1,0 +1,163 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Commands that keep a byte at the base of their entry frame. Additional
+-- allocations may follow it. Their storage must be released before this byte.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleBehavior.Behavior use Source
+from RattleDenotation.Operations use for_frame, on_memory, plain, reserve
+from RattleDenotation.Program use Program, enter
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use range
+from RattleLanguage.MemoryOp use allocate_stack, free_stack
+from RattleLanguage.Syntax use u8
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use Pointer, int, uninit
+from RattleMachine.History use History, empty_history, record_access
+from RattleMachine.Machine use halts, moves, performs, returned, running
+from RattleMachine.Thread use Computation, ThreadStep, at_node, calls, new_thread, reserves, returns
+from RattleMachine.World use World, perform
+from RattleMemory.Memory use Block, new_block, pointer_into, stack
+from RattleMemory.Result use done
+from RattleTrees.Node use op, ret
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use node, pure, root
+from RattleWasm.ByteAccess use access, one, resumed
+from RattleWasm.Command use ExecutionOf, initial, memory, source, starts
+use RattleWasm.Entry
+from RattleWasm.Entry use world
+from RattleWasm.Execution use outcome
+from RattleWasm.LinearMemory use AllocationImage, BlockImage, allocate_matches, empty_image
+from RattleWasm.Machine use Image, run, run_after, sub32
+from RattleWasm.Memory use Memory
+from RattleWasm.Mir use entry_call
+from RattleWasm.Module use Bytes, Code, command_binary, defined, exit_host, finish_body, start
+from RattleWasm.Packed use Table
+from RattleWasm.Simulation use Exits, Move, Path, allowed, compose, last, schedule, simulate_path
+from RattleWasm.Status use close, closing
+from std.Bool use false, true
+from std.List use [], ◌∷◌
+from std.Logic use inl
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+abbrev pub block : ℕ → Block
+block base = new_block stack (range base 1) λ _. uninit
+
+abbrev allocation : (base : ℕ)
+    → (h : History) × (record_access 0 (access one 0 (pointer_into 0 base) true) empty_history
+        ≡ done h)
+allocation base = (_, refl)
+
+abbrev pub opened : ℕ → World
+opened base = record world { memory = [ block base ]; history = (allocation base).0 }
+
+-- The command encoder fixes the signatures and indices of all four
+-- functions. Only the locals and instruction sequence of main vary.
+abbrev pub image : ℕ → Code → Image
+image n body =
+    [ exit_host, defined 0 n true body, defined 1 3 false finish_body, defined 0 0 false start ]
+
+pub record Certificate (file crate : Bytes) (src : Source) (size n : ℕ) (body : Code)
+    (fuel result : ℕ) : Type 1 where
+  pub emitted : file ≡ command_binary crate (1024 + size) (image n body)
+  pub refines : ExecutionOf src size (image n body) 3 fuel
+  pub status : refines.code ≡ result
+
+mod _ (size : ℕ) (room : 16 ≤ size) (limit : 1024 + size < 4294967296) where
+  abbrev top : ℕ
+  top = 1024 + size
+
+  abbrev base : ℕ
+  base = sub32 top 16
+
+  abbrev pointer : Pointer
+  pointer = pointer_into 0 base
+
+  pub fresh : AllocationImage x86_64 [] (memory top) (block base) 1
+  fresh =
+      let new : BlockImage (block base) (memory top) = record {
+        fits = grind_qf only (room, limit);
+        no_holes = refl;
+        bytes = λ _ _. tt;
+      } in
+      allocate_matches x86_64 [] (memory top) (block base) 1
+        (empty_image (memory top) (omega only limit)).image new refl (grind_qf only (room, limit))
+        grind_qf (grind_qf only (room, limit)) refl
+
+  pub begin : (entries : Table) (main : ℕ) (body : Computation) (next : Pointer → Computation)
+      → enter (source entries main size).program (entry_call main)
+        ≡ node (op (inl (reserve for_frame)) λ _. body)
+      → root body ≡ op (inl (on_memory (allocate_stack 1 1))) next
+      → Move
+          (source entries main size).program
+          (Entry.initial main)
+          (resumed (next pointer) [ pure ] (opened base))
+  begin entries main body next found asks =
+      let p = (source entries main size).program in
+      let reservation = op (inl (reserve for_frame)) λ (_ : Unit {0}). body in
+      let first : ThreadStep p (new_thread (entry_call main)) (at_node reservation [ pure ]) =
+        subst (λ n. ThreadStep p (new_thread (entry_call main)) (at_node n [ pure ]))
+          (ap root found ∙ root-node reservation) (calls (entry_call main) pure []) in
+      let second : ThreadStep p (at_node reservation [ pure ]) (at_node (root body) [ pure ]) =
+        reserves for_frame (λ _. body) [ pure ] in
+      let third : Move p (resumed body [ pure ] world)
+          (resumed (next pointer) [ pure ] (opened base)) =
+        rw asks (
+          schedule refl (
+            performs (plain (allocate_stack 1 1)) next [ pure ] base pointer (opened base)
+              (rw fresh.allocated refl))) in
+      compose (schedule refl (moves first)) (compose (schedule refl (moves second)) third)
+
+  pub end_main :
+      (p : Program) (w released : World) (tree : Computation) (finish : Unit {0} → Computation)
+      (b : ℕ)
+      → root tree ≡ op (inl (on_memory (free_stack pointer 1))) finish
+      → root (finish tt) ≡ ret (int u8 (pos b))
+      → w.sleepers ≡ []
+      → released.sleepers ≡ []
+      → released.trace ≡ []
+      → perform p.declarations.target 0 (plain (free_stack pointer 1)) tt w ≡ done (tt, released)
+      → Move p (resumed tree [ pure ] w) (last b)
+  end_main p w released tree finish b asks ends awake still empty freed =
+      let value = int u8 (pos b) in
+      let first : Move p (resumed tree [ pure ] w) (resumed (finish tt) [ pure ] released) =
+        rw asks (
+          schedule (rw awake refl)
+            (performs (plain (free_stack pointer 1)) finish [ pure ] tt tt released freed)) in
+      let second : ThreadStep p (at_node (ret value) [ pure ]) (at_node (ret value) []) =
+        subst (λ n. ThreadStep p (at_node (ret value) [ pure ]) (at_node n []))
+          (root-node (ret value)) (returns value pure []) in
+      let third : Move p (running [ at_node (ret value) [] ] released) (last b) =
+        rw (← empty)
+          (schedule (rw still refl) (halts (at_node (ret value) []) (returned value) refl)) in
+      compose first (rw ends (compose (schedule (rw still refl) (moves second)) third))
+
+  pub certify :
+      (file crate : Bytes) (entries : Table) (main n : ℕ) (body : Code) (mem : Memory)
+      (steps result : ℕ)
+      → result < 256
+      → let code = image n body in
+        file ≡ command_binary crate top code
+        → Path (source entries main size).program code (Entry.initial main) (initial code 3 size)
+        → run code steps (initial code 3 size) ≡ closing top mem result
+        → Certificate file crate (source entries main size) size n body (steps + 23) result
+  certify file crate entries main n body mem steps result bound encoded path closes =
+      let code = image n body in
+      let src = source entries main size in
+      let start = initial code 3 size in
+      let sim = simulate_path src code start (Entry.initial main) (starts entries main size) path in
+      let end = close code top mem refl refl omega limit result in
+      let reached = run_after code steps 23 start ∙ ap (run code 23) closes in
+      let exit : Exits (run code (steps + 23) start) result = rw reached end.0 in
+      record {
+        emitted = encoded;
+        refines = record {
+          code = result;
+          byte_code = bound;
+          reaches = exit;
+          observed = ap outcome reached ∙ end.1;
+          simulation = sim;
+          explains = allowed sim (steps + 23) result exit;
+          all_exits = allowed sim;
+        };
+        status = refl;
+      }

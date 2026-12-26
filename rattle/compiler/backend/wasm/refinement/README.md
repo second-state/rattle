@@ -103,7 +103,32 @@ fn main() -> u8 {
 
 Each MIR memory operation passes the history check. The certificate proves progress within 49 steps and explains every successful exit. With less than 16 bytes, a separate Wasm proof reaches the guard trap in eight steps. The test checks the minimum stack, two memory pages and a trap with a would-be return value of 134. It also pairs MIR and Wasm from builds with different initializers. Both builds return 42, yet both mismatches must be rejected.
 
-This case uses the frame base directly. It leaves computed pointer offsets, multiple slots, and 64-bit pointer conversions open. The integration test generates the certificate locally. The public verification commands still cover the fragments listed below.
+[StackFrame.antt](src/StackFrame.antt) supplies the common entry, first allocation, final release and certificate for this case and the two-slot case below. The command layout fixes the indices and signatures of `proc_exit`, `main`, `finish` and `_start`. Only the local count and body of `main` vary. Both tests generate their certificates locally. The public verification commands still cover the fragments listed below.
+
+### Checking two live stack slots
+
+The [machine test](../../../../tests/wasm/machine.py) also builds this entry through ordinary codegen. Both locals stay live through the last load.
+
+```rattle
+fn main() -> u8 {
+    let mut tag = 42u8;
+    let t = &mut tag;
+    let mut slot = 7u32;
+    let p = &mut slot;
+    *p = 0x89abcdef;
+    let value = *p;
+    let result = *t;
+    if value == 0x89abcdef { result } else { 0 }
+}
+```
+
+[PairMir.antt](src/PairMir.antt) derives both allocations, three stores, two loads and both releases from the packed entry's denotation. The tag may be any `u8`. The initial word, replacement word and comparison target are independent `u32` literals. The result is the loaded tag on equality and zero otherwise.
+
+[Pair.antt](src/Pair.antt) places block 0 at the frame base and block 1 at `base + 4`. Both addresses come from Wasm local 0, with the offset encoded in each word instruction. The effective stack size must be divisible by four in addition to the size bounds above. The compiler rounds it to a multiple of 16. AnTT proves the blocks are disjoint, checks each access against its provenance and history, and uses the word store's footprint to show that both writes preserve the tag. The [reload lemma](src/LinearMemory.antt) recovers the exact MIR bytes for a stored range of any size.
+
+The two loads complete by step 26. Either branch restores the stack pointer and returns to `_start` by step 41. The certificate gives a bound of 64 steps including WASI termination, and explains every successful exit with a fair MIR run. A separate proof covers the guard trap below 16 bytes.
+
+The tests compare values differing only in the highest bit, exercise `0xffffffff`, and redirect the overwritten initializer from offset 4 to 8. The changed file still validates and returns 42 in all three WasmEdge modes. AnTT rejects its encoding. The proofs cover these fixed frame offsets. Computed addresses, 64-bit pointer conversions and preserving a live caller frame across a nested call remain open.
 
 ### Checking a complete scalar command
 
@@ -225,7 +250,8 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] Require disjoint memory images at simulation synchronization points.
 - [x] Match one-byte and four-byte MIR stores and loads with [Wasm instruction steps](src/ByteAccess.antt), including the access history, little-endian word decoding and preservation of unaffected bytes.
 - [x] [Derive the memory requests from a compiled entry with a mutable byte](#checking-a-compiled-stack-slot). Prove allocation at the frame base, both stores, the load, release and return from the initial machine states.
-- [ ] Extend the compiled entry proof to a four-byte value and nonzero offsets. Track multiple live slots and their layout across calls.
+- [x] [Check two live slots in one compiled frame](#checking-two-live-stack-slots), including four-byte stores and a load at offset 4, preservation of a neighboring byte and both outcomes of a full-word comparison.
+- [ ] Preserve the caller's live blocks and their contents across a nested call that allocates and releases its own frame.
 - [ ] Allow independently computed operands, branching between calls and computed exit bytes.
 - [ ] Connect heap allocation, data segments and 64-bit pointer lowering to ordinary compiled commands. Prove that wrapping a valid MIR address for memory32 preserves the access.
 - [ ] Link the general function list to the full binary.

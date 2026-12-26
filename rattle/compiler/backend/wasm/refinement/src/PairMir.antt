@@ -1,0 +1,203 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One frame, two distinct live MIR blocks. The last two loads feed a
+-- word comparison and its successful result, respectively.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌*◌, ◌/◌, ◌<◌
+from RattleDenotation.Denotation use run_function
+from RattleDenotation.Operations use for_frame, on_memory, reserve
+from RattleDenotation.Program use enter
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes, number_bytes, overwrite, range
+from RattleLanguage.MemoryOp use allocate_stack, free_stack, load as read, store as write
+from RattleLanguage.Syntax use
+    Function, Statement, Ty, address_of, assign, binary, constant, copy, deref, eq, load, non_null,
+    operand, raw_pointer, return, skip, store, u32, u8, unit, usize, with_storage, ◌⨾◌
+from RattleLanguage.Target use little_endian
+from RattleLanguage.Value use Pointer, fits, int, no_provenance, to_bits, uninit
+from RattleMachine.Thread use Computation
+from RattleMemory.Memory use pointer_into
+from RattleTrees.Node use op, ret
+from RattleTrees.Proofs.Tree use pure-bind, root-bind, root-node
+from RattleTrees.Tree use node, root
+from RattleWasm.CallSite use context
+from RattleWasm.Command use source
+from RattleWasm.Mir use entry_call
+from RattleWasm.Packed use Table, lookup
+from RattleWasm.SlotMir use
+    Valid, after_alloc, after_free, after_load, after_store, bytes, exact, received, small, typed
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌∷◌
+from std.Logic use inl
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+pub record Test : Type 0 where
+  pub tag : ℕ
+  pub first : ℕ
+  pub value : ℕ
+  pub target : ℕ
+  pub byte : tag < 256
+  pub initial : first < 4294967296
+  pub written : value < 4294967296
+  pub compared : target < 4294967296
+
+abbrev pub status : Test → ℕ
+status t = cond (eqb t.value t.target) t.tag 0
+
+pub bound : (t : Test) → status t < 256
+bound t = grind_qf only t.byte
+
+abbrev pub entry : Test → Function
+entry t =
+    let tag = Ty.int u8 in
+    let word = Ty.int u32 in
+    let x = deref (copy 1) tag in
+    let y = deref (copy 3) word in
+    let p = deref (copy 4) word in
+    record {
+      generics = record { parameter_count = 0; terms = [] };
+      parameters = [];
+      result = tag;
+      variables = [ tag, non_null, non_null, non_null, non_null, word, tag, Ty.bool, non_null,
+          non_null, usize, word, unit, raw_pointer, non_null, non_null ];
+      body =
+          with_storage 1 tag (
+            with_storage 3 word (
+              store x (constant tag t.tag)
+              ⨾ assign 2 (address_of x)
+              ⨾ store y (constant word t.first)
+              ⨾ assign 4 (address_of y)
+              ⨾ store p (constant word t.value)
+              ⨾ assign 5 (load p)
+              ⨾ assign 6 (load (deref (copy 2) tag))
+              ⨾ assign 7 (binary eq word (copy 5) (constant word t.target))
+              ⨾ Statement.cond (copy 7) (assign 0 (operand (copy 6)) ⨾ skip)
+                  (assign 0 (operand (constant tag 0)) ⨾ skip)
+              ⨾ skip)
+            ⨾ skip)
+          ⨾ return (copy 0)
+          ⨾ skip;
+    }
+
+abbrev pub payload : ℕ → Bytes
+payload n = number_bytes little_endian 4 n no_provenance
+
+abbrev pub packet : ℕ → Bytes
+packet n = overwrite (range 0 4) (payload n) λ _. uninit
+
+small32 : (n : ℕ) → n < 4294967296 → ltb n 4294967296 ≡ true
+small32 n ok = grind_qf
+
+typed32 : (n : ℕ) → n < 4294967296 → fits u32 (pos n) ≡ true
+typed32 n ok = grind_qf
+
+exact32 : (n : ℕ) → n < 4294967296 → to_bits u32 (pos n) ≡ n
+exact32 n ok = omega
+
+-- The integer layout decodes the four initialized bytes in this order.
+decoded : (n : ℕ)
+    → n < 4294967296
+    → n % 256
+        + 256
+          * (n / 256 % 256
+              + 256 * (n / 256 / 256 % 256 + 256 * (n / 256 / 256 / 256 % 256 + 256 * 0)))
+      ≡ n
+decoded n ok = omega
+
+split : {A : Type 0} (b : Bool) → (b ≡ true → A) → (b ≡ false → A) → A
+split true hit _ = hit refl
+split false _ miss = miss refl
+
+mod _ (t : Test) (base : ℕ) where
+  abbrev tag : Pointer
+  tag = pointer_into 0 base
+
+  abbrev slot : Pointer
+  slot = pointer_into 1 (base + 4)
+
+  abbrev pub body : Computation
+  body = run_function (context (source [] 0 0).program []) (entry t) []
+
+  abbrev pub reserve_word : Pointer → Computation
+  reserve_word = after_alloc (root body)
+
+  abbrev pub start : Pointer → Computation
+  start = after_alloc (root (reserve_word tag))
+
+  abbrev pub initialize : Unit {0} → Computation
+  initialize = after_store (root (start slot))
+
+  abbrev pub update : Unit {0} → Computation
+  update = after_store (root (initialize tt))
+
+  abbrev pub load_word : Unit {0} → Computation
+  load_word = after_store (root (update tt))
+
+  abbrev pub load_tag : Bytes → Computation
+  load_tag = after_load (root (load_word tt))
+
+  abbrev pub decide : Bytes → Computation
+  decide = after_load (root (load_tag (packet t.value)))
+
+  abbrev pub drop_tag : Unit {0} → Computation
+  drop_tag = after_free (root (decide (received t.tag)))
+
+  abbrev pub finish : Unit {0} → Computation
+  finish = after_free (root (drop_tag tt))
+
+  pub enters : (entries : Table) (main size : ℕ)
+      → lookup entries main ≡ some (entry t)
+      → enter (source entries main size).program (entry_call main)
+        ≡ node (op (inl (reserve for_frame)) λ _. body)
+  enters entries main size found = rw found (simp pure-bind)
+
+  pub allocates : root body ≡ op (inl (on_memory (allocate_stack 1 1))) reserve_word
+  allocates = simp (pure-bind, root-bind, root-node)
+
+  pub allocates_word :
+      (v : Valid base) → root (reserve_word tag) ≡ op (inl (on_memory (allocate_stack 4 4))) start
+  allocates_word v = simp (pure-bind, root-bind, root-node, v.0, v.1)
+
+  -- Follow both references through the stores, decode the complete word,
+  -- and reach the independent load of the first block.
+  pub requests : (v : Valid base) (w : Valid (base + 4))
+      → (root (start slot) ≡ op (inl (on_memory (write tag 1 1 (bytes t.tag)))) initialize)
+        × (root (initialize tt) ≡ op (inl (on_memory (write slot 4 4 (payload t.first)))) update)
+        × (root (update tt) ≡ op (inl (on_memory (write slot 4 4 (payload t.value)))) load_word)
+        × (root (load_word tt) ≡ op (inl (on_memory (read slot 4 4))) load_tag)
+        × (root (load_tag (packet t.value)) ≡ op (inl (on_memory (read tag 1 1))) decide)
+  requests v w =
+      simp (pure-bind, root-bind, root-node, v.0, v.1, w.0, w.1, small t.tag t.byte,
+          typed t.tag t.byte, exact t.tag t.byte, small32 t.first t.initial,
+          typed32 t.first t.initial, exact32 t.first t.initial, small32 t.value t.written,
+          typed32 t.value t.written, exact32 t.value t.written)
+        (rw (decoded t.value t.written, typed32 t.value t.written)
+          (simp (root-bind, root-node, typed32 t.value t.written) (refl, refl, refl, refl, refl)))
+
+  pub frees : (v : Valid base) (w : Valid (base + 4))
+      → (root (decide (received t.tag)) ≡ op (inl (on_memory (free_stack slot 4))) drop_tag)
+        × (root (drop_tag tt) ≡ op (inl (on_memory (free_stack tag 1))) finish)
+        × (root (finish tt) ≡ ret (int u8 (pos (status t))))
+  frees v w =
+      let reduced : t.tag % 256 + 256 * 0 ≡ t.tag = omega t.byte in
+      let plus : t.tag + 256 * 0 ≡ t.tag = omega in
+      let left : t.value + 0 ≡ t.value = omega in
+      let right : t.target + 0 ≡ t.target = omega in
+      simp (pure-bind, root-bind, root-node, v.0, v.1, w.0, w.1, small t.tag t.byte,
+          typed t.tag t.byte, exact t.tag t.byte, small32 t.first t.initial,
+          typed32 t.first t.initial, exact32 t.first t.initial, small32 t.value t.written,
+          typed32 t.value t.written, exact32 t.value t.written)
+        (rw (decoded t.value t.written, typed32 t.value t.written)
+          (simp (pure-bind, root-bind, root-node, typed32 t.value t.written, exact t.tag t.byte)
+            (rw (reduced, plus, typed t.tag t.byte)
+              (simp (pure-bind, root-bind, root-node, typed t.tag t.byte, typed32 t.value t.written,
+                  small32 t.target t.compared, typed32 t.target t.compared)
+                (split (eqb t.value t.target)
+                  (λ hit.
+                    rw (left, right, hit)
+                      (simp (pure-bind, root-bind, root-node, typed t.tag t.byte)
+                        (refl, refl, refl)))
+                  λ miss.
+                    rw (left, right, miss)
+                      (simp (pure-bind, root-bind, root-node) (refl, refl, refl)))))))

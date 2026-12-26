@@ -32,7 +32,10 @@ pub mod Termination
 pub mod Simulation
 pub mod ByteAccess
 pub mod SlotMir
+pub mod StackFrame
 pub mod Slot
+pub mod PairMir
+pub mod Pair
 pub mod Execution
 pub mod Mir
 pub mod Checks

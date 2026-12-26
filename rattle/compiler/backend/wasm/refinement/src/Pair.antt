@@ -1,0 +1,412 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The two initialized objects share a Wasm frame. MIR allocates the
+-- byte first and a distinct, four-byte-aligned word at frame offset 4.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from RattleBehavior.Behavior use Source
+from RattleDenotation.Operations use plain
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use in_range, is_inside, overlap, range
+from RattleLanguage.MemoryOp use allocate_stack, free_stack, store as save
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use Pointer, no_provenance, uninit
+from RattleMachine.History use History, record_access
+from RattleMachine.Machine use State, performs
+from RattleMachine.World use World, perform
+from RattleMemory.Memory use Block, new_block, pointer_into, stack
+from RattleMemory.Proofs.Memory use Disjoint
+from RattleMemory.Result use done
+from RattleTrees.Tree use pure
+from RattleWasm.ByteAccess use access, four, one, prepend_access, read, requesting, resumed, write
+from RattleWasm.Command use initial, memory, source
+use RattleWasm.Entry
+from RattleWasm.Execution use outcome, trap
+from RattleWasm.LinearMemory use
+    AllocationImage, BlockImage, MemoryStateImage, PointerImage, allocate_matches, empty_image,
+    pointer_after_store, pointer_image, reload, updated_block
+from RattleWasm.Machine use Image, Stack, State as Wasm, active, frame, run, run_after, sub32
+from RattleWasm.Memory use Memory, byte, fits, put, put_word, read_back, word
+from RattleWasm.Module use
+    Bytes, Code, add, align4, allocate, command_binary, const, end_block, eq, global_set, if_then,
+    load32, load8, local_get, local_set, local_tee, otherwise, return, store32, store8, unreachable
+from RattleWasm.Packed use Table, lookup
+use RattleWasm.PairMir
+from RattleWasm.PairMir use Test, bound, entry, payload, status
+from RattleWasm.Simulation use Move, Path, completed, compose, last, schedule, segment
+from RattleWasm.SlotMir use Valid, bytes, received
+use RattleWasm.StackFrame
+from RattleWasm.Status use close, closing, outer
+from RattleWasm.Unary use store
+from RattleWasm.Word use encoded_word, word_effect
+from native.Bool use eqb, ltb
+from std.Bool use Bool, false, true
+from std.List use [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev decide : Test → Code
+decide t = [ local_set 2, local_get 1, const t.target, eq, local_tee 3, if_then, local_get 2,
+    local_set 4, otherwise, const 0, local_set 4, end_block, local_get 4, local_get 0, const 16,
+    add, global_set 0, return, unreachable ]
+
+abbrev read_tag : Test → Code
+read_tag t = local_set 1 ∷ local_get 0 ∷ load8 0 ∷ decide t
+
+abbrev read_word : Test → Code
+read_word t = local_get 0 ∷ load32 4 ∷ read_tag t
+
+abbrev save_word : ℕ → Code → Code
+save_word n tail = local_get 0 ∷ const n ∷ store32 4 ∷ tail
+
+abbrev initialize : Test → Code
+initialize t = save_word t.first (save_word t.value (read_word t))
+
+abbrev body : Test → Code
+body t = allocate 0 (local_get 0 ∷ const t.tag ∷ store8 0 ∷ initialize t)
+
+abbrev pub image : Test → Image
+image t = StackFrame.image 5 (body t)
+
+abbrev pub Certificate : Bytes → Bytes → Source → ℕ → Test → Type 1
+Certificate file crate src size t =
+    StackFrame.Certificate file crate src size 5 (body t) 64 (status t)
+
+pub short : (size : ℕ) (t : Test)
+    → size < 16
+    → outcome (run (image t) 8 (initial (image t) 3 size)) ≡ some trap
+short size t lacks =
+    let guard : ltb (sub32 (1024 + size) 1024) 16 ≡ true = grind_qf in rw guard refl
+
+-- Use the word store's footprint to recover the tag even after both
+-- stores, including when their upper bytes have changed.
+preserves : (mem : Memory) (base n : ℕ) → byte (put_word mem (base + 4) n) base ≡ byte mem base
+preserves mem base n =
+    let effect = word_effect mem (base + 4) n (payload n) (encoded_word n no_provenance) in
+    let misses : in_range (range (base + 4) 4) base ≡ false = grind_qf in
+    rw (effect.outside base misses) refl
+
+mod _ (size : ℕ) (room : 16 ≤ size) (limit : 1024 + size < 4294967296) (aligned : size % 4 ≡ 0)
+    (t : Test) where
+  abbrev top : ℕ
+  top = 1024 + size
+
+  abbrev base : ℕ
+  base = sub32 top 16
+
+  abbrev mem : Memory
+  mem = memory top
+
+  abbrev tagged : Memory
+  tagged = put mem base t.tag
+
+  abbrev initialized : Memory
+  initialized = put_word tagged (base + 4) t.first
+
+  abbrev result : Memory
+  result = put_word initialized (base + 4) t.value
+
+  guard : ltb (sub32 top 1024) 16 ≡ false
+  guard = grind_qf only (room, limit)
+
+  tag_back : byte result base ≡ t.tag
+  tag_back =
+      let same : eqb base base ≡ true = grind_qf in
+      rw (preserves initialized base t.value, preserves tagged base t.first, same) (omega t.byte)
+
+  word_back : word result (base + 4) ≡ t.value
+  word_back = read_back initialized (base + 4) t.value ∙ omega t.written
+
+  abbrev loaded : Wasm
+  loaded =
+      let f = frame (decide t) [ base, word result (base + 4), 0, 0, 0 ] true in
+      active (store base 1024 [] result) (record f { stack = [ byte result base ] }) [ outer ]
+
+  -- Both branches take three instructions to reach the join.
+  returns : run (image t) 15 loaded ≡ closing top result (status t)
+  returns = branch (eqb t.value t.target) refl
+    where
+      restored : (base + 16) % 4294967296 ≡ top
+      restored = omega only (room, limit)
+
+      valid : ltb t.target 4294967296 ≡ true
+      valid = grind_qf only t.compared
+
+      branch : (b : Bool)
+          → eqb t.value t.target ≡ b
+          → run (image t) 15 loaded ≡ closing top result (status t)
+      branch true hit = rw (word_back, tag_back, valid, hit, restored) refl
+      branch false miss = rw (word_back, tag_back, valid, miss, restored) refl
+
+  tag_ok : ltb t.tag 4294967296 ≡ true
+  tag_ok = grind_qf only t.byte
+
+  first_ok : ltb t.first 4294967296 ≡ true
+  first_ok = grind_qf only t.initial
+
+  value_ok : ltb t.value 4294967296 ≡ true
+  value_ok = grind_qf only t.written
+
+  loads : run (image t) 26 (initial (image t) 3 size) ≡ loaded
+  loads =
+      let single : fits mem (base + 0) 1 ≡ true = grind_qf only (room, limit) in
+      let whole : fits mem (base + 4) 4 ≡ true = grind_qf only (room, limit) in
+      let at : base + 0 ≡ base = omega in
+      rw (guard, tag_ok, single, at, first_ok, whole, value_ok, whole, whole, single, at) refl
+
+  closes : run (image t) 41 (initial (image t) 3 size) ≡ closing top result (status t)
+  closes =
+      run_after (image t) 26 15 (initial (image t) 3 size) ∙ ap (run (image t) 15) loads ∙ returns
+
+  abbrev tag : Pointer
+  tag = pointer_into 0 base
+
+  abbrev slot : Pointer
+  slot = pointer_into 1 (base + 4)
+
+  abbrev first_block : Block
+  first_block = StackFrame.block base
+
+  abbrev second_block : Block
+  second_block = new_block stack (range (base + 4) 4) λ _. uninit
+
+  valid_tag : Valid base
+  valid_tag = (grind_qf only (room, limit), grind_qf only (room, limit))
+
+  valid_slot : Valid (base + 4)
+  valid_slot = (grind_qf only (room, limit), grind_qf only (room, limit))
+
+  alignment : eqb ((base + 4) % 4) 0 ≡ true
+  alignment = grind_qf only (room, limit, aligned)
+
+  fresh : AllocationImage x86_64 [ first_block ] mem second_block 4
+  fresh =
+      let first = StackFrame.fresh size room limit in
+      let block : BlockImage second_block mem = record {
+        fits = grind_qf only (room, limit);
+        no_holes = refl;
+        bytes = λ _ _. tt;
+      } in
+      let apart : overlap first_block.addresses second_block.addresses ≡ false = grind_qf in
+      allocate_matches x86_64 [ first_block ] mem second_block 4 first.memory block refl
+        (grind_qf only (room, limit)) alignment (grind_qf only (room, limit)) (rw apart refl)
+
+  disjoint : Disjoint [ first_block, second_block ]
+  disjoint i j address has_i has_j = grind_qf only (has_i, has_j)
+
+  abbrev reservation :
+      (h : History) × (record_access 0
+          (access (four align4) 1 slot true)
+          (StackFrame.opened base).history
+        ≡ done h)
+  reservation = (_, refl)
+
+  abbrev opened : World
+  opened = record (StackFrame.opened base) {
+    memory = [ first_block, second_block ];
+    history = reservation.0;
+  }
+
+  allocated : MemoryStateImage opened.memory mem
+  allocated = record { image = fresh.memory; disjoint = disjoint }
+
+  tag_inside : is_inside first_block.addresses first_block.addresses ≡ true
+  tag_inside = grind_qf
+
+  slot_inside : is_inside second_block.addresses second_block.addresses ≡ true
+  slot_inside = grind_qf
+
+  tag_overlap : overlap first_block.addresses first_block.addresses ≡ true
+  tag_overlap = grind_qf
+
+  slot_overlap : overlap second_block.addresses second_block.addresses ≡ true
+  slot_overlap = grind_qf
+
+  abbrev location : PointerImage opened.memory mem tag 1
+  location =
+      pointer_image opened.memory mem tag 1 allocated.image 0 first_block refl refl refl tag_inside
+
+  abbrev first_request : State
+  first_request =
+      requesting (save tag 1 1 (bytes t.tag)) (PairMir.initialize t base) [ pure ] opened
+
+  begin : (entries : Table) (main : ℕ)
+      → lookup entries main ≡ some (entry t)
+      → Move (source entries main size).program (Entry.initial main) first_request
+  begin entries main found =
+      let p = (source entries main size).program in
+      let first =
+        StackFrame.begin size room limit entries main (PairMir.body t base)
+          (PairMir.reserve_word t base) (PairMir.enters t base entries main size found)
+          (PairMir.allocates t base) in
+      let second : Move p
+          (resumed (PairMir.reserve_word t base tag) [ pure ] (StackFrame.opened base))
+          (resumed (PairMir.start t base slot) [ pure ] opened) =
+        rw (PairMir.allocates_word t base valid_tag) (
+          schedule refl (
+            performs (plain (allocate_stack 4 4)) (PairMir.start t base) [ pure ] (base + 4) slot
+              opened (rw fresh.allocated refl))) in
+      let requests = PairMir.requests t base valid_tag valid_slot in
+      rw (← requests.0) (compose first second)
+
+  -- Histories are computed by the same race checks as the MIR scheduler.
+  abbrev mark : (h : History) × (record_access 0 (access one 0 tag true) opened.history ≡ done h)
+  mark = rw tag_overlap (_, refl)
+
+  abbrev marked_block : Block
+  marked_block = updated_block first_block base 1 (bytes t.tag)
+
+  abbrev marked : World
+  marked = record opened { memory = [ marked_block, second_block ]; history = mark.0 }
+
+  abbrev fill :
+      (h : History) × (record_access 0 (access (four align4) 1 slot true) marked.history ≡ done h)
+  fill = rw slot_overlap (_, refl)
+
+  abbrev filled_block : Block
+  filled_block = updated_block second_block (base + 4) 4 (payload t.first)
+
+  abbrev filled : World
+  filled = record marked { memory = [ marked_block, filled_block ]; history = fill.0 }
+
+  abbrev change :
+      (h : History) × (record_access 0 (access (four align4) 1 slot true) filled.history ≡ done h)
+  change = rw slot_overlap (_, refl)
+
+  abbrev changed_block : Block
+  changed_block = updated_block filled_block (base + 4) 4 (payload t.value)
+
+  abbrev changed : World
+  changed = record filled { memory = [ marked_block, changed_block ]; history = change.0 }
+
+  abbrev fetch :
+      (h : History) × (record_access 0 (access (four align4) 1 slot false) changed.history ≡ done h)
+  fetch = rw slot_overlap (_, refl)
+
+  abbrev fetched : World
+  fetched = record changed { history = fetch.0 }
+
+  abbrev check_tag :
+      (h : History) × (record_access 0 (access one 0 tag false) fetched.history ≡ done h)
+  check_tag = rw tag_overlap (_, refl)
+
+  abbrev checked : World
+  checked = record fetched { history = check_tag.0 }
+
+  end_main : (p : Program)
+      → Move p (resumed (PairMir.decide t base (received t.tag)) [ pure ] checked) (last (status t))
+  end_main p =
+      let ends = PairMir.frees t base valid_tag valid_slot in
+      let freed : (w : World) × (perform p.declarations.target 0 (plain (free_stack slot 4)) tt
+              checked
+            ≡ done (tt, w)) =
+        rw (slot_inside, slot_overlap) (_, refl) in
+      let first : Move p (resumed (PairMir.decide t base (received t.tag)) [ pure ] checked)
+          (resumed (PairMir.drop_tag t base tt) [ pure ] freed.0) =
+        rw ends.0 (
+          schedule refl (
+            performs (plain (free_stack slot 4)) (PairMir.drop_tag t base) [ pure ] tt tt freed.0
+              freed.1)) in
+      let released : (w : World) × (perform p.declarations.target 0 (plain (free_stack tag 1)) tt
+              freed.0
+            ≡ done (tt, w)) =
+        rw (tag_inside, tag_overlap) (_, refl) in
+      compose first (
+        StackFrame.end_main size room limit p freed.0 released.0 (PairMir.drop_tag t base tt)
+          (PairMir.finish t base) (status t) ends.1 ends.2 refl refl refl released.1)
+
+  abbrev locals : ℕ → Stack
+  locals n = [ base, n, 0, 0, 0 ]
+
+  -- Regain the original tag pointer from the post-store memory image.
+  -- Its block has remained live and unchanged throughout the word writes.
+  read_both : (p : Program)
+      → MemoryStateImage changed.memory result
+      → Path p (image t) (resumed (PairMir.load_word t base tt) [ pure ] changed) (
+          active
+            (store base 1024 [] result)
+            (record (frame (load32 4 ∷ read_tag t) (locals 0) true) { stack = [ base ] })
+            [ outer ])
+  read_both p memory =
+      let requests = PairMir.requests t base valid_tag valid_slot in
+      let s = store base 1024 [] result in
+      let current =
+        pointer_image changed.memory result slot 4 memory.image 1 changed_block refl refl refl
+          slot_inside in
+      let first =
+        read (four align4) p (image t) changed s slot 4 base 4 memory current refl alignment refl
+          [ pure ] (frame (read_tag t) (locals 0) true) [ outer ] (PairMir.load_tag t base) fetch.0
+          fetch.1 in
+      rw requests.3 (
+        prepend_access first.1 2 λ after.
+          let original =
+            pointer_image fetched.memory result tag 1 after.image 0 marked_block refl refl refl
+              tag_inside in
+          let f = frame (decide t) (locals (word result (base + 4))) true in
+          let second =
+            read one p (image t) fetched s tag 1 base 0 after original refl grind_qf omega [ pure ]
+              f [ outer ] (PairMir.decide t base) check_tag.0 check_tag.1 in
+          let packet = reload (base + 4) 4 (payload t.value) filled_block.contents in
+          rw (packet, requests.4)
+            (prepend_access second.1 0 λ consistent.
+              let exit = close (image t) top result refl refl omega limit (status t) in
+              let reached = run_after (image t) 15 23 loaded ∙ ap (run (image t) 23) returns in
+              rw (reload base 1 (bytes t.tag) first_block.contents) (
+                segment {after = last (status t)} consistent (end_main p) 37
+                  (rw reached (completed (bound t) exit.0)))))
+
+  prepare : (linear : Memory) (n : ℕ) (tail : Code)
+      → ltb n 4294967296 ≡ true
+      → let s = store base 1024 [] linear in
+        run (image t) 2 (active s (frame (save_word n tail) (locals 0) true) [ outer ])
+        ≡ active s
+            (record (frame (store32 4 ∷ tail) (locals 0) true) { stack = [ n, base ] })
+            [ outer ]
+  prepare linear n tail ok = rw ok refl
+
+  -- Each write keeps its full MIR footprint. Between synchronization
+  -- points Wasm prepares its next operands with local.get and i32.const.
+  stores :
+      (p : Program) → Path p (image t) first_request (run (image t) 14 (initial (image t) 3 size))
+  stores p =
+      let code = image t in
+      let requests = PairMir.requests t base valid_tag valid_slot in
+      let low : t.tag % 256 ≡ (t.tag % 256) % 256 = omega in
+      let first =
+        write one p code opened (store base 1024 [] mem) tag 1 base 0 allocated location refl
+          grind_qf omega [ pure ] (frame (initialize t) (locals 0) true) [ outer ] (bytes t.tag)
+          t.tag (PairMir.initialize t base) mark.0 refl low mark.1 in
+      rw (guard, tag_ok)
+        (prepend_access first 2 λ after_tag.
+          let current =
+            pointer_image marked.memory tagged slot 4 after_tag.image 1 second_block refl refl refl
+              slot_inside in
+          let f = frame (save_word t.value (read_word t)) (locals 0) true in
+          let second =
+            write (four align4) p code marked (store base 1024 [] tagged) slot 4 base 4 after_tag
+              current refl alignment refl [ pure ] f [ outer ] (payload t.first) t.first
+              (PairMir.update t base) fill.0 refl (encoded_word t.first no_provenance) fill.1 in
+          rw (requests.1, prepare tagged t.first (save_word t.value (read_word t)) first_ok)
+            (prepend_access second 2 λ after_first.
+              let written =
+                pointer_after_store marked.memory tagged slot current (payload t.first) initialized
+                  after_first in
+              let third =
+                write (four align4) p code filled (store base 1024 [] initialized) slot 4 base 4
+                  after_first written refl alignment refl [ pure ]
+                  (frame (read_word t) (locals 0) true) [ outer ] (payload t.value) t.value
+                  (PairMir.load_word t base) change.0 refl (encoded_word t.value no_provenance)
+                  change.1 in
+              rw (requests.2, prepare initialized t.value (read_word t) value_ok)
+                (prepend_access third 1 (read_both p))))
+
+  pub prove : (file crate : Bytes) (entries : Table) (main : ℕ)
+      → lookup entries main ≡ some (entry t)
+      → file ≡ command_binary crate top (image t)
+      → Certificate file crate (source entries main size) size t
+  prove file crate entries main found encoded =
+      let p = (source entries main size).program in
+      let path : Path p (image t) (Entry.initial main) (initial (image t) 3 size) =
+        segment {after = first_request} (empty_image mem omega) (begin entries main found) 13
+          (stores p) in
+      StackFrame.certify size room limit file crate entries main 5 (body t) result 41 (status t)
+        (bound t) encoded path closes

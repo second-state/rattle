@@ -22,7 +22,7 @@ from native.List use get_elem?, length, set
 from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
 from std.List use [], ◌++◌, ◌∷◌
 from std.Option use none-ne-some, some
-from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- Uninitialized MIR bytes carry no observable numeric value.  Initialized
 -- bytes are compared with the low eight bits stored in linear memory.
@@ -224,7 +224,7 @@ put_effect linear address value bytes equal = record {
   outside = λ q miss. let apart : eqb address q ≡ false = grind_qf only miss in rw apart refl;
 }
 
-abbrev updated_block : Block → ℕ → ℕ → Bytes → Block
+abbrev pub updated_block : Block → ℕ → ℕ → Bytes → Block
 updated_block block address size bytes = record block {
   contents = overwrite (range address size) bytes block.contents;
 }
@@ -449,6 +449,30 @@ abbrev pub loaded_bytes : (mir : MirMemory) (linear : WasmMemory) (pointer : Poi
     → Bytes
 loaded_bytes mir linear pointer {size} w =
     overwrite (range 0 size) (from_offset pointer.address w.block.contents) λ _. uninit
+
+-- A load of the entire stored range gets precisely those bytes, with
+-- uninitialized padding beyond the end, regardless of earlier contents.
+pub reload : (base size : ℕ) (bytes old : Bytes)
+    → overwrite
+        (range 0 size)
+        (from_offset base (overwrite (range base size) bytes old))
+        (λ _. uninit)
+      ≡ overwrite (range 0 size) bytes λ _. uninit
+reload base size bytes old = fun_ext λ i. point i (in_range (range 0 size) i) refl
+  where
+    point : (i : ℕ) (inside : Bool)
+        → in_range (range 0 size) i ≡ inside
+        → overwrite
+            (range 0 size)
+            (from_offset base (overwrite (range base size) bytes old))
+            (λ _. uninit)
+            i
+          ≡ overwrite (range 0 size) bytes (λ _. uninit) i
+    point i false outside = rw outside refl
+    point i true inside =
+        let shift : i - 0 ≡ i = omega in
+        let hit : in_range (range base size) (base + i) ≡ true = grind_qf only inside in
+        let same : base + i - base ≡ i = omega in rw (inside, shift, hit, same) refl
 
 -- A successful MIR load is the block's byte function at the pointer. The
 -- alignment, liveness and hole-free obligations remain visible as inputs.
