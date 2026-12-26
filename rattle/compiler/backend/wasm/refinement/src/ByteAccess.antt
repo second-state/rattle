@@ -2,7 +2,7 @@
 
 -- Match a plain MIR memory request with one Wasm instruction. The MIR
 -- thread must be awake and its access must pass the history's race check.
-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
 from RattleDenotation.Operations use on_world, plain
 from RattleDenotation.Program use Program
 from RattleLanguage.Bytes use Bytes, range
@@ -23,6 +23,7 @@ from RattleWasm.LinearMemory use
 from RattleWasm.Machine use Frame, Image, State as Wasm, Store, active, run, step
 from RattleWasm.Memory use Memory, byte, fits, put, put_word, word
 from RattleWasm.Module use Instruction, WordAlignment, load32_with, load8, store32_with, store8
+from RattleWasm.PointerOffset use add32, offset_effective_address, offset_pointer_image, pointer_offset
 from RattleWasm.Simulation use Move, Path, schedule, segment
 from RattleWasm.Word use WordImage, load32_matches, word_effect
 from native.Bool use eqb
@@ -206,3 +207,92 @@ mod _ (width : Width) (p : Program) (image : Image) (world : World) (s : Store) 
           executes = read_step image s f back base offset pointer.address address width w.fits;
           memory = state;
         })
+
+-- The dynamic-pointer form supplies the MIR base pointer and a computed
+-- in-block offset.  The bridge proves both the shifted image and the exact
+-- Wasm32 effective address before reusing the ordinary access rule.
+mod _ (width : Width) (p : Program) (image : Image) (world : World) (s : Store)
+    (base_pointer : Pointer) (total offset align : ℕ)
+    (state : MemoryStateImage world.memory s.memory)
+    (base_witness : PointerImage world.memory s.memory base_pointer total)
+    (awake : is_asleep world 0 ≡ false)
+    (aligned : eqb ((pointer_offset base_pointer offset).address % align) 0 ≡ true)
+    (room : offset + size width ≤ total) (ks : List Caller) (f : Frame)
+    (back : List Frame) where
+  pub computed_write : (bytes : Bytes) (value : ℕ) (k : Unit {0} → Computation) (history : History)
+      → base_witness.block.writable ≡ true
+      → Represents width bytes value
+      → record_access 0
+          (access width base_witness.id (pointer_offset base_pointer offset) true)
+          world.history ≡ done history
+      → (add32 base_pointer.address offset ≡ (pointer_offset base_pointer offset).address)
+        × Transition p image
+            (requesting
+              (store (pointer_offset base_pointer offset) (size width) align bytes) k ks world)
+            (active s
+              (record f {
+                code = saving width offset ∷ f.code;
+                stack = value ∷ base_pointer.address ∷ f.stack;
+              })
+              back)
+            (resumed (k tt) ks (record world {
+              memory = after_store world.memory s.memory
+                (pointer_offset base_pointer offset)
+                (offset_pointer_image world.memory s.memory base_pointer total
+                  base_witness offset (size width) room)
+                bytes;
+              history = history;
+            }))
+            (active (record s {
+              memory = save width s.memory (pointer_offset base_pointer offset).address value;
+            }) f back)
+  computed_write bytes value k history writable equal recorded =
+      let shifted = offset_pointer_image world.memory s.memory base_pointer total base_witness
+        offset (size width) room in
+      let effective = offset_effective_address world.memory s.memory base_pointer total base_witness
+        offset (size width) (positive width) room in
+      let transition =
+        RattleWasm.ByteAccess.write width p image world s (pointer_offset base_pointer offset)
+          align base_pointer.address offset state shifted awake aligned refl ks f back
+          bytes value k history writable equal recorded in
+      (effective, transition)
+
+  pub computed_read : (k : Bytes → Computation) (history : History)
+      → record_access 0
+          (access width base_witness.id (pointer_offset base_pointer offset) false)
+          world.history ≡ done history
+      → Represents width
+          (loaded_bytes world.memory s.memory (pointer_offset base_pointer offset)
+            (offset_pointer_image world.memory s.memory base_pointer total base_witness
+              offset (size width) room))
+          (fetch width s.memory (pointer_offset base_pointer offset).address)
+        × (add32 base_pointer.address offset ≡ (pointer_offset base_pointer offset).address)
+        × Transition p image
+            (requesting
+              (load (pointer_offset base_pointer offset) (size width) align) k ks world)
+            (active s
+              (record f {
+                code = fetching width offset ∷ f.code;
+                stack = base_pointer.address ∷ f.stack;
+              })
+              back)
+            (resumed
+              (k (loaded_bytes world.memory s.memory (pointer_offset base_pointer offset)
+                (offset_pointer_image world.memory s.memory base_pointer total base_witness
+                  offset (size width) room)))
+              ks (record world { history = history }))
+            (active s
+              (record f {
+                stack = fetch width s.memory (pointer_offset base_pointer offset).address ∷ f.stack;
+              })
+              back)
+  computed_read k history recorded =
+      let shifted = offset_pointer_image world.memory s.memory base_pointer total base_witness
+        offset (size width) room in
+      let effective = offset_effective_address world.memory s.memory base_pointer total base_witness
+        offset (size width) (positive width) room in
+      let transition =
+        RattleWasm.ByteAccess.read width p image world s (pointer_offset base_pointer offset)
+          align base_pointer.address offset state shifted awake aligned refl ks f back k history
+          recorded in
+      (transition.0, effective, transition.1)

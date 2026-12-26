@@ -97,7 +97,7 @@ def main():
                                       "RattleWasm.Slot", "RattleWasm.SlotMir", "RattleWasm.StackFrame",
                                       "RattleWasm.Pair", "RattleWasm.PairMir",
                                       "RattleWasm.Nested", "RattleWasm.NestedMir",
-                                      "RattleWasm.FrameChain", "RattleWasm.FrameMemory",
+                                      "RattleWasm.FrameChain", "RattleWasm.FrameMemory", "RattleWasm.PointerOffset",
                                       "RattleWasm.StackCall"}
     report = check(THEORY / "src", required, ROOT / "build/wasm/proofs/refinement.json")
     print(f"AnTT accepted {report['sums']['admitted']} declarations without holes or axioms.")
@@ -134,6 +134,9 @@ def main():
     reject_change("machine", "FrameChain", "15 + cost child + 18", "15 + cost child + 17",
                   "refine")
     reject_change("machine", "FrameChain", "16 + space child", "8 + space child", "refine")
+    reject_change("machine", "PointerOffset", "range (pointer.address + offset) width",
+                  "range (pointer.address + offset + 1) width", "offset_pointer_image",
+                  diagnostic="NoProofFound")
     reject_change("machine", "NestedMir", "call 3 (function id [])", "call 3 (function 0 [])",
                   "requests")
     reject_change("machine", "Invariant", "MemoryStateImage world.memory store.memory",

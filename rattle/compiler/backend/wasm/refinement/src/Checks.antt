@@ -27,13 +27,18 @@ from RattleMemory.Result use done
 from RattleTrees.Node use op, ret
 from RattleTrees.Proofs.Tree use root-node
 from RattleTrees.Tree use node, pure
-from RattleWasm.ByteAccess use access, four, one, prepend_access, read, requesting, write
+from RattleWasm.ByteAccess use
+    Represents, access, computed_read, computed_write, four, one, prepend_access, read, requesting,
+    write
 from RattleWasm.Invariant use MemoryRelation
 from RattleWasm.LinearMemory use
     AllocationImage, BlockImage, ByteImage, MemoryImage, MemoryStateImage, PointerImage,
     after_store, allocate_matches, byte_after_put, load8_matches, load_bytes_matches,
+    loaded_bytes as image_loaded_bytes,
     pointer_after_store, pointer_image as locate, put_initialized_matches, put_uninit_matches,
     store8_matches, store_bytes_matches, word_after_put_word, word_matches
+from RattleWasm.PointerOffset use
+    add32, offset_effective_address, offset_pointer_image, pointer_offset
 from RattleWasm.Locals use
     Agrees, Layout, Prefix, assign_local, bit, combine, equality, is_word, literal, load, local,
     sequence, single
@@ -212,6 +217,22 @@ abbrev pointer_image_one : PointerImage mir_memory linear_memory wasm_pointer 1
 pointer_image_one =
     locate mir_memory linear_memory wasm_pointer 1 base_memory_image 0 memory_block refl refl refl
       refl
+
+-- A computed pointer keeps its block identity while its exact address moves
+-- inside the represented range. The corresponding Wasm32 address does not
+-- wrap because the access is known to fit.
+abbrev shifted_pointer : PointerImage mir_memory linear_memory (pointer_offset wasm_pointer 2) 2
+shifted_pointer = offset_pointer_image mir_memory linear_memory wasm_pointer 4 pointer_image 2 2 omega
+
+shifted_bytes :
+    ByteImage
+      (shifted_pointer.block.contents (pointer_offset wasm_pointer 2).address)
+      (linear_memory.contents (pointer_offset wasm_pointer 2).address)
+shifted_bytes = shifted_pointer.bytes 0 omega
+
+shifted_effective_address : add32 wasm_pointer.address 2 ≡ (pointer_offset wasm_pointer 2).address
+shifted_effective_address =
+    offset_effective_address mir_memory linear_memory wasm_pointer 4 pointer_image 2 2 omega omega
 
 memory_disjoint : Disjoint mir_memory
 memory_disjoint i j address has_i has_j = grind_qf only (has_i, has_j)
@@ -403,6 +424,11 @@ word_pointer =
     locate two_blocks linear_memory (pointer_into 1 5) 4 two_images.image 1 allocation_block refl
       refl refl refl
 
+abbrev whole_pointer : PointerImage two_blocks linear_memory (pointer_into 1 4) 6
+whole_pointer =
+    locate two_blocks linear_memory (pointer_into 1 4) 6 two_images.image 1 allocation_block refl
+      refl refl refl
+
 abbrev sample_word : ℕ
 sample_word = 0x89ab_cdef
 
@@ -419,6 +445,36 @@ compare_word bytes = pure (
 
 abbrev read_word : Unit {0} → Computation
 read_word _ = node (op (inl (on_world (plain (mir_load (pointer_into 1 5) 4 1)))) compare_word)
+
+computed_write_check : (p : Program) →
+    add32 (pointer_into 1 4).address 1 ≡ (pointer_offset (pointer_into 1 4) 1).address
+computed_write_check p =
+    let recorded : (h : History) ×
+        (record_access 0
+          (access (four align1) 1 (pointer_offset (pointer_into 1 4) 1) true)
+          empty_history ≡ done h) =
+      (_, refl) in
+    (computed_write (four align1) p byte_program two_world byte_store (pointer_into 1 4) 6 1 1
+      two_images whole_pointer refl (grind_qf) omega []
+      (frame [] [ sample_word, 4 ] false) []
+      word_bytes sample_word read_word recorded.0 (grind_qf) (encoded_word sample_word no_provenance)
+      recorded.1).0
+
+computed_read_check : (p : Program) →
+    Represents (four align1)
+      (image_loaded_bytes two_blocks linear_memory (pointer_offset (pointer_into 1 4) 1) {size = 4}
+        (offset_pointer_image two_blocks linear_memory (pointer_into 1 4) 6 whole_pointer 1 4
+          omega))
+      (wasm_word linear_memory 5)
+computed_read_check p =
+    let recorded : (h : History) ×
+        (record_access 0
+          (access (four align1) 1 (pointer_offset (pointer_into 1 4) 1) false)
+          empty_history ≡ done h) =
+      (_, refl) in
+    (computed_read (four align1) p byte_program two_world byte_store (pointer_into 1 4) 6 1 1
+      two_images whole_pointer refl (grind_qf) omega [] (frame [] [] false) [] compare_word
+      recorded.0 recorded.1).0
 
 abbrev word_program : Image
 word_program = [ exit_host,

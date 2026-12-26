@@ -1,0 +1,72 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Bridge exact MIR pointer arithmetic to a Wasm32 effective address. MIR
+-- keeps pointer arithmetic in naturals, while Wasm receives the low 32 bits
+-- of the computed address. A represented access gives the strict upper bound
+-- needed to show that this wrapping is exact.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌, ◌%◌
+from RattleLanguage.Bytes use is_inside, range
+from RattleLanguage.Value use Pointer
+from RattleMemory.Memory use Memory as MirMemory
+from RattleWasm.LinearMemory use ByteImage, PointerImage
+from RattleWasm.Memory use Memory, fits, within
+from std.Bool use true
+from std.Path use subst, ◌≡◌
+
+abbrev pub pointer_offset : Pointer → ℕ → Pointer
+pointer_offset pointer offset = record pointer { address = pointer.address + offset }
+
+-- A represented subrange keeps the original allocation and provenance. The
+-- byte relation is shifted by the same offset.
+abbrev pub offset_pointer_image :
+    (mir : MirMemory) (linear : Memory) (pointer : Pointer) (size : ℕ)
+    (witness : PointerImage mir linear pointer size) (offset width : ℕ)
+    → offset + width ≤ size
+    → PointerImage mir linear (pointer_offset pointer offset) width
+offset_pointer_image mir linear pointer size witness offset width room =
+    let inside : is_inside (range (pointer.address + offset) width) witness.block.addresses ≡ true =
+      grind_qf only (witness.inside, room) in
+    let bound : fits linear (pointer.address + offset) width ≡ true =
+      grind_qf only (witness.fits, room) in
+    record {
+      id = witness.id;
+      block = witness.block;
+      provenance = witness.provenance;
+      found = witness.found;
+      live = witness.live;
+      inside = inside;
+      fits = bound;
+      image = witness.image;
+      bytes = λ index small.
+        let total : offset + index < size = grind_qf only (room, small) in
+        let same : pointer.address + (offset + index) ≡ pointer.address + offset + index = grind_qf in
+        subst (λ address. ByteImage (witness.block.contents address) (linear.contents address)) same
+          (witness.bytes (offset + index) total);
+    }
+
+abbrev pub add32 : ℕ → ℕ → ℕ
+add32 base offset = (base + offset) % 4294967296
+
+pub add32_exact : (base offset : ℕ) → base + offset < 4294967296 → add32 base offset ≡ base + offset
+add32_exact base offset bound = grind_qf only bound
+
+-- Any positive Wasm access gives the strict address bound.
+pub effective_address : (linear : Memory) (base offset width : ℕ)
+    → 0 < width
+    → fits linear (base + offset) width ≡ true
+    → add32 base offset ≡ base + offset
+effective_address linear base offset width positive bound =
+    let within : base + offset + width ≤ 4294967296 =
+      RattleWasm.Memory.within linear (base + offset) width bound in
+    let exact : base + offset < 4294967296 = omega in
+    add32_exact base offset exact
+
+pub offset_effective_address :
+    (mir : MirMemory) (linear : Memory) (pointer : Pointer) (size : ℕ)
+    (witness : PointerImage mir linear pointer size) (offset width : ℕ)
+    → 0 < width
+    → offset + width ≤ size
+    → add32 pointer.address offset ≡ (pointer_offset pointer offset).address
+offset_effective_address mir linear pointer size witness offset width positive room =
+    let shifted = offset_pointer_image mir linear pointer size witness offset width room in
+    effective_address linear pointer.address offset width positive shifted.fits
