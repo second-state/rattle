@@ -191,7 +191,7 @@ get_after_set (_ ∷ rest) (suc id) (suc other) old new found =
     grind_qf only (get_after_set rest id other old new found)
 get_after_set (_ ∷ _) _ _ _ _ _ = grind_qf
 
-get_after_add : (memory : Memory) (other : BlockId) (new : Block)
+pub get_after_add : (memory : Memory) (other : BlockId) (new : Block)
     → get_elem? (memory ++ [ new ]) other
       ≡ cond (eqb other (length memory)) (some new) (get_elem? memory other)
 get_after_add [] zero _ = refl

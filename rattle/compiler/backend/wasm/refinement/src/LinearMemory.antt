@@ -4,18 +4,23 @@
 -- byte-addressed linear memory.  The relation is intentionally explicit
 -- about the assumptions that a code-generation proof must discharge.
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
-from RattleLanguage.Bytes use Bytes, from_offset, is_inside, overwrite, range
+from RattleLanguage.Bytes use Bytes, end_of, from_offset, is_inside, overwrite, range
+from RattleLanguage.Options use all
+from RattleLanguage.Target use Target, address_space
 from RattleLanguage.Value use BlockId, Byte, Pointer, byte, uninit
-from RattleMemory.Memory use Block, Memory as MirMemory, block_id, load_bytes, store_bytes
+from RattleMemory.Memory use
+    Block, Memory as MirMemory, allocate, block_id, is_clear_of, load_bytes, pointer_into,
+    store_bytes
+from RattleMemory.Proofs.Memory use get_after_add
 from RattleMemory.Result use done
 from RattleWasm.Memory use
     Memory as WasmMemory, byte as wasm_byte, fits, put, put_word, read_back, word
-from native.Bool use eqb
-from native.List use get_elem?, set
-from std.Bool use false, true
-from std.List use []
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use [], ◌++◌, ◌∷◌
 from std.Option use some
-from std.Path use refl, subst, ◌≡◌
+from std.Path use refl, subst, sym, ◌≡◌
 
 -- Uninitialized MIR bytes carry no observable numeric value.  Initialized
 -- bytes are compared with the low eight bits stored in linear memory.
@@ -59,6 +64,80 @@ pub record PointerImage (mir : MirMemory) (linear : WasmMemory) (pointer : Point
       → ByteImage
           (block.contents (pointer.address + offset))
           (linear.contents (pointer.address + offset))
+
+-- A successful allocation keeps the previous image, adds a separately
+-- witnessed image for the new block, and returns a pointer whose provenance
+-- names that appended block.  The byte image is intentionally an input.  It
+-- is the loader or linker that must establish how the new block is populated
+-- in linear memory.
+pub record AllocationImage
+    (target : Target) (mir : MirMemory) (linear : WasmMemory) (new : Block) (align : ℕ)
+    : Type 0 where
+  pub allocated :
+      allocate target new align mir
+        ≡ done (pointer_into (length mir) new.addresses.start, mir ++ [ new ])
+  pub memory : MemoryImage (mir ++ [ new ]) linear
+  pub pointer :
+      PointerImage (mir ++ [ new ]) linear
+        (pointer_into (length mir) new.addresses.start) new.addresses.size
+
+append_blocks :
+    (mir : MirMemory) (linear : WasmMemory) (new : Block)
+    (image : MemoryImage mir linear) (new_image : BlockImage new linear)
+    (id : BlockId) (block : Block)
+    → get_elem? (mir ++ [ new ]) id ≡ some block
+    → block.live ≡ true
+    → BlockImage block linear
+append_blocks mir linear new image new_image id block found live =
+    go (eqb id (length mir)) refl
+  where
+    go : (choice : Bool) → eqb id (length mir) ≡ choice → BlockImage block linear
+    go true selected =
+      let same : block ≡ new = grind_qf only (found, get_after_add mir id new, selected) in
+      subst (λ b. BlockImage b linear) (sym same) new_image
+    go false selected =
+      let expanded :
+          cond (eqb id (length mir)) (some new) (get_elem? mir id) ≡ some block =
+        subst (λ result. result ≡ some block) (get_after_add mir id new) found in
+      let old : get_elem? mir id ≡ some block = rw selected at expanded in
+      image.blocks id block old live
+
+pub allocate_matches :
+    (target : Target) (mir : MirMemory) (linear : WasmMemory) (new : Block) (align : ℕ)
+    (image : MemoryImage mir linear) (new_image : BlockImage new linear)
+    → new.live ≡ true
+    → ltb 0 new.addresses.start ≡ true
+    → eqb (new.addresses.start % align) 0 ≡ true
+    → ltb (end_of new.addresses) (address_space target) ≡ true
+    → all (is_clear_of new.addresses) mir ≡ true
+    → AllocationImage target mir linear new align
+allocate_matches target mir linear new align image new_image live nonzero aligned space clear =
+    let start_ok : ltb 0 new.addresses.start && eqb (new.addresses.start % align) 0 ≡ true =
+      grind_qf only (nonzero, aligned) in
+    let appended : MemoryImage (mir ++ [ new ]) linear = record {
+      page_limit = image.page_limit;
+      blocks = λ id block found is_live.
+        append_blocks mir linear new image new_image id block found is_live;
+    } in
+    let new_found : get_elem? (mir ++ [ new ]) (length mir) ≡ some new =
+      grind_qf only (get_after_add mir (length mir) new) in
+    let new_pointer : PointerImage (mir ++ [ new ]) linear
+        (pointer_into (length mir) new.addresses.start) new.addresses.size = record {
+      id = length mir;
+      block = new;
+      provenance = refl;
+      found = new_found;
+      live = live;
+      inside = grind_qf;
+      fits = new_image.fits;
+      image = new_image;
+      bytes = λ offset small. new_image.bytes offset small;
+    } in
+    record {
+      allocated = rw (start_ok, space, clear) refl;
+      memory = appended;
+      pointer = new_pointer;
+    }
 
 pub pointer_fits : (mir : MirMemory) (linear : WasmMemory) (pointer : Pointer) (size : ℕ)
     → PointerImage mir linear pointer size

@@ -4,16 +4,19 @@
 from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌<◌
 from RattleDenotation.Context use Context
 from RattleDenotation.Expressions use update
-from RattleLanguage.Bytes use from_offset, overwrite, range
+from RattleLanguage.Bytes use end_of, from_offset, overwrite, range
+from RattleLanguage.Options use all
 from RattleLanguage.Syntax use
     Statement, Ty, assign, binary, constant, copy, eq as equal, operand, skip, u32, ◌⨾◌
+from RattleLanguage.Target use address_space, x86_64
 from RattleLanguage.Value use Pointer, bool, byte, no_provenance, uninit
 from RattleMemory.Memory use
-    Block, Memory as MirMemory, load_bytes, new_block, pages, pointer_into, store_bytes
+    Block, Memory as MirMemory, is_clear_of, load_bytes, new_block, pages, pointer_into, store_bytes
 from RattleMemory.Result use done
 from RattleWasm.LinearMemory use
-    BlockImage, ByteImage, MemoryImage, PointerImage, byte_after_put, load8_matches,
-    load_bytes_matches, store_bytes_matches, word_after_put_word, word_matches
+    AllocationImage, BlockImage, ByteImage, MemoryImage, PointerImage, allocate_matches,
+    byte_after_put, load8_matches, load_bytes_matches, store_bytes_matches, word_after_put_word,
+    word_matches
 from RattleWasm.Locals use
     Agrees, Layout, Prefix, assign_local, bit, combine, equality, is_word, literal, load, local,
     sequence, single
@@ -27,12 +30,12 @@ from RattleWasm.Module use
     store8, unreachable
 from RattleWasm.Packed use decode
 from RattleWasm.Scalar use value
-from native.Bool use eqb
+from native.Bool use eqb, ltb
 from native.List use set
 from std.Bool use false, true
 from std.List use [], ◌++◌, ◌∷◌
 from std.Option use none, none-ne-some, some
-from std.Path use refl, ◌≡◌
+from std.Path use refl, subst, sym, ◌≡◌
 
 abbrev store : Store
 store = record { globals = []; memory = empty 1 }
@@ -197,6 +200,34 @@ empty_memory_image = record {
   page_limit = omega;
   blocks = λ id block absent live. absurd (none-ne-some block absent);
 }
+
+base_memory_image : MemoryImage mir_memory linear_memory
+base_memory_image = record {
+  page_limit = omega;
+  blocks = λ id block found live.
+    let same : block ≡ memory_block = grind_qf only found in
+    subst (λ b. BlockImage b linear_memory) (sym same) block_image;
+}
+
+abbrev allocation_block : Block
+allocation_block = new_block pages (range 4 4) λ _. byte 0 no_provenance
+
+abbrev allocation_block_image : BlockImage allocation_block linear_memory
+allocation_block_image = record {
+  fits = grind_qf;
+  no_holes = refl;
+  bytes = λ offset small. refl;
+}
+
+allocation : AllocationImage x86_64 mir_memory linear_memory allocation_block 4
+allocation =
+  let live : allocation_block.live ≡ true = grind_qf in
+  let nonzero : ltb 0 allocation_block.addresses.start ≡ true = grind_qf in
+  let aligned : eqb (allocation_block.addresses.start % 4) 0 ≡ true = grind_qf in
+  let space : ltb (end_of allocation_block.addresses) (address_space x86_64) ≡ true = grind_qf in
+  let clear : all (is_clear_of allocation_block.addresses) mir_memory ≡ true = grind_qf in
+  allocate_matches x86_64 mir_memory linear_memory allocation_block 4
+    base_memory_image allocation_block_image live nonzero aligned space clear
 
 loaded_byte :
     ByteImage
