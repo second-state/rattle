@@ -11,7 +11,7 @@ from RattleLanguage.Value use BlockId, Byte, Pointer, Provenance, byte, uninit
 from RattleMemory.Memory use
     Block, Memory as MirMemory, allocate, block_id, is_clear_of, load_bytes, pointer_into,
     store_bytes
-from RattleMemory.Proofs.Memory use get_after_add
+from RattleMemory.Proofs.Memory use get_after_add, get_after_set
 from RattleMemory.Result use done
 from RattleWasm.Memory use
     Memory as WasmMemory, byte as wasm_byte, fits, put, put_word, read_back, word
@@ -252,6 +252,55 @@ put_uninit_matches block linear address value image inside = record {
   fits = image.fits;
   no_holes = image.no_holes;
   bytes = λ offset small. put_uninit_at block linear address value image offset small;
+}
+
+set_blocks :
+    (mir : MirMemory) (linear : WasmMemory) (id : BlockId) (old new : Block)
+    (found_old : get_elem? mir id ≡ some old)
+    (linear_after : WasmMemory)
+    (new_image : BlockImage new linear_after)
+    (unchanged : (other : BlockId) (block : Block)
+        → get_elem? mir other ≡ some block
+        → block.live ≡ true
+        → eqb other id ≡ false
+        → BlockImage block linear_after)
+    (other : BlockId) (block : Block)
+    → get_elem? (set mir id new) other ≡ some block
+    → block.live ≡ true
+    → BlockImage block linear_after
+set_blocks mir linear id old new found_old linear_after new_image unchanged other block found live =
+    go (eqb other id) refl
+  where
+    go : (choice : Bool) → eqb other id ≡ choice → BlockImage block linear_after
+    go true selected =
+      let same : block ≡ new =
+        grind_qf only (found, get_after_set mir id other old new found_old, selected) in
+      subst (λ b. BlockImage b linear_after) (sym same) new_image
+    go false selected =
+      let expanded :
+          cond (eqb other id) (some new) (get_elem? mir other) ≡ some block =
+        subst (λ result. result ≡ some block)
+          (get_after_set mir id other old new found_old) found in
+      let old_found : get_elem? mir other ≡ some block = rw selected at expanded in
+      unchanged other block old_found live selected
+
+pub memory_image_after_put :
+    (mir : MirMemory) (linear : WasmMemory) (id : BlockId) (old new : Block)
+    (address value : ℕ) (image : MemoryImage mir linear)
+    → get_elem? mir id ≡ some old
+    → new.live ≡ true
+    → BlockImage new (put linear address value)
+    → ((other : BlockId) (block : Block)
+        → get_elem? mir other ≡ some block
+        → block.live ≡ true
+        → eqb other id ≡ false
+        → BlockImage block (put linear address value))
+    → MemoryImage (set mir id new) (put linear address value)
+memory_image_after_put mir linear id old new address value image found live new_image unchanged = record {
+  page_limit = image.page_limit;
+  blocks = λ other block found_after live_after.
+    set_blocks mir linear id old new found (put linear address value) new_image unchanged
+      other block found_after live_after;
 }
 
 load8_byte :

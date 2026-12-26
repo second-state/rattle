@@ -18,7 +18,8 @@ from RattleMemory.Result use done
 from RattleWasm.LinearMemory use
     AllocationImage, BlockImage, ByteImage, MemoryImage, PointerImage, allocate_matches,
     byte_after_put, load8_matches, load_bytes_matches, put_initialized_matches,
-    put_uninit_matches, store_bytes_matches, word_after_put_word, word_matches
+    put_uninit_matches, memory_image_after_put, store_bytes_matches, word_after_put_word,
+    word_matches
 from RattleWasm.Invariant use MemoryRelation
 from RattleWasm.Locals use
     Agrees, Layout, Prefix, assign_local, bit, combine, equality, is_word, literal, load, local,
@@ -293,6 +294,25 @@ stored_uninit_image :
 stored_uninit_image =
     let inside : is_inside (range 0 1) memory_block.addresses ≡ true = grind_qf in
     put_uninit_matches memory_block linear_memory 0 7 block_image inside
+
+stored_memory_image :
+    MemoryImage
+      (set mir_memory 0 (record memory_block {
+        contents = overwrite (range 0 1) (λ _. byte 7 no_provenance) memory_block.contents;
+      }))
+      (put linear_memory 0 7)
+stored_memory_image =
+    let live : (record memory_block {
+        contents = overwrite (range 0 1) (λ _. byte 7 no_provenance) memory_block.contents;
+      }).live ≡ true = grind_qf in
+    memory_image_after_put mir_memory linear_memory 0 memory_block
+      (record memory_block {
+        contents = overwrite (range 0 1) (λ _. byte 7 no_provenance) memory_block.contents;
+      })
+      0 7 base_memory_image refl live stored_initialized_image
+      (λ other block found live apart.
+        let same : other ≡ 0 = grind_qf only found in
+        absurd (grind_qf only (apart, same)))
 
 two_assignments : (c : Context) (scratch a b : ℕ)
     → a < 4294967296

@@ -182,7 +182,7 @@ mod _ (memory : Memory) where
       if_done-bind _ (required (find_block (holds_static id) 0 memory))
         (λ found. done (pointer_into found.0 found.1.addresses.start, memory)) λ _ _. unchanged
 
-get_after_set : (memory : Memory) (id other : BlockId) (old new : Block)
+pub get_after_set : (memory : Memory) (id other : BlockId) (old new : Block)
     → get_elem? memory id ≡ some old
     → get_elem? (set memory id new) other ≡ cond (eqb other id) (some new) (get_elem? memory other)
 get_after_set [] _ _ old _ found = absurd (none-ne-some old found)
