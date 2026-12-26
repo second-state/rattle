@@ -34,36 +34,41 @@ fn main() -> u8 {
 }
 """
 
-# WABT supplies the test inputs. Bind the re-encoded bodies to the actual
-# code section, including the local declarations and all function indices.
-PRELUDE = """from RattleDenotation.Program use Program
+# WABT proposes the image. AnTT re-encodes the entire file from that image
+# and checks the caller and callee against the same build's packed MIR.
+PRELUDE = """from RattleBehavior.Behavior use Allows
+from RattleDenotation.Program use Program
 from RattleLanguage.Syntax use
     Ty, add as plus, constant, copy, lt as less_than, mul as times, ne as not_equal, sub as minus,
     u32, wrapping
 from RattleWasm.Call use RefinesCall, refine
 from RattleWasm.CallSite use RefinesSite, direct_call, from_local, immediate
+from RattleWasm.Command use initial, prove, short, source
 from RattleWasm.Count use Names, increase as add_arm, layout, triple as mul_arm
-from RattleWasm.CountCall use Call, function as count_function, refine as refine_count
-from RattleWasm.Execution use normal, outcome, proc_exit, trap
+from RattleWasm.CountCall use Call, cost, function as count_function, refine as refine_count
+from RattleWasm.Entry use Test, entry as entry_function
+from RattleWasm.Execution use Gives, exit_of, normal, outcome, proc_exit, trap
+from RattleWasm.File use Certificate, binary
 from RattleWasm.Guard use AtGuard, at, at_guard
 from RattleWasm.Join use Arm, Implements, RefinesIf, join
 from RattleWasm.Leaf use ArithmeticCall, function as helper, wrapping_call
 from RattleWasm.Locals use different, inequality, less
 from RattleWasm.Loop use Control, control
-from RattleWasm.Machine use Store, after, alternative, launch, run, seek
-from RattleWasm.Memory use empty
+from RattleWasm.Machine use after, alternative, run, seek
 from RattleWasm.Module use
-    Code, Image, add, block, br, br_if, call, code_section, const, defined, discard, end_block, eq,
-    eqz, exit_host, global_get, global_set, if_then, local_get, local_set, local_tee, loop,
-    lt_u, mul, ne, nop, otherwise, return, sub, unreachable
+    Bytes, Code, Image, add, block, br, call, const, defined, end_block, eq,
+    exit_host, global_get, global_set, if_then, local_get, local_set, local_tee, loop,
+    lt_u, mul, ne, otherwise, return, sub, unreachable
 from RattleWasm.Packed use Table, lookup, projected
 from RattleWasm.Scalar use ImplementsCall, addition, apply_helper, multiplication, subtraction
+from RattleWasm.Status use Linked
+from RattleWasm.Termination use terminal
 from native.Bool use ltb
 from native.List use take
 from std.Bool use false, true
-from std.List use [], ◌∷◌
+from std.List use List, [], ◌∷◌
 from std.Option use some
-from std.Path use refl, ◌≡◌
+from std.Path use refl, subst, sym, ◌≡◌
 
 abbrev right : Code → Code
 right code = elim (seek true 0 code) [ alternative arm ↦ arm | _ ↦ [] ]
@@ -118,15 +123,24 @@ def projection(output):
     return table
 
 
-def mir_table(table):
+def mir_table(table, x):
     # Discovery order supplies candidates only. The actual calls in the
     # decoded root must target precisely these IDs in these positions.
-    root, add, mul, sub = table
+    main, root, add, mul, sub = table
     entries = ",\n    ".join(f"({key}, [ {', '.join(map(str, data))} ])"
                              for key, data in table.items())
     text = f"""
 abbrev entries : Table
 entries = [ {entries} ]
+
+abbrev test : Test
+test = record {{
+    input = {x}; target = 246; hit = 42; miss = 0;
+    argument = omega; limit = omega; on_hit = omega; on_miss = omega;
+}}
+
+mir_main : lookup entries {main} ≡ some (entry_function test {root})
+mir_main = refl
 
 abbrev names : Names
 names = record {{ plus = {add}; times = {mul}; minus = {sub} }}
@@ -142,19 +156,12 @@ mir_{op} = refl
     return text
 
 
-def model(module, expected, table):
+def model(module, table, x, stack, expected):
     if module_imports(module, "wasi_snapshot_preview1") != {"proc_exit"}:
         raise ValueError("unexpected host interface")
     wat = subprocess.check_output(["wasm2wat", "--no-debug-names", module], text=True)
-    sections = subprocess.check_output(["wasm-objdump", "-h", module], text=True)
-    # This fixture has no start section, data or other sections between export and code.
-    first = int(re.search(r"Export start=\S+ end=(\S+)", sections)[1], 16)
-    last = int(re.search(r"Code start=\S+ end=(\S+)", sections)[1], 16)
-    section = ", ".join(map(str, module.read_bytes()[first:last]))
+    payload = ", ".join(map(str, module.read_bytes()))
     entry = int(re.search(r'\(export "_start" \(func (\d+)\)\)', wat)[1])
-    pages = int(re.search(r"\(memory \(;0;\) (\d+)\)", wat)[1])
-    globals_ = list(map(int, re.findall(r"\(mut i32\) \(i32.const (\d+)\)", wat)))
-    top, bottom = globals_
     functions = ["exit_host"]
     names = subprocess.check_output(["wasm-objdump", "-x", "-j", "Function", module], text=True)
     count = int(re.search(r"func\[(\d+)\] .*<loops::count>", names)[1])
@@ -175,19 +182,28 @@ def model(module, expected, table):
     if helpers.keys() != HELPERS.keys() or loop is None:
         raise ValueError("missing loop or wrapping arithmetic helpers")
 
-    end = {0: f"(normal {top})", 42: "(proc_exit 42)", 134: "trap"}[expected]
-    root = next(iter(table))
-    text = PRELUDE + mir_table(table) + f"""
+    labels = ["proc_exit", *re.findall(r"func\[\d+\] .*<(.+)>", names)]
+    symbols = ", ".join(f"[ {', '.join(map(str, label.encode()))} ]" for label in labels)
+    end = {0: f"(normal {1024 + stack})", 42: "(proc_exit 42)", 134: "trap"}[expected]
+    main, root, *_ = table
+    fuel = 34 * x + 79
+    text = PRELUDE + mir_table(table, x) + f"""
 abbrev program : Image
 program = [ {', '.join(functions)} ]
 
-abbrev store : Store
-store = record {{ globals = [ {top}, {bottom} ]; memory = empty {pages} }}
+abbrev bytes : Bytes
+bytes = [ {payload} ]
 
-encoded : code_section program ≡ [ {section} ]
+abbrev labels : List Bytes
+labels = [ {symbols} ]
+
+encoded : binary program {entry} {stack} labels ≡ some bytes
 encoded = refl
 
-executed : outcome (run program 512 (launch program store {entry})) ≡ some {end}
+linked : Linked program {entry} {count} test
+linked = record {{ exit = refl; main = refl; finish = refl; start_at = refl }}
+
+executed : outcome (run program {fuel} (initial program {entry} {stack})) ≡ some {end}
 executed = refl
 """
     for op, (mir, proof) in HELPERS.items():
@@ -249,6 +265,26 @@ count_call p = refine_count program (record {{
     names = names; addition = mir_add; multiplication = mir_mul; subtraction = mir_sub;
 }}) {root} mir_root
 """
+    if stack >= 32:
+        text += f"""
+certificate : Certificate bytes entries {main} {stack} program {entry} {fuel} labels
+certificate = record {{
+  emitted = encoded;
+  refines = prove entries {main} {root} {stack} program {entry} {count} test cost
+      omega omega mir_main linked (count_call (source entries {main} {stack}).program);
+}}
+
+sample : Allows (source entries {main} {stack}) (λ _ _. false) (terminal {expected} [])
+sample = certificate.refines.all_exits {fuel} {expected}
+    (exit_of (run program {fuel} (initial program {entry} {stack})) {expected} (subst (λ end. Gives end {expected}) (sym executed) refl))
+"""
+    else:
+        # The callee has eight additional locals. Its frame setup takes
+        # the first thirteen instructions and saves the pointer in slot 8.
+        text += f"""
+guard_trap : outcome (run program 21 (initial program {entry} {stack})) ≡ some trap
+guard_trap = short program {entry} {count} {stack} test linked 8 8 (at program {count} 13) refl omega
+"""
     return text
 
 
@@ -256,11 +292,11 @@ def build(folder, text, stack):
     source, module = folder / "loops.rt", folder / "loops.wasm"
     source.write_text(text)
     options = ["--stack-size", str(stack)]
-    output = subprocess.check_output(["./wasm.sh", source, module, *options, "--project-mir", "count"],
+    output = subprocess.check_output(["./wasm.sh", source, module, *options, "--project-mir", "main"],
                                      cwd=ROOT, text=True)
     table = projection(output)
-    if len(table) != 4:
-        raise ValueError("expected count and its three callees")
+    if len(table) != 5:
+        raise ValueError("expected main, count and its three callees")
     return module, table
 
 
@@ -271,7 +307,7 @@ def exercise(folder, x, stack, expected):
                                       "--stack-size", str(stack)], cwd=ROOT)
     if output or ordinary.read_bytes() != module.read_bytes():
         raise SystemExit("projecting MIR changed ordinary codegen")
-    check(project(folder, model(module, expected, table)), SCALAR | {"WasmCertificate"})
+    check(project(folder, model(module, table, x, stack, expected)), SCALAR | {"WasmCertificate"})
     for mode, result in run_modes(module):
         log = result.stdout + result.stderr
         diagnostic = b"execution failed: unreachable" in log if expected == 134 else not log
@@ -282,16 +318,17 @@ def exercise(folder, x, stack, expected):
 
 
 def reject(module, table, change, lemma, *dependent):
-    # The byte equality and bounded execution must still check. Require
-    # the exact failure and its dependents through the call theorem.
+    # Bounded execution must still check. Require the exact failure and
+    # every skipped dependent up through the observable behavior.
     with tempfile.TemporaryDirectory() as work:
-        theory = project(Path(work), model(module, 0, table))
+        theory = project(Path(work), model(module, table, 2, 32, 0))
         result = subprocess.run([ANTT, "report", "--no-cache", theory], stdout=subprocess.PIPE)
         report = json.loads(result.stdout)
         proof = next(m for m in report["modules"] if m["name"] == "WasmCertificate")
         failures = {d["name"]: (d["status"], [e["kind"] for e in d["errors"]],
                                 d["depends_on_unadmitted"])
                     for d in proof["declaration_reports"] if d["status"] in ("rejected", "skipped")}
+        dependent = (*dependent, "certificate", "sample")
         expected = {lemma: ("rejected", ["TypeMismatch"], [])}
         for parent, child in zip((lemma, *dependent), dependent):
             expected[child] = ("skipped", ["DependsOnUnadmitted"], [parent])
@@ -310,14 +347,18 @@ def reject_changed_site(module, table, before, after, lemma, *dependent):
         changed = SOURCE.replace("INPUT", "2").replace(before, after)
         other, mir = build(Path(work), changed, 32)
         reject(other, table, f"Wasm for {after}", lemma, *dependent)
-        reject(module, mir, f"MIR for {after}", "mir_root", "count_call")
+        if lemma == "linked":
+            reject(module, mir, f"MIR for {after}", "mir_main")
+        else:
+            reject(module, mir, f"MIR for {after}", "mir_root", "count_call")
 
 
 def reject_changed_mir(module, table):
-    root, add, mul, sub = table
+    main, root, add, mul, sub = table
     # Keep the byte lengths and syntax valid. Even an unused variable or
     # an internal type term must match before the call theorem is usable.
     for key, before, after, change, lemma in [
+        (main, root.to_bytes(8, "little"), add.to_bytes(8, "little"), "main callee", "mir_main"),
         (root, add.to_bytes(8, "little"), mul.to_bytes(8, "little"), "call target", "mir_root"),
         (root, bytes([5, 5, 2, 6, 2]), bytes([4, 5, 2, 6, 2]), "scratch local", "mir_root"),
         (add, bytes([0, 6, 2, 3, 4]), bytes([0, 6, 0, 3, 4]), "type term", "mir_add"),
@@ -326,7 +367,26 @@ def reject_changed_mir(module, table):
         if table[key].count(before) != 1:
             raise ValueError(f"ambiguous MIR change to {change}")
         changed = {**table, key: table[key].replace(before, after)}
-        reject(module, changed, change, lemma, "count_call")
+        dependent = () if key == main else ("count_call",)
+        reject(module, changed, change, lemma, *dependent)
+
+
+def reject_changed_file(module, table):
+    with tempfile.TemporaryDirectory() as work:
+        other = Path(work) / "changed.wasm"
+        body = module.read_bytes()
+        # A larger memory and an empty custom section preserve every
+        # instruction. Changing finish's unused tee preserves the exit too.
+        for before, after, change, lemma in [
+            (b"\x05\x03\x01\x00\x01", b"\x05\x03\x01\x00\x02", "memory size", "encoded"),
+            (b"\x22\x02\x10\x00", b"\x22\x01\x10\x00", "finish", "linked"),
+        ]:
+            if body.count(before) != 1:
+                raise ValueError(f"ambiguous change to {change}")
+            other.write_bytes(body.replace(before, after))
+            reject(other, table, change, lemma)
+        other.write_bytes(body + b"\x00\x01\x00")
+        reject(other, table, "extra custom section", "encoded")
 
 
 def check_options(folder, table):
@@ -340,15 +400,15 @@ def check_options(folder, table):
         result = subprocess.run(["./wasm.sh", *args], cwd=ROOT, capture_output=True, text=True)
         if not result.returncode or message not in result.stderr or result.stdout or output.exists():
             raise SystemExit(f"unexpected result for {args}: {result}")
-    # Starting at the caller should discover the same transitive callees.
-    rows = subprocess.check_output(["./wasm.sh", source, folder / "main.wasm",
-                                    "--project-mir", "main"], cwd=ROOT, text=True)
-    if list(projection(rows).items())[1:] != list(table.items()):
+    # The caller should reach exactly the functions in the callee projection.
+    rows = subprocess.check_output(["./wasm.sh", source, folder / "count.wasm",
+                                    "--project-mir", "count"], cwd=ROOT, text=True)
+    if list(projection(rows).items()) != list(table.items())[1:]:
         raise SystemExit("projecting main did not reach count and its three helpers")
 
 
 if __name__ == "__main__":
-    for case in [(7, 32, 42), (0, 32, 0), (7, 16, 134)]:
+    for case in [(7, 32, 42), (0, 32, 0), (24, 65536, 0), (7, 0, 134), (7, 16, 134)]:
         with tempfile.TemporaryDirectory() as work:
             exercise(Path(work), *case)
     with tempfile.TemporaryDirectory() as work:
@@ -359,4 +419,6 @@ if __name__ == "__main__":
                             "site_mul", "inner_join", "count_call")
         reject_changed_site(*baseline, "wrapping_sub(1)", "wrapping_sub(2)", "site_sub", "count_call")
         reject_changed_site(*baseline, "total = 1u32", "total = 2u32", "count_call")
+        reject_changed_site(*baseline, "== 246", "== 247", "linked")
         reject_changed_mir(*baseline)
+        reject_changed_file(*baseline)

@@ -1,0 +1,111 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The Wasm caller of a unary function and the shared WASI exit routine.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from RattleWasm.Entry use Test, status
+from RattleWasm.Execution use End, normal, outcome, proc_exit
+from RattleWasm.Machine use Frame, Image, State, active, frame, launch, run, sub32
+from RattleWasm.Memory use Memory
+from RattleWasm.Module use
+    Code, add, allocate, call, const, defined, end_block, eq, exit_host, finish_body, global_set,
+    if_then, local_get, local_set, local_tee, otherwise, return, start, unreachable
+from RattleWasm.Simulation use Exits, host, success
+from RattleWasm.Unary use store
+from native.Bool use eqb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌∷◌
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+abbrev suffix : Test → Code
+suffix t = [ local_tee 0, const t.target, eq, local_tee 1, if_then, const t.hit, local_set 2,
+    otherwise, const t.miss, local_set 2, end_block, local_get 2, local_get 3, const 16, add,
+    global_set 0, return, unreachable ]
+
+abbrev pub caller : Test → ℕ → Code
+caller t index = allocate 3 (const t.input ∷ call index ∷ suffix t)
+
+pub record Linked (image : Image) (root index : ℕ) (t : Test) : Type 0 where
+  pub exit : get_elem? image 0 ≡ some exit_host
+  pub main : get_elem? image 1 ≡ some (defined 0 4 true (caller t index))
+  pub finish : get_elem? image 2 ≡ some (defined 1 3 false finish_body)
+  pub start_at : get_elem? image root ≡ some (defined 0 0 false start)
+
+abbrev pub outer : Frame
+outer = frame [ call 2 ] [] false
+
+abbrev pub continuation : Test → ℕ → Frame
+continuation t base = frame (suffix t) [ 0, 0, 0, base ] true
+
+abbrev pub initial : ℕ → Memory → State
+initial top mem = active (store top 1024 [] mem) (frame start [] false) []
+
+abbrev pub calling : Test → ℕ → ℕ → Memory → State
+calling t index base mem =
+    active (store base 1024 [] mem)
+      (record (continuation t base) { code = call index ∷ suffix t; stack = [ t.input ] }) [ outer ]
+
+abbrev pub resumed : Test → ℕ → Memory → ℕ → State
+resumed t base mem v =
+    active (store base 1024 [] mem) (record (continuation t base) { stack = [ v ] }) [ outer ]
+
+abbrev pub closing : ℕ → Memory → ℕ → State
+closing top mem n = active (store top 1024 [] mem) (record outer { stack = [ n ] }) []
+
+abbrev pub expected : ℕ → ℕ → End
+expected top zero = normal top
+expected top (suc n) = proc_exit (suc n)
+
+mod _ {image : Image} {root index : ℕ} {t : Test} (linked : Linked image root index t) (top : ℕ)
+    (mem : Memory) where
+  pub launched : launch image (store top 1024 [] mem) root ≡ initial top mem
+  launched = rw linked.start_at refl
+
+  pub begin :
+      1040 ≤ top
+      → top < 4294967296
+      → run image 13 (initial top mem) ≡ calling t index (sub32 top 16) mem
+  begin room fits =
+      let guard : ltb (sub32 top 1024) 16 ≡ false = grind_qf in
+      let arg : ltb t.input 4294967296 ≡ true = grind_qf t.argument in
+      rw (linked.main, guard, arg) refl
+
+  -- Both paths spend one step on the delimiter, either else or end.
+  pub result :
+      1040 ≤ top
+      → top < 4294967296
+      → (v : ℕ) → run image 14 (resumed t (sub32 top 16) mem v) ≡ closing top mem (status t v)
+  result room fits v =
+      let limit : ltb t.target 4294967296 ≡ true = grind_qf t.limit in
+      let hit : ltb t.hit 4294967296 ≡ true = grind_qf t.on_hit in
+      let miss : ltb t.miss 4294967296 ≡ true = grind_qf t.on_miss in
+      let restore : (sub32 top 16 + 16) % 4294967296 ≡ top = omega in
+      branch (eqb v t.target) refl limit hit miss restore
+    where
+      branch : (b : Bool)
+          → eqb v t.target ≡ b
+          → ltb t.target 4294967296 ≡ true
+          → ltb t.hit 4294967296 ≡ true
+          → ltb t.miss 4294967296 ≡ true
+          → (sub32 top 16 + 16) % 4294967296 ≡ top
+          → run image 14 (resumed t (sub32 top 16) mem v) ≡ closing top mem (cond b t.hit t.miss)
+      branch true test limit hit _ restore = rw (limit, test, hit, restore) refl
+      branch false test limit _ miss restore = rw (limit, test, miss, restore) refl
+
+  -- On success finish returns to _start, which falls through with an
+  -- empty stack. A nonzero byte reaches the absorbing host exit sooner.
+  pub close :
+      1040 ≤ top
+      → top < 4294967296
+      → (code : ℕ)
+      → let state = run image 23 (closing top mem code) in
+        Exits state code × (outcome state ≡ some (expected top code))
+  close room fits zero =
+      let guard : ltb (sub32 top 1024) 16 ≡ false = grind_qf in
+      let restored : (sub32 top 16 + 16) % 4294967296 ≡ top = omega in
+      rw (linked.finish, guard) (success, rw restored refl)
+  close room fits (suc n) =
+      let guard : ltb (sub32 top 1024) 16 ≡ false = grind_qf in
+      let nonzero : eqb (suc n) 0 ≡ false = grind_qf in
+      rw (linked.finish, guard, nonzero, linked.exit) (host, refl)

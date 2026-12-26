@@ -1,0 +1,44 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Call interface for a u32 → u32 function using one 16-byte guest frame.
+-- The callee supplies its cost as a function of its argument.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleDenotation.Operations use Invocation, call
+from RattleDenotation.Program use Program
+from RattleLanguage.Syntax use Ty, u32
+from RattleLanguage.Types use scalar
+from RattleMachine.Machine use is_asleep, running
+from RattleMachine.Thread use Caller
+from RattleMachine.World use World
+from RattleWasm.Call use calling, resumed
+from RattleWasm.Machine use Frame, Image, Stack, Store, active, run
+from RattleWasm.Memory use Memory
+from RattleWasm.Module use call as invoke
+from RattleWasm.Scalar use value
+from RattleWasm.Simulation use Move
+from std.Bool use false
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub invocation : ℕ → ℕ → Invocation
+invocation id n = call (record { id = id; generic_args = [] }) [ value n ] (scalar (Ty.int u32))
+
+abbrev pub store : ℕ → ℕ → Stack → Memory → Store
+store top bottom globals memory = record { globals = top ∷ bottom ∷ globals; memory = memory }
+
+-- A synchronization point at a real call instruction, including the
+-- continuation and the caller's full operand stack. No iteration limit.
+abbrev pub Call : (ℕ → ℕ) → Image → ℕ → Program → ℕ → Type 0
+Call cost image index p id =
+    (n : ℕ)
+    → n < 4294967296
+    → (w : World) → is_asleep w 0 ≡ false
+    → (k : Caller) (ks : List Caller) (top bottom : ℕ) → bottom + 16 ≤ top
+    → top < 4294967296
+    → (globals : Stack) (memory : Memory) (f : Frame) (back : List Frame)
+    → (v : ℕ) × (v < 4294967296)
+      × Move p (running [ calling (invocation id n) k ks ] w) (running [ resumed (value v) k ks ] w)
+      × (run image (cost n) (
+            active (store top bottom globals memory)
+              (record f { code = invoke index ∷ f.code; stack = n ∷ f.stack }) back)
+          ≡ active (store top bottom globals memory) (record f { stack = v ∷ f.stack }) back)

@@ -1,0 +1,175 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A pure MIR main calls a u32 function on a literal, compares the result
+-- and returns one of two bytes. The continuation is independent of the callee.
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleDenotation.Context use Context, has_type
+from RattleDenotation.Denotation use Flow, and_then, finish_with, or_fault, returned_value, run_body
+from RattleDenotation.Expressions use Locals, read, update
+from RattleDenotation.Operations use for_frame, reserve
+from RattleDenotation.Program use Program, enter
+from RattleIntegers.Integer use eqb_ℤ, pos
+from RattleLanguage.Syntax use
+    Body, Function, Statement, Ty, assign, binary, call, constant, copy, eq, function, operand,
+    return, skip, u32, u8, ◌⨾◌
+from RattleLanguage.Value use Value, bool, fits, int
+from RattleMachine.History use empty_history
+from RattleMachine.Machine use State, halts, moves, returned, running
+from RattleMachine.Thread use
+    Caller, Computation, ThreadStep, at_node, calls, new_thread, reserves, returns
+from RattleMachine.World use World
+from RattleTrees.Node use op, ret
+from RattleTrees.Proofs.Tree use node-bind, pure-bind, root-node, trigger-bind
+from RattleTrees.Tree use node, pure, root, ◌>>=◌
+from RattleWasm.Call use calling, resumed
+from RattleWasm.CallSite use context
+from RattleWasm.Leaf use scratch
+from RattleWasm.Locals use is_word, literal
+from RattleWasm.Mir use entry_call
+from RattleWasm.Scalar use value
+from RattleWasm.Simulation use Move, compose, last, schedule
+from RattleWasm.Unary use invocation
+from native.Bool use eqb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+pub record Test : Type 0 where
+  pub input : ℕ
+  pub target : ℕ
+  pub hit : ℕ
+  pub miss : ℕ
+  pub argument : input < 4294967296
+  pub limit : target < 4294967296
+  pub on_hit : hit < 256
+  pub on_miss : miss < 256
+
+abbrev pub status : Test → ℕ → ℕ
+status t v = cond (eqb v t.target) t.hit t.miss
+
+pub byte : (t : Test) (v : ℕ) → status t v < 256
+byte t v = bounded (eqb v t.target)
+  where
+    bounded : (b : Bool) → cond b t.hit t.miss < 256
+    bounded true = t.on_hit
+    bounded false = t.on_miss
+
+abbrev unsigned : Ty
+unsigned = Ty.int u32
+
+abbrev result : Ty
+result = Ty.int u8
+
+abbrev output : ℕ → Value
+output n = int u8 (pos n)
+
+abbrev types : List Ty
+types = [ result, Ty.bool, unsigned ] ++ scratch
+
+abbrev arm : ℕ → Body
+arm n = assign 0 (operand (constant result n)) ⨾ skip
+
+abbrev tail : Test → Body
+tail t =
+    assign 1 (binary eq unsigned (copy 2) (constant unsigned t.target))
+    ⨾ Statement.cond (copy 1) (arm t.hit) (arm t.miss)
+    ⨾ return (copy 0)
+    ⨾ skip
+
+abbrev pub entry : Test → ℕ → Function
+entry t id = record {
+  generics = record { parameter_count = 0; terms = [] };
+  parameters = [];
+  result = result;
+  variables = types;
+  body = call 2 (function id []) [ constant unsigned t.input ] ⨾ tail t;
+}
+
+abbrev pub world : World
+world = record { memory = []; history = empty_history; sleepers = []; trace = [] }
+
+abbrev pub initial : ℕ → State
+initial main = running [ new_thread (entry_call main) ] world
+
+abbrev finish : Context → Flow → Computation
+finish c flow = or_fault (returned_value c result flow)
+
+abbrev pub next : Program → Test → Caller
+next p t v =
+    let c = context p [] in
+    finish_with c types (get_elem? []) 2 v >>= and_then (run_body c types (tail t)) >>= finish c
+
+abbrev request : Program → Test → ℕ → Computation
+request p t id = node (op (inr (invocation id t.input)) (next p t))
+
+enters : (p : Program) (t : Test) (main id : ℕ)
+    → p.functions main ≡ some (entry t id)
+    → enter p (entry_call main) ≡ node (op (inl (reserve for_frame)) λ _. request p t id)
+enters p t main id lookup =
+    let arg = literal (context p []) (get_elem? []) [] t.input t.argument in
+    rw lookup (simp (pure-bind, trigger-bind, node-bind, arg.reads))
+
+pub begin : (p : Program) (t : Test) (main id : ℕ)
+    → p.functions main ≡ some (entry t id)
+    → Move p (initial main) (running [ calling (invocation id t.input) (next p t) [ pure ] ] world)
+begin p t main id lookup =
+    let room = op (inl (reserve for_frame)) λ (_ : Unit {0}). request p t id in
+    let ask = op (inr (invocation id t.input)) (next p t) in
+    let first : ThreadStep p (new_thread (entry_call main)) (at_node room [ pure ]) =
+      subst (λ n. ThreadStep p (new_thread (entry_call main)) (at_node n [ pure ]))
+        (ap root (enters p t main id lookup) ∙ root-node room) (calls (entry_call main) pure []) in
+    let second : ThreadStep p (at_node room [ pure ]) (at_node ask [ pure ]) =
+      subst (λ n. ThreadStep p (at_node room [ pure ]) (at_node n [ pure ])) (root-node ask)
+        (reserves for_frame (λ _. request p t id) [ pure ]) in
+    compose (schedule refl (moves first)) (schedule refl (moves second))
+
+typed : (c : Context) (n : ℕ) → n < 256 → has_type c (output n) result ≡ true
+typed c n small = grind_qf only small
+
+reads :
+    (c : Context) (m : Locals) (n : ℕ) → n < 256 → read c m (constant result n) ≡ some (output n)
+reads c m n small =
+    let ok : ltb n 256 ≡ true = grind_qf in
+    let fit : fits u8 (pos n) ≡ true = grind_qf in rw (ok, fit, typed c n small) refl
+
+comparison : (v n : ℕ) → eqb_ℤ (pos v) (pos n) ≡ eqb v n
+comparison v n = grind_qf
+
+answer : (p : Program) (t : Test) (v : ℕ)
+    → v < 4294967296
+    → (b : Bool) → eqb v t.target ≡ b
+    → next p t (value v) ≡ pure (output (cond b t.hit t.miss))
+answer p t v small true hit =
+    let c = context p [] in
+    let m = update (get_elem? []) 2 (value v) in
+    let target = literal c m [] t.target t.limit in
+    let marked = update m 1 (bool true) in
+    simp (pure-bind, is_word c v small, target.reads, comparison v t.target ∙ hit,
+      reads c marked t.hit t.on_hit, typed c t.hit t.on_hit)
+answer p t v small false miss =
+    let c = context p [] in
+    let m = update (get_elem? []) 2 (value v) in
+    let target = literal c m [] t.target t.limit in
+    let marked = update m 1 (bool false) in
+    simp (pure-bind, is_word c v small, target.reads, comparison v t.target ∙ miss,
+      reads c marked t.miss t.on_miss, typed c t.miss t.on_miss)
+
+abbrev pub done : ℕ → State
+done n = running [ at_node (ret (output n)) [] ] world
+
+pub end_call : (p : Program) (t : Test) (v : ℕ)
+    → v < 4294967296
+    → Move p (running [ resumed (value v) (next p t) [ pure ] ] world) (done (status t v))
+end_call p t v small =
+    let out = output (status t v) in
+    let same = ap root (answer p t v small (eqb v t.target) refl) ∙ root-node (ret out) in
+    let returned : ThreadStep p (at_node (ret out) [ pure ]) (at_node (ret out) []) =
+      subst (λ n. ThreadStep p (at_node (ret out) [ pure ]) (at_node n [])) (root-node (ret out))
+        (returns out pure []) in
+    rw same (schedule refl (moves returned))
+
+pub halt : (p : Program) (code : ℕ) → Move p (done code) (last code)
+halt p code = schedule refl (halts (at_node (ret (output code)) []) (returned (output code)) refl)

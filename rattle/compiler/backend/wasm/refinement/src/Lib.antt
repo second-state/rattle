@@ -18,6 +18,11 @@ pub mod Join
 pub mod Loop
 pub mod Countdown
 pub mod Count
+pub mod Unary
+pub mod Entry
+pub mod Status
+pub mod Command
+pub mod File
 pub mod CountCall
 pub mod Termination
 pub mod Simulation
@@ -25,7 +30,7 @@ pub mod Execution
 pub mod Mir
 pub mod Checks
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
-from RattleBehavior.Behavior use Allows, Shows, Status, crashed, exited, has_returned
+from RattleBehavior.Behavior use Allows, Shows, Status as ExitStatus, crashed, exited, has_returned
 from RattleDenotation.Platform use Event, calls_in
 from RattleIntegers.Integer use pos
 from RattleLanguage.Syntax use u8
@@ -44,7 +49,7 @@ from std.List use List, []
 from std.Option use some
 from std.Path use ap, refl, ◌≡◌
 
-abbrev pub observe : End → Status
+abbrev pub observe : End → ExitStatus
 observe (normal _) = exited 0
 observe (proc_exit code) = exited code
 observe trap = crashed

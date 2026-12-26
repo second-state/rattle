@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 -- The i32 instruction grammar shared with Machine. Blocks have empty
--- signatures. The module envelope below is still for constant entries.
+-- signatures. The common WASI envelope imports only proc_exit.
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌
 from native.Bool use ltb
 from native.List use length
@@ -100,11 +100,16 @@ code_section functions =
 abbrev pub main : ℕ → List Instruction
 main code = [ const code, return, unreachable ]
 
+-- All three frames in the scalar example use this 16-byte allocation.
+abbrev pub allocate : ℕ → Code → Code
+allocate slot rest =
+    [ global_get 0, global_get 1, sub, const 16, lt_u, if_then, unreachable, end_block,
+      global_get 0, const 16, sub, local_tee slot, global_set 0 ]
+    ++ rest
+
 abbrev pub finish_body : List Instruction
-finish_body = [ global_get 0, global_get 1, sub, const 16, lt_u, if_then, unreachable, end_block,
-    global_get 0, const 16, sub, local_tee 3, global_set 0, local_get 0, const 0, ne, local_tee 1,
-    if_then, local_get 0, local_tee 2, call 0, end_block, local_get 3, const 16, add, global_set 0,
-    return, unreachable ]
+finish_body = allocate 3 [ local_get 0, const 0, ne, local_tee 1, if_then, local_get 0, local_tee 2,
+    call 0, end_block, local_get 3, const 16, add, global_set 0, return, unreachable ]
 
 abbrev pub start : List Instruction
 start = [ call 1, call 2 ]
@@ -133,21 +138,32 @@ names crate = section 0 (
         ++ [ 3 ]
         ++ start_name))
 
-abbrev pub binary : (crate : Bytes) (top code : ℕ) → Bytes
-binary crate top code =
+-- Both scalar command formats use type 1 for the host import.
+abbrev pub envelope : (types declarations symbols : Bytes) (top root : ℕ) → Image → Bytes
+envelope types declarations symbols top root functions =
     [ 0, 97, 115, 109, 1, 0, 0, 0 ]
-    ++ section 1 [ 3, 96, 0, 1, 127, 96, 1, 127, 0, 96, 0, 0 ]
+    ++ section 1 types
     ++ section 2 (
         [ 1 ]
         ++ sized [ 119, 97, 115, 105, 95, 115, 110, 97, 112, 115, 104, 111, 116, 95, 112, 114, 101,
             118, 105, 101, 119, 49 ]
         ++ proc_exit_name
         ++ [ 0, 1 ])
-    ++ section 3 [ 3, 0, 1, 2 ]
+    ++ section 3 declarations
     ++ section 4 [ 1, 112, 1, 1, 1 ]
     ++ section 5 ([ 1, 0 ] ++ leb 4 128 ((top + 65535) / 65536))
     ++ section 6 ([ 2, 127, 1 ] ++ encode [ const top ] ++ [ 127, 1 ] ++ encode [ const 1024 ])
-    ++ section 7
-        ([ 2 ] ++ sized [ 109, 101, 109, 111, 114, 121 ] ++ [ 2, 0 ] ++ start_name ++ [ 0, 3 ])
-    ++ code_section (image code)
-    ++ names crate
+    ++ section 7 (
+        [ 2 ]
+        ++ sized [ 109, 101, 109, 111, 114, 121 ]
+        ++ [ 2, 0 ]
+        ++ start_name
+        ++ [ 0 ]
+        ++ leb 4 128 root)
+    ++ code_section functions
+    ++ symbols
+
+abbrev pub binary : (crate : Bytes) (top code : ℕ) → Bytes
+binary crate top code =
+    envelope [ 3, 96, 0, 1, 127, 96, 1, 127, 0, 96, 0, 0 ] [ 3, 0, 1, 2 ] (names crate) top 3
+      (image code)

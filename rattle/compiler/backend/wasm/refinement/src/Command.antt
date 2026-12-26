@@ -1,0 +1,157 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Compose the entry, a proved unary call, and WASI termination.
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleBehavior.Behavior use Allows, Source, StartsIn
+from RattleMachine.Machine use running
+from RattleTrees.Tree use pure
+from RattleWasm.Call use calling
+from RattleWasm.Countdown use chain
+use RattleWasm.Entry
+from RattleWasm.Entry use Test, byte, next, status, world
+from RattleWasm.Execution use outcome, trap
+from RattleWasm.Machine use Image, State, launch, run, run_after, sub32
+from RattleWasm.Memory use Memory, empty
+from RattleWasm.Mir use command
+from RattleWasm.Module use Code, allocate, defined
+from RattleWasm.Packed use Table, lookup
+from RattleWasm.Simulation use
+    Exits, Path, Simulation, allowed, completed, compose, from_path, segment
+use RattleWasm.Status
+from RattleWasm.Status use Linked, closing, continuation, outer
+from RattleWasm.Termination use terminal
+from RattleWasm.Unary use Call, invocation, store
+from native.Bool use ltb
+from native.List use get_elem?
+from std.Bool use Bool, false, true
+from std.List use [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub memory : ℕ → Memory
+memory top = empty ((top + 65535) / 65536)
+
+abbrev pub initial : Image → ℕ → ℕ → State
+initial image root stack =
+    let top = 1024 + stack in launch image (store top 1024 [] (memory top)) root
+
+abbrev pub source : Table → ℕ → ℕ → Source
+source entries main stack = command (lookup entries) main stack
+
+-- The bound includes both frames. A host exit can happen before the
+-- last step, so the conclusion uses an absorbing state and a fuel bound.
+pub record Refines (entries : Table) (main stack : ℕ) (image : Image) (root fuel : ℕ) : Type 1 where
+  pub code : ℕ
+  pub byte_code : code < 256
+  pub reaches : Exits (run image fuel (initial image root stack)) code
+  pub observed :
+      outcome (run image fuel (initial image root stack))
+      ≡ some (Status.expected (1024 + stack) code)
+  pub simulation : Simulation (source entries main stack) image (initial image root stack)
+  pub explains : Allows (source entries main stack) (λ _ _. false) (terminal code [])
+  pub all_exits : (time n : ℕ)
+      → Exits (run image time (initial image root stack)) n
+      → Allows (source entries main stack) (λ _ _. false) (terminal n [])
+
+starts :
+    (entries : Table) (main stack : ℕ) → StartsIn (source entries main stack) (Entry.initial main)
+starts entries main stack =
+    (record {
+      of_static = λ _. 0;
+      of_nans = λ _. 0;
+      of_function = λ _ _. (0, omega);
+      of_table = λ _ _. (0, omega);
+    },
+      refl)
+
+pub prove :
+    (entries : Table) (main id stack : ℕ) (image : Image) (root index : ℕ) (t : Test) (cost : ℕ → ℕ)
+    → 32 ≤ stack
+    → 1024 + stack < 4294967296
+    → lookup entries main ≡ some (Entry.entry t id)
+    → Linked image root index t
+    → Call cost image index (source entries main stack).program id
+    → Refines entries main stack image root (cost t.input + 50)
+prove entries main id stack image root index t cost room fits lookup_main linked call =
+    let src = source entries main stack in
+    let p = src.program in
+    let top = 1024 + stack in
+    let base = sub32 top 16 in
+    let mem = memory top in
+    let total = cost t.input in
+    let launch_ok = Status.launched linked top mem in
+    let open_main = Status.begin linked top mem omega fits in
+    let in_call =
+      call t.input t.argument world refl (next p t) [ pure ] base 1024 omega omega [] mem
+        (continuation t base) [ outer ] in
+    let v = in_call.0 in
+    let code = status t v in
+    let byte_ok = byte t v in
+    let return_main = Status.result linked top mem omega fits v in
+    let end = Status.close linked top mem omega fits code in
+    let call_and_return =
+      chain image total 14 (Status.calling t index base mem) in_call.3 return_main in
+    let first = Entry.begin p t main id lookup_main in
+    let second = compose in_call.2 (Entry.end_call p t v in_call.1) in
+    let third = Entry.halt p code in
+    let tail : Path p image (Entry.done code) (closing top mem code) =
+      segment third 22 (completed byte_ok end.0) in
+    let steps : suc (total + 13) ≡ total + 14 = omega in
+    let middle : Path p image
+        (running [ calling (invocation id t.input) (next p t) [ pure ] ] world)
+        (Status.calling t index base mem) =
+      segment second (total + 13) (
+        subst (Path p image (Entry.done code))
+          (sym (ap (λ n. run image n (Status.calling t index base mem)) steps ∙ call_and_return))
+          tail) in
+    let path : Path p image (Entry.initial main) (Status.initial top mem) =
+      segment first 12 (rw open_main middle) in
+    let sim : Simulation src image (initial image root stack) = record {
+      initial = Entry.initial main;
+      starts = starts entries main stack;
+      Invariant = Path p image;
+      at_start = rw launch_ok path;
+      advance = from_path;
+    } in
+    let bound : total + 50 ≡ (13 + (total + 14)) + 23 = omega in
+    let close_at = chain image 13 (total + 14) (Status.initial top mem) open_main call_and_return in
+    let reached : run image (total + 50) (initial image root stack)
+        ≡ run image 23 (closing top mem code) =
+      rw (bound, launch_ok, run_after image (13 + (total + 14)) 23 (Status.initial top mem),
+          close_at)
+        refl in
+    let exit : Exits (run image (total + 50) (initial image root stack)) code = rw reached end.0 in
+    record {
+      code = code;
+      byte_code = byte_ok;
+      reaches = exit;
+      observed = ap outcome reached ∙ end.1;
+      simulation = sim;
+      explains = allowed sim (total + 50) code exit;
+      all_exits = allowed sim;
+    }
+
+-- Below 32 bytes one of the nested guards must trap. This fact concerns
+-- the Wasm machine alone and cannot serve as a successful MIR exit.
+pub short : (image : Image) (root index stack : ℕ) (t : Test)
+    → Linked image root index t
+    → (locals slot : ℕ) (tail : Code)
+    → get_elem? image index ≡ some (defined 1 locals true (allocate slot tail))
+    → stack < 32
+    → outcome (run image 21 (initial image root stack)) ≡ some trap
+short image root index stack t linked locals slot tail callee small =
+    rw (Status.launched linked (1024 + stack) (memory (1024 + stack))) (guard (ltb stack 16) refl)
+  where
+    top : ℕ
+    top = 1024 + stack
+
+    guard : (b : Bool)
+        → ltb stack 16 ≡ b
+        → outcome (run image 21 (Status.initial top (memory top))) ≡ some trap
+    guard true short_main =
+        let lacks : ltb (sub32 top 1024) 16 ≡ true = grind_qf in rw (linked.main, lacks) refl
+    guard false enough =
+        let room : 1040 ≤ top = grind_qf in
+        let first = Status.begin linked top (memory top) room omega in
+        let lacks : ltb (sub32 (sub32 top 16) 1024) 16 ≡ true = grind_qf in
+        rw (run_after image 13 8 (Status.initial top (memory top)), first, callee, lacks) refl

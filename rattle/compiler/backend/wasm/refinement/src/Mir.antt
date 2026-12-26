@@ -27,7 +27,7 @@ from native.List use get_elem?
 from std.Bool use false, true
 from std.List use List, [], ◌∷◌
 from std.Logic use inl
-from std.Option use none
+from std.Option use Option, none
 from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
 
 abbrev pub entry : ℕ → Function
@@ -40,11 +40,11 @@ entry code = record {
   body = assign 0 (operand (constant (Ty.int u8) code)) ⨾ return (copy 0) ⨾ skip;
 }
 
-abbrev main : Invocation
-main = call (record { id = 0; generic_args = [] }) [] (scalar (Ty.int u8))
+abbrev pub entry_call : ℕ → Invocation
+entry_call id = call (record { id = id; generic_args = [] }) [] (scalar (Ty.int u8))
 
-abbrev pub source : (code stack : ℕ) → Source
-source code stack = record {
+abbrev pub command : (ℕ → Option Function) → (id stack : ℕ) → Source
+command functions id stack = record {
   program = record {
     declarations = record {
       target = x86_64;
@@ -54,12 +54,12 @@ source code stack = record {
       thread_locals = λ _. none;
       any_trait = 0;
     };
-    functions = get_elem? [ entry code ];
+    functions = functions;
     statics = [];
     system_calls = λ _. none;
     foreign = no_foreign_code;
   };
-  main = main;
+  main = entry_call id;
   config = record {
     stack_size = stack;
     thread_overhead = 0;
@@ -68,6 +68,12 @@ source code stack = record {
     inputs = none;
   };
 }
+
+abbrev main : Invocation
+main = entry_call 0
+
+abbrev pub source : (code stack : ℕ) → Source
+source code stack = command (get_elem? [ entry code ]) 0 stack
 
 abbrev value : ℕ → Value
 value code = int u8 (pos code)

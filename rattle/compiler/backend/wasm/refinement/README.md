@@ -4,7 +4,7 @@
 
 ## Wasm machine and MIR simulation
 
-The general path targets the output of [ordinary codegen](../src/lib.rt). The constant-return certificate already uses it. The two output examples below retain their specialized instruction models.
+The general path targets the output of [ordinary codegen](../src/lib.rt). Both the constant-return certificate and the scalar command test use it. The two output examples below retain their specialized instruction models.
 
 ### P0.1 · Machine
 
@@ -51,13 +51,29 @@ The following rules apply to any matching instruction sequence and MIR fragment.
 
 ### From packed MIR to the call theorem
 
-The [machine test](../../../../tests/wasm/machine.py) passes `--project-mir count` to an ordinary build. The [compiler](../../../cli/wasm/src/projection.rt) walks direct calls from that root in the same MIR units it passes to codegen. It prints one JSON array per function with its 64-bit item ID and the bytes of `encoding::to_payload` for its `PackedFunction`. The option adds no export. The test compares the resulting module byte for byte with a second build without the option.
+The [machine test](../../../../tests/wasm/machine.py) passes `--project-mir main` to an ordinary build. This reaches `main`, `count` and its three wrapping helpers. The [compiler](../../../cli/wasm/src/projection.rt) walks direct calls from that root in the same MIR units it passes to codegen. It prints one JSON array per function with its 64-bit item ID and the bytes of `encoding::to_payload` for its `PackedFunction`. The option adds no export. The test compares the resulting module byte for byte with a second build without the option.
 
 [Packed.antt](src/Packed.antt) decodes these bytes into the function table used by the MIR machine. The test proposes the three helper IDs in discovery order. AnTT checks every lookup, including the IDs embedded in the calls, the entry, type terms, parameters, result, all local types and the complete nested bodies. The injective layout for `count` maps MIR local 0 to Wasm local 0, return local 1 to slot 7 and locals 2 through 7 to slots 1 through 6. The unused scratch locals remain uninitialized. Wasm slot 8 holds the saved stack pointer.
 
-WABT supplies function signatures, names, globals, memory size, entry index and disassembly. AnTT checks the complete code section against the file and applies the call theorem at the actual Wasm function index. Bounded execution of the command and WasmEdge interpreter, JIT and AOT runs must agree for inputs 0, 2 and 7 and for the stack guard trap. Changing the comparison threshold, multiplier, decrement or initial accumulator preserves the sample exit for `count(2)`. Pairing either changed artifact with the original on the other side must break the proof. The test also changes a call target, an unused local type, a helper type term and an operator in the packed MIR alone.
+This diagnostic limits the projection to 32 functions with at most 4096 payload bytes each. The decoder accepts a scalar subset with direct calls, `Entry::Start`, no generic parameters and at most 16 nested body levels including the outermost body. Unsupported tags, malformed lengths and trailing bytes fail the lookup. We trust the selection and extraction of the packed items and the correspondence of this decoder to the compiler's [MIR format](../../../mir/src/packed.rt).
 
-This diagnostic limits the projection to 32 functions with at most 4096 payload bytes each. The decoder accepts a scalar subset with direct calls, `Entry::Start`, no generic parameters and at most 16 nested body levels including the outermost body. Unsupported tags, malformed lengths and trailing bytes fail the lookup. We trust the selection and extraction of the packed items, the correspondence of this decoder to the compiler's [MIR format](../../../mir/src/packed.rt), and the WABT metadata. The test does not issue a program certificate. Simulating the enclosing `main` and `_start`, and linking the whole file remain open.
+### Checking a complete scalar command
+
+[Unary.antt](src/Unary.antt) specifies a pure `u32 → u32` call with one 16-byte guest frame and a cost that can depend on the input. [Entry.antt](src/Entry.antt) relates the actual MIR thread at entry to the call and its continuation. The caller passes a literal, compares the returned word to a target, and selects one of two bytes. The rule takes the argument, target and both byte values as parameters. [Status.antt](src/Status.antt) checks the corresponding Wasm instructions from `_start` through the two possible exits.
+
+[Command.antt](src/Command.antt) composes three segments into a simulation. The program needs at least 32 bytes of guest stack because the two 16-byte frames are live together. The exit routine reuses the space after `main` returns.
+
+| Segment | Wasm model steps | MIR state reached |
+|---|---:|---|
+| Call `main`, reserve its frame and load the argument | 13 | Call the unary function with the return continuation installed |
+| Run the callee, compare its result, select the byte and return | Callee cost + 14 | Return the selected byte to the initial thread |
+| Call `finish` and either return from `_start` or terminate via `proc_exit` | At most 23 | Halt with that byte and an empty trace |
+
+For `count(n)` the bound is `34 * n + 79` steps. A zero result restores the stack pointer and returns normally. A nonzero byte reaches the host exit unchanged. For any fuel, a successful exit has a matching fair MIR execution under `RattleBehavior.Allows`. The bound proves progress even if no earlier fuel reaches an exit. A separate Wasm theorem shows that below 32 bytes the guard in `main` or its callee traps within 21 steps. No successful MIR exit is claimed for a trap.
+
+[File.antt](src/File.antt) checks a whole file using the same image, stack size and entry index as the simulation. WABT proposes the functions, names and disassembly. AnTT derives the function section from the parameter counts and result flags, checks the five-signature type section, the single `proc_exit` import, table, memory, globals and exports, and re-encodes all bodies and the name section. The proof assumes a validated module and faithful instantiation. The encoder currently covers this scalar layout only. General linking and loading remain open.
+
+Run `python3 -B tests/wasm/machine.py` from `rattle/` after building the Wasm compiler and AnTT. The test checks the file and command theorem for inputs 0, 2, 7 and 24, including wrapping arithmetic and a two-page memory. It checks the trap theorem with 0 and 16 bytes of stack. WasmEdge interpreter, JIT and AOT executions must agree with the model. The test pairs changed MIR with original Wasm and vice versa, and separately alters the memory size, exit routine and custom sections. Every change preserves the observed status for the sample input 2 and must break the expected proof. This test generates its own certificates. It leaves the public `verify-mir` and `recheck-mir` commands unchanged.
 
 ## Check Hello World
 
@@ -146,7 +162,8 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] Relate block and loop entry, a normal back-edge and a break through a conditional to the MIR loop continuation.
 - [x] Prove the [counted loop invariant](#counted-loops-and-a-complete-function-call) across both guards, the selected call, the decrement and the next visit. Connect initialization and the final return to a simulation of the complete `count` call.
 - [x] [Decode the compiler's packed MIR](#from-packed-mir-to-the-call-theorem) for `count` and its three callees. Check the bodies, local layout and function table used by the instruction rules.
-- [ ] Compose the `count` call with the caller, entry and exit paths and prove the observed command result.
+- [x] [Compose the `count` call with its caller, entry and exit paths](#checking-a-complete-scalar-command). Check the complete scalar module and prove the observed result.
+- [ ] Generalize the scalar caller beyond one literal argument, a comparison and two constant exits. Connect packed function decoding to the compiler's reference MIR semantics.
 - [ ] Relate MIR allocations, provenance and 64-bit pointers to Wasm32 linear memory. Prove the loader and link the general function list to the full binary.
 - [ ] Define how traps, resource refusals, divergence and scheduling relate to MIR. Restrict claims to supported programs until the serial scheduler can justify the required progress properties.
 

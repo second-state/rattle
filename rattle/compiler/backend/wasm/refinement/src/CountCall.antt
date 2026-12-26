@@ -8,7 +8,7 @@ from RattleDenotation.Denotation use
     Flow, aborting, and_then, check_result, finish_with, goes_on, normally, or_fault,
     returned_value, returning, run_body, run_function
 from RattleDenotation.Expressions use Locals, update
-from RattleDenotation.Operations use Invocation, call, for_frame, reserve
+from RattleDenotation.Operations use for_frame, reserve
 from RattleDenotation.Program use Program, enter
 from RattleLanguage.Syntax use
     Body, Function, Statement, Ty, assign, binary, block, constant, copy, exit, loop, ne, operand,
@@ -27,13 +27,15 @@ from RattleWasm.Count use
 from RattleWasm.Countdown use chain, countdown, visits
 from RattleWasm.Locals use
     Agrees, assign_local, continues, is_word, literal, load, local, other, word
-from RattleWasm.Machine use Frame, Image, Stack, Store, active, frame, run, sub32
+from RattleWasm.Machine use Frame, Image, Stack, active, frame, run, sub32
 from RattleWasm.Memory use Memory
 from RattleWasm.Module use
-    Code, add, call as invoke, const, defined, end_block, global_get, global_set, if_then,
-    local_get, local_set, local_tee, lt_u, return as ret_op, sub, unreachable
+    Code, add, allocate as allocate_frame, call as invoke, const, defined, global_set, local_get,
+    local_set, local_tee, return as ret_op, unreachable
 from RattleWasm.Scalar use value
 from RattleWasm.Simulation use Move, compose, schedule
+use RattleWasm.Unary
+pub from RattleWasm.Unary use invocation, store
 from native.Bool use leb, ltb
 from native.List use get_elem?, get_elem?-eq-get_or, length
 from std.Bool use cond, false, true
@@ -66,9 +68,6 @@ function ids = record {
   variables = variables;
   body = assign 2 (operand (constant unsigned 1)) ⨾ loop_body ids;
 }
-
-abbrev pub invocation : ℕ → ℕ → Invocation
-invocation id n = call (record { id = id; generic_args = [] }) [ value n ] (scalar unsigned)
 
 abbrev finish : Context → Flow → Computation
 finish c flow = or_fault (returned_value c unsigned flow)
@@ -166,30 +165,11 @@ end_call p base m ws h w awake k ks =
     let done = ap root same ∙ root-node (ret v) in rw done (schedule awake (moves (returns v k ks)))
 
 abbrev pub prologue : Code → Code
-prologue code =
-    global_get 0
-    ∷ global_get 1
-    ∷ sub
-    ∷ const 16
-    ∷ lt_u
-    ∷ if_then
-    ∷ unreachable
-    ∷ end_block
-    ∷ global_get 0
-    ∷ const 16
-    ∷ sub
-    ∷ local_tee 8
-    ∷ global_set 0
-    ∷ const 1
-    ∷ local_set 1
-    ∷ code
+prologue code = allocate_frame 8 (const 1 ∷ local_set 1 ∷ code)
 
 abbrev pub epilogue : Code
 epilogue =
     [ local_get 1, local_tee 7, local_get 8, const 16, add, global_set 0, ret_op, unreachable ]
-
-abbrev pub store : ℕ → ℕ → Stack → Memory → Store
-store top bottom globals memory = record { globals = top ∷ bottom ∷ globals; memory = memory }
 
 -- The guard skips its unreachable and matching end. The call instruction
 -- plus twelve executed prologue instructions and local.set take 14 steps.
@@ -228,22 +208,11 @@ budget : (n : ℕ) → visits 26 n ≡ 34 * n + 6
 budget zero = refl
 budget (suc n) = omega (budget n)
 
--- A synchronization point at a real call instruction, including the
--- continuation and the caller's full operand stack. No iteration limit.
+abbrev pub cost : ℕ → ℕ
+cost n = 34 * n + 29
+
 abbrev pub Call : Image → ℕ → Program → ℕ → Type 0
-Call image index p id =
-    (n : ℕ)
-    → n < 4294967296
-    → (w : World) → is_asleep w 0 ≡ false
-    → (k : Caller) (ks : List Caller) (top bottom : ℕ) → bottom + 16 ≤ top
-    → top < 4294967296
-    → (globals : Stack) (memory : Memory) (f : Frame) (back : List Frame)
-    → (v : ℕ) × (v < 4294967296)
-      × Move p (running [ calling (invocation id n) k ks ] w) (running [ resumed (value v) k ks ] w)
-      × (run image (34 * n + 29) (
-            active (store top bottom globals memory)
-              (record f { code = invoke index ∷ f.code; stack = n ∷ f.stack }) back)
-          ≡ active (store top bottom globals memory) (record f { stack = v ∷ f.stack }) back)
+Call = Unary.Call cost
 
 abbrev pub Refines : Image → ℕ → Type 0
 Refines image index =
