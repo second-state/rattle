@@ -52,7 +52,7 @@ same [] _ _ h = absurd omega
 same (_ ∷ _) zero _ _ = refl
 same (_ ∷ rest) (suc i) x h = same rest i x omega
 
-other : (ws : Stack) (i j x : ℕ) → j ≢ i → get_elem? (set ws i x) j ≡ get_elem? ws j
+pub other : (ws : Stack) (i j x : ℕ) → j ≢ i → get_elem? (set ws i x) j ≡ get_elem? ws j
 other [] _ _ _ _ = refl
 other (_ ∷ _) zero zero _ h = absurd (h refl)
 other (_ ∷ _) zero (suc _) _ _ = refl

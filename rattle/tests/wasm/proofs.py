@@ -28,7 +28,7 @@ def check_write():
     reject_change("whole", "Module", "word 27, eq, retry", "word 27, eq, fail", "interrupted")
 
 
-def reject_change(theory, module, before, after, lemma):
+def reject_change(theory, module, before, after, lemma, *, diagnostic="TypeMismatch"):
     with tempfile.TemporaryDirectory() as work:
         if theory == "machine":
             (Path(work) / "antt-project.json").write_text(json.dumps(rebased(THEORY)))
@@ -43,7 +43,7 @@ def reject_change(theory, module, before, after, lemma):
         wasm.write_text(body.replace(before, after))
         result = subprocess.run([ANTT, "check", "--no-cache", source], capture_output=True, text=True)
         log = result.stdout + result.stderr
-        if result.returncode != 1 or f"TypeMismatch: in `{lemma}`" not in log:
+        if result.returncode != 1 or f"{diagnostic}: in `{lemma}`" not in log:
             sys.exit(f"expected a failed proof of {lemma}\n{log}")
         print(f"AnTT rejected the changed {theory} model at {lemma}.")
 
@@ -59,6 +59,8 @@ def main():
     reject_change("machine", "Call", "run image 6", "run image 5", "refine")
     reject_change("machine", "Machine", "jump store f callers 0", "jump store f callers 1", "close")
     reject_change("machine", "Loop", "stop ≡ br 2", "stop ≡ br 1", "control")
+    reject_change("machine", "CountCall", "run image (34 * n + 29)", "run image (34 * n + 28)",
+                  "refine", diagnostic="RewriteNoOccurrence")
     reject_change("machine", "Simulation", "m ≡ last 0", "m ≡ last 1", "completed")
     check_write()
     with tempfile.TemporaryDirectory() as work:

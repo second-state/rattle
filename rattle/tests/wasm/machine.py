@@ -36,11 +36,13 @@ fn main() -> u8 {
 
 # WABT supplies the test inputs. Bind the re-encoded bodies to the actual
 # code section, including the local declarations and all function indices.
-PRELUDE = """from RattleLanguage.Syntax use
+PRELUDE = """from RattleDenotation.Program use Program
+from RattleLanguage.Syntax use
     Ty, add as plus, constant, copy, lt as less_than, mul as times, ne as not_equal, sub as minus,
     u32, wrapping
 from RattleWasm.Call use RefinesCall, refine
 from RattleWasm.CallSite use RefinesSite, direct_call, from_local, immediate
+from RattleWasm.CountCall use Call, example, linked, refine as refine_count
 from RattleWasm.Execution use normal, outcome, proc_exit, trap
 from RattleWasm.Guard use AtGuard, at, at_guard
 from RattleWasm.Join use Arm, Implements, RefinesIf, join
@@ -197,6 +199,15 @@ loop_control : Control program (at program {count} {loop - 2}) (at program {coun
 loop_control = control program (at program {count} {loop - 2}) (at program {count} {loop})
     (at program {count} {loop + 27}) (right outer_arm) (rest outer_arm)
     (at program {count} {loop + 33}) refl refl refl refl refl
+
+count_call : (p : Program) → Call program {count} (example p) 0
+count_call = linked program {count} (refine_count program (record {{
+  id = {count}; pc = {loop};
+  start = at program {count} {loop - 2}; edge = at program {count} {loop + 27};
+  stop = right outer_arm; jump = rest outer_arm; rest = at program {count} {loop + 33};
+  plus = increase.code; times = triple.code; minus = take 5 (at program {count} {loop + 22});
+  guard = outer_guard; control = loop_control; join = inner_join; decrement = site_sub;
+}}) refl refl)
 """
     return text
 
@@ -214,9 +225,9 @@ def exercise(folder, x, stack, expected):
     print(f"Ordinary codegen, AnTT and WasmEdge agree for count({x}), stack {stack}, exit {expected}.")
 
 
-def reject_changed_site(before, after, lemma):
-    # Neither edit changes count(2). Re-encode the modified module and require
-    # rejection at the universal site proof, even though its execution matches.
+def reject_changed_site(before, after, lemma, *dependent):
+    # All edits preserve the sample exit. Require the precise proof failure
+    # and check its dependents, through the whole-function theorem.
     with tempfile.TemporaryDirectory() as work:
         folder = Path(work)
         source, module = folder / "loops.rt", folder / "loops.wasm"
@@ -228,22 +239,25 @@ def reject_changed_site(before, after, lemma):
         result = subprocess.run([ANTT, "report", "--no-cache", theory], stdout=subprocess.PIPE)
         report = json.loads(result.stdout)
         proof = next(m for m in report["modules"] if m["name"] == "WasmCertificate")
-        # The join must depend on both proofs. All other declarations, including
-        # the byte equality and the bounded execution, must still check.
+        # All other declarations, including the byte equality and the bounded
+        # execution, must still check.
         failures = {d["name"]: (d["status"], [e["kind"] for e in d["errors"]],
                                 d["depends_on_unadmitted"])
                     for d in proof["declaration_reports"] if d["status"] in ("rejected", "skipped")}
-        expected = {lemma: ("rejected", ["TypeMismatch"], []),
-                    "inner_join": ("skipped", ["DependsOnUnadmitted"], [lemma])}
+        expected = {lemma: ("rejected", ["TypeMismatch"], [])}
+        for parent, child in zip((lemma, *dependent), dependent):
+            expected[child] = ("skipped", ["DependsOnUnadmitted"], [parent])
         if (result.returncode != 1 or report["verdict"] != "rejected:user"
-                or report["sums"]["not_admitted"] != 2 or failures != expected):
-            raise SystemExit(f"expected a failed proof of {lemma} and a skipped join, got {failures}")
+                or report["sums"]["not_admitted"] != len(expected) or failures != expected):
+            raise SystemExit(f"expected {expected}, got {failures}")
         print(f"AnTT rejected {after} at {lemma} despite the matching sample exit.")
 
 
 if __name__ == "__main__":
-    for case in [(7, 32, 42), (2, 32, 0), (7, 16, 134)]:
+    for case in [(7, 32, 42), (2, 32, 0), (0, 32, 0), (7, 16, 134)]:
         with tempfile.TemporaryDirectory() as work:
             exercise(Path(work), *case)
-    reject_changed_site("x < 3", "x < 4", "inner_guard")
-    reject_changed_site("wrapping_mul(3)", "wrapping_mul(4)", "site_mul")
+    reject_changed_site("x < 3", "x < 4", "inner_guard", "inner_join", "count_call")
+    reject_changed_site("wrapping_mul(3)", "wrapping_mul(4)", "site_mul", "inner_join", "count_call")
+    reject_changed_site("wrapping_sub(1)", "wrapping_sub(2)", "site_sub", "count_call")
+    reject_changed_site("total = 1u32", "total = 2u32", "count_call")

@@ -14,7 +14,8 @@ THEORY = ROOT / "compiler/backend/wasm/refinement"
 MACHINE = {"RattleWasm.Module", "RattleWasm.Memory", "RattleWasm.Machine"}
 SCALAR = MACHINE | {"RattleWasm.Scalar", "RattleWasm.Locals", "RattleWasm.Guard", "RattleWasm.Join",
                     "RattleWasm.Leaf", "RattleWasm.Call", "RattleWasm.CallSite", "RattleWasm.Loop",
-                    "RattleWasm.Simulation"}
+                    "RattleWasm.Simulation", "RattleWasm.Countdown", "RattleWasm.Count",
+                    "RattleWasm.CountCall"}
 REFINEMENT = MACHINE | {"RattleWasm", "RattleWasm.Mir", "RattleWasm.Execution",
                         "RattleWasm.Simulation", "RattleWasm.Termination"}
 WRITE = {"RattleWasmWrite", "RattleLinux.SystemCalls"}

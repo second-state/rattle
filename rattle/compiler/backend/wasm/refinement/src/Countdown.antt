@@ -1,0 +1,188 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A counted loop. The induction parameter must be the value read by the
+-- guard, and completing the body must decrease it by exactly one.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from RattleDenotation.Context use Context
+from RattleDenotation.Denotation use Flow, and_then, run_body
+from RattleDenotation.Expressions use Locals, update
+from RattleDenotation.Program use Program
+from RattleLanguage.Syntax use
+    Body, Statement, Ty, assign, binary, block, constant, copy, exit, loop, ne, skip, u32, ◌⨾◌
+from RattleLanguage.Value use bool
+from RattleMachine.Machine use State as Mir, is_asleep, running
+from RattleMachine.Thread use Caller, Computation, at_node
+from RattleMachine.World use World
+from RattleTrees.Proofs.Tree use bind_assoc
+from RattleTrees.Tree use root, ◌>>=◌
+from RattleWasm.CallSite use thread
+from RattleWasm.Guard use AtGuard, at, enter
+from RattleWasm.Locals use Agrees, bit, different, direct
+from RattleWasm.Loop use Control, arm, head, header, next
+from RattleWasm.Machine use Frame, Image, Stack, State, Store, active, run, run_after
+from RattleWasm.Module use Code
+from RattleWasm.Scalar use value
+from RattleWasm.Simulation use Move, compose
+from native.Bool use eqb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev pub Invariant : Type 1
+Invariant = ℕ → Locals → Stack → Type 0
+
+-- A zero-trip loop can perform no MIR scheduling steps. Keep the ability
+-- to extend an incoming Move without admitting arbitrary scheduler pauses.
+abbrev pub Extends : Program → Mir → Mir → Type 0
+Extends p a b = (before : Mir) → Move p before a → Move p before b
+
+pub record Site (image : Image) : Type 0 where
+  pub id : ℕ
+  pub pc : ℕ
+  pub start : Code
+  pub inside : Code
+  pub edge : Code
+  pub stop : Code
+  pub jump : Code
+  pub rest : Code
+  pub src : ℕ
+  pub flag : ℕ
+  pub guard : AtGuard image id pc src flag 0 ne different inside stop jump
+  pub control : Control image start (at image id pc) edge stop jump rest
+
+abbrev pub test : {image : Image} → Site image → Body → Body
+test site body =
+    assign site.flag (binary ne (Ty.int u32) (copy site.src) (constant (Ty.int u32) 0))
+    ⨾ Statement.cond (copy site.flag) body (exit 1 ⨾ skip)
+    ⨾ skip
+
+-- The body proof is independent of the loop continuation and enclosing
+-- labels. The invariant also has to survive the final false comparison.
+pub record Rule (p : Program) (image : Image) (site : Site image) (c : Context) (types : List Ty)
+    (body : Body) (cost : ℕ) (inv : Invariant) : Type 0 where
+  pub typed : get_elem? types site.flag ≡ some Ty.bool
+  pub ready : (n : ℕ) (m : Locals) (ws : Stack)
+      → inv n m ws
+      → Agrees direct m ws
+        × (m site.src ≡ some (value n))
+        × (n < 4294967296)
+        × (site.flag < length ws)
+  pub marked : (n : ℕ) (m : Locals) (ws : Stack) (b : Bool)
+      → inv n m ws
+      → Agrees direct (update m site.flag (bool b)) (set ws site.flag (bit b))
+      → inv n (update m site.flag (bool b)) (set ws site.flag (bit b))
+  pub advance : (n : ℕ) (m : Locals) (ws : Stack)
+      → inv (suc n) m ws
+      → (w : World) → is_asleep w 0 ≡ false
+      → (done : Flow → Computation) (ks : List Caller) (s : Store) (f : Frame) (back : List Frame)
+      → (out : Locals) × (result : Stack) × inv n out result
+        × Move p
+            (running [ thread done c types body m ks ] w)
+            (running [ thread done c types skip out ks ] w)
+        × (run image cost (active s (record f { code = site.inside; locals = ws }) back)
+            ≡ active s (record f { code = site.edge; locals = result }) back)
+
+-- Five steps at each test. A taken arm has three back-edge instructions,
+-- the untaken one just has its break. The initial block and loop cost two.
+abbrev pub visits : ℕ → ℕ → ℕ
+visits _ zero = 6
+visits cost (suc n) = 5 + (cost + (3 + visits cost n))
+
+pub chain : (image : Image) (a b : ℕ) (start : State) {middle end : State}
+    → run image a start ≡ middle
+    → run image b middle ≡ end
+    → run image (a + b) start ≡ end
+chain image a b start first rest = run_after image a b start ∙ ap (run image b) first ∙ rest
+
+mod _ (p : Program) (image : Image) (site : Site image) (c : Context) (types : List Ty)
+    (body : Body) (cost : ℕ) (inv : Invariant) (rule : Rule p image site c types body cost inv)
+    (w : World) (awake : is_asleep w 0 ≡ false) (done : Flow → Computation) (tail : Body)
+    (ks : List Caller) (s : Store) (f : Frame) (back : List Frame) where
+  abbrev turn : Body
+  turn = test site body
+
+  abbrev branch : Flow → Computation
+  branch = arm c types turn tail done
+
+  abbrev top : Stack → Frame
+  top ws = header (record f { locals = ws }) (at image site.id site.pc) site.rest
+
+  choose : (n : ℕ) (m : Locals) (ws : Stack)
+      → inv n m ws
+      → (b : Bool) → different n 0 ≡ b
+      → let out = update m site.flag (bool b) in
+        let slots = set ws site.flag (bit b) in
+        inv n out slots
+        × (head c types turn tail done m ks
+            ≡ thread branch c types (cond b body (exit 1 ⨾ skip)) out ks)
+        × (run image 5 (active s (top ws) back)
+            ≡ active s (enter (top slots) (cond b site.inside site.stop) site.jump) back)
+  choose n m ws holds b same =
+      let ok = rule.ready n m ws holds in
+      let g = site.guard c types m ws n ok.0 ok.1 ok.2 rule.typed ok.3 in
+      let k = next c types turn tail done in
+      let selected = cond b body (exit 1 ⨾ skip) in
+      let out = update m site.flag (bool b) in
+      let source = rw same at (g.1 body (exit 1 ⨾ skip) skip) in
+      (rule.marked n m ws b holds (rw same at g.0),
+        ap (λ tree. at_node (root (tree >>= k)) ks) source
+          ∙ ap (λ tree. at_node (root tree) ks)
+              (bind_assoc (run_body c types selected out) (and_then (run_body c types skip)) k),
+        rw same at (g.2 s (top ws) back))
+
+  visit : (n : ℕ) (m : Locals) (ws : Stack)
+      → inv n m ws
+      → (out : Locals) × (result : Stack) × inv 0 out result
+        × Extends p
+            (running [ head c types turn tail done m ks ] w)
+            (running [ thread done c types tail out ks ] w)
+        × (run image (visits cost n) (active s (top ws) back)
+            ≡ active s (record f { code = site.rest; locals = result }) back)
+  visit zero m ws holds =
+      let g = choose 0 m ws holds false refl in
+      let out = update m site.flag (bool false) in
+      let slots = set ws site.flag 0 in
+      let leave =
+        site.control.breaks c types turn tail done out ks s (record f { locals = slots }) back in
+      (out, slots, g.0, rw (g.1, leave.0) λ _ prior. prior,
+        chain image 5 1 (active s (top ws) back) g.2 leave.1)
+  visit (suc n) m ws holds =
+      let nz : eqb (suc n) 0 ≡ false = grind_qf in
+      let g = choose (suc n) m ws holds true (rw nz refl) in
+      let out = update m site.flag (bool true) in
+      let slots = set ws site.flag 1 in
+      let middle =
+        rule.advance n out slots g.0 w awake branch ks s (enter (top slots) site.edge site.jump)
+          back in
+      let more =
+        site.control.continues p w awake c types turn tail done middle.0 ks s
+          (record f { locals = middle.1 }) back in
+      let last = visit n middle.0 middle.1 middle.2 in
+      let remaining = visits cost n in
+      (last.0, last.1, last.2,
+        rw g.1 λ before prior. last.3 before (compose prior (compose middle.3 more.0)),
+        chain image 5 (cost + (3 + remaining)) (active s (top ws) back) g.2 (
+          chain image cost (3 + remaining) (active s (enter (top slots) site.inside site.jump) back)
+            middle.4
+            (chain image 3 remaining (active s (enter (top middle.1) site.edge site.jump) back)
+              more.1 last.4)))
+
+  pub countdown : (n : ℕ) (m : Locals) (ws : Stack)
+      → inv n m ws
+      → (out : Locals) × (result : Stack) × inv 0 out result
+        × Extends p
+            (running [ thread done c types (block (loop turn ⨾ skip) ⨾ tail) m ks ] w)
+            (running [ thread done c types tail out ks ] w)
+        × (run image
+              (2 + visits cost n)
+              (active s (record f { code = site.start; locals = ws }) back)
+            ≡ active s (record f { code = site.rest; locals = result }) back)
+  countdown n m ws holds =
+      let start =
+        site.control.opens c types turn tail done m ks s (record f { locals = ws }) back in
+      let last = visit n m ws holds in
+      (last.0, last.1, last.2, rw start.0 last.3,
+        chain image 2 (visits cost n) (active s (record f { code = site.start; locals = ws }) back)
+          start.1 last.4)

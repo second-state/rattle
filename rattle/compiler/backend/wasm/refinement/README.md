@@ -41,9 +41,17 @@ The following rules apply to any matching instruction sequence and MIR fragment.
 | [Conditional with a call in each arm](src/Join.antt) | 16 | Combine the guard, selected call site and closing delimiter. Both paths restore the enclosing stack and labels and resume the same MIR continuation with the selected result. |
 | [Loop control](src/Loop.antt) | 2 to enter, 3 to repeat, 1 to break | Unfold the MIR loop once. On normal completion, crossing `else`, branching to depth 0 and reopening the loop match the silent scheduling step of `iterate`. In the other arm, `br 2` crosses the Wasm conditional, loop and block for a MIR `exit 1`. |
 
-The [machine test](../../../../tests/wasm/machine.py) compiles `loops::count` with ordinary codegen. WABT supplies function signatures, names, globals, memory size, entry index and disassembly. AnTT checks the complete code section against the file, instantiates both guards, all three calls, the inner join and the loop control rules at their actual instruction positions, and evaluates the program. WasmEdge interpreter, JIT and AOT executions must agree on two returns and the stack guard trap. Changing the comparison threshold or multiplier preserves the sample exit for `count(2)` but breaks the corresponding proof.
+### Counted loops and a complete function call
 
-These are local results for matching MIR templates. Calls require the corresponding MIR function lookup, well-typed arguments and an awake single thread. The test supplies the templates independently of the compiler's MIR. It leaves extraction from the actual MIR, a loop invariant connecting successive visits and whole-file linkage open. It cannot issue a program certificate.
+[Countdown.antt](src/Countdown.antt) proves a loop rule by induction on the `u32` local read by a nonzero guard. Supply an invariant, show that the guard's boolean assignment preserves it and prove that the body reestablishes it with the counter decreased by one. The body has a fixed step count and must make MIR scheduling progress. The zero case exits after the guard and break. It extends an incoming MIR move without adding an artificial pause.
+
+[Count.antt](src/Count.antt) applies the rule to `loops::count`. Its invariant tracks the counter, the accumulator, their agreement with Wasm locals and the saved stack pointer. Both arms preserve the counter. The positive guard makes wrapping subtraction by one an exact predecessor. Each iteration takes 34 Wasm model steps, comprising 5 for the outer test, 16 for the conditional and its selected helper, 10 for the decrement and 3 for the back-edge.
+
+[CountCall.antt](src/CountCall.antt) starts at the caller's `call` instruction. For every `u32` input `n`, the model returns to the caller in `34 * n + 29` steps. The fixed cost covers 14 steps through initialization, 2 to open the block and loop, 6 for the last test and break, and 7 for the epilogue. A matching MIR `Move` resumes the caller with the same value. The Wasm caller recovers its operand stack with that value on top, and the original globals and memory are restored. The theorem requires one awake MIR thread and at least 16 bytes of guest stack at the call.
+
+The [machine test](../../../../tests/wasm/machine.py) compiles the program with ordinary codegen. WABT supplies function signatures, names, globals, memory size, entry index and disassembly. AnTT checks the complete code section against the file and applies the call theorem at the actual function index. Separately, bounded evaluation of the command and WasmEdge interpreter, JIT and AOT executions must agree for inputs 0, 2 and 7 and for the stack guard trap. Changing the comparison threshold, multiplier, decrement or initial accumulator preserves the sample exit for `count(2)` but breaks the proof.
+
+The test reifies a four-function MIR table for `count` and its helpers independently of the compiler's MIR. AnTT discharges all four lookups in this table. Checking the compiler's actual MIR, simulating the enclosing `main` and `_start`, and linking the whole file remain open. This test cannot issue a program certificate.
 
 ## Check Hello World
 
@@ -130,8 +138,9 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] Prove wrapping arithmetic and instantiate the rules on ordinary compiled helpers.
 - [x] Relate scalar assignments and unsigned comparisons to stack and local operations. Compose a guard with two direct arithmetic call sites through their join.
 - [x] Relate block and loop entry, a normal back-edge and a break through a conditional to the MIR loop continuation.
-- [ ] Prove the loop invariant across both guards, the selected call, the decrement and the next visit. Connect initialization and the final return to a whole-function simulation.
+- [x] Prove the [counted loop invariant](#counted-loops-and-a-complete-function-call) across both guards, the selected call, the decrement and the next visit. Connect initialization and the final return to a simulation of the complete `count` call.
 - [ ] Check the actual MIR against the reified bodies, local layout and function table used by the instruction rules.
+- [ ] Compose the `count` call with the caller, entry and exit paths and prove the observed command result.
 - [ ] Relate MIR allocations, provenance and 64-bit pointers to Wasm32 linear memory. Prove the loader and link the general function list to the full binary.
 - [ ] Define how traps, resource refusals, divergence and scheduling relate to MIR. Restrict claims to supported programs until the serial scheduler can justify the required progress properties.
 

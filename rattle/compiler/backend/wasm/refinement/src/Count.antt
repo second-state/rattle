@@ -1,0 +1,266 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Application of the counted loop rule to the nested conditional in
+-- loops::count. The caller supplies code positions and MIR function lookups.
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌
+from RattleDenotation.Expressions use Locals, update
+from RattleDenotation.Program use Program
+from RattleLanguage.Operators use binary_value
+from RattleLanguage.Syntax use
+    Body, Statement, Ty, add, assign, binary, constant, copy, lt, mul, ne, skip, sub, u32, wrapping,
+    ◌⨾◌
+from RattleLanguage.Types use Environment
+from RattleLanguage.Value use bool
+from RattleWasm.CallSite use RefinesSite, body, changed, context, saved
+from RattleWasm.Countdown use Rule, Site
+from RattleWasm.Guard use AtGuard, at
+from RattleWasm.Join use Arm, Ready, RefinesIf
+from RattleWasm.Leaf use function
+from RattleWasm.Locals use Agrees, bit, different, direct, literal, other
+from RattleWasm.Loop use Control
+from RattleWasm.Machine use Image, Stack, run, sub32
+from RattleWasm.Module use Code
+from RattleWasm.Scalar use subtraction, value
+from RattleWasm.Simulation use compose
+from native.Bool use ltb
+from native.List use get_elem?, length, length-set, set
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev unsigned : Ty
+unsigned = Ty.int u32
+
+abbrev pub types : List Ty
+types = [ unsigned, unsigned, Ty.bool, Ty.bool, unsigned, unsigned, unsigned, unsigned ]
+
+abbrev pub increase : Code → Arm
+increase code = record {
+  how = add wrapping;
+  tmp = 4;
+  dst = 1;
+  left = copy 1;
+  right = copy 0;
+  code = code;
+}
+
+abbrev pub triple : Code → Arm
+triple code = record {
+  how = mul wrapping;
+  tmp = 5;
+  dst = 1;
+  left = copy 1;
+  right = constant unsigned 3;
+  code = code;
+}
+
+-- The two code suffixes must meet exactly. In particular there can be no
+-- unchecked instruction between the join and the subtraction or back-edge.
+pub record CodeSites (image : Image) : Type 0 where
+  pub id : ℕ
+  pub pc : ℕ
+  pub start : Code
+  pub edge : Code
+  pub stop : Code
+  pub jump : Code
+  pub rest : Code
+  pub plus : Code
+  pub times : Code
+  pub minus : Code
+  pub guard : AtGuard image id pc 0 2 0 ne different (at image id (pc + 5)) stop jump
+  pub control : Control image start (at image id pc) edge stop jump rest
+  pub join : RefinesIf image id (pc + 5) 0 3 3 lt ltb (increase plus) (triple times) (minus ++ edge)
+  pub decrement : RefinesSite (sub wrapping) image direct 6 0 (copy 0) (constant unsigned 1) minus
+
+abbrev pub outer : {image : Image} → CodeSites image → Site image
+outer {image} sites = record {
+  id = sites.id;
+  pc = sites.pc;
+  start = sites.start;
+  inside = at image sites.id (sites.pc + 5);
+  edge = sites.edge;
+  stop = sites.stop;
+  jump = sites.jump;
+  rest = sites.rest;
+  src = 0;
+  flag = 2;
+  guard = sites.guard;
+  control = sites.control;
+}
+
+pub record Names : Type 0 where
+  pub plus : ℕ
+  pub times : ℕ
+  pub minus : ℕ
+
+pub record Helpers (p : Program) : Type 0 where
+  pub names : Names
+  pub addition : p.functions names.plus ≡ some (function (add wrapping) unsigned)
+  pub multiplication : p.functions names.times ≡ some (function (mul wrapping) unsigned)
+  pub subtraction : p.functions names.minus ≡ some (function (sub wrapping) unsigned)
+
+abbrev decrement : ℕ → Body
+decrement id = body id 6 0 (copy 0) (constant unsigned 1) skip
+
+abbrev pub inside : Names → Body
+inside ids =
+    assign 3 (binary lt unsigned (copy 0) (constant unsigned 3))
+    ⨾ Statement.cond (copy 3) (body ids.plus 4 1 (copy 1) (copy 0) skip)
+        (body ids.times 5 1 (copy 1) (constant unsigned 3) skip)
+    ⨾ decrement ids.minus
+
+pub record Holds (base n : ℕ) (m : Locals) (ws : Stack) : Type 0 where
+  pub agrees : Agrees direct m ws
+  pub small : n < 4294967296
+  pub counter : m 0 ≡ some (value n)
+  pub total : ℕ
+  pub fits : total < 4294967296
+  pub accumulator : m 1 ≡ some (value total)
+  pub room : 7 < length ws
+  pub frame : get_elem? ws 8 ≡ some base
+
+marked : {base : ℕ} (n : ℕ) (m : Locals) (ws : Stack) (b : Bool)
+    → Holds base n m ws
+    → Agrees direct (update m 2 (bool b)) (set ws 2 (bit b))
+    → Holds base n (update m 2 (bool b)) (set ws 2 (bit b))
+marked n m ws b h agree = record {
+  agrees = agree;
+  small = h.small;
+  counter = h.counter;
+  total = h.total;
+  fits = h.fits;
+  accumulator = h.accumulator;
+  frame = other ws 2 8 (bit b) (λ e. absurd (omega only e)) ∙ h.frame;
+  room = rw (length-set ws 2 (bit b)) h.room;
+}
+
+ready :
+    {base : ℕ} (p : Program) (env : Environment) (helpers : Helpers p) (plus times : Code) (n : ℕ)
+    (m : Locals) (ws : Stack)
+    → Holds base n m ws
+    → (b : Bool)
+    → Ready p env types
+        (update m 3 (bool b))
+        (set ws 3 (bit b))
+        (cond b (increase plus) (triple times))
+        (cond b helpers.names.plus helpers.names.times)
+ready p env helpers _ _ n m ws h true = record {
+  lookup = helpers.addition;
+  a = h.total;
+  b = n;
+  first = h.accumulator;
+  second = h.counter;
+  small_a = h.fits;
+  small_b = h.small;
+  tmp_type = refl;
+  dst_type = refl;
+  tmp_room = omega (length-set ws 3 1, h.room);
+  dst_room = omega (length-set ws 3 1, h.room);
+}
+ready p env helpers _ _ n m ws h false = record {
+  lookup = helpers.multiplication;
+  a = h.total;
+  b = 3;
+  first = h.accumulator;
+  second = (literal (context p env) (update m 3 (bool false)) (set ws 3 0) 3 omega).reads;
+  small_a = h.fits;
+  small_b = omega;
+  tmp_type = refl;
+  dst_type = refl;
+  tmp_room = omega (length-set ws 3 0, h.room);
+  dst_room = omega (length-set ws 3 0, h.room);
+}
+
+size : (ws : Stack) (i j x : ℕ) → length (saved direct ws i j x) ≡ length ws
+size ws i j x = length-set (set ws i x) j x ∙ length-set ws i x
+
+saved_frame :
+    (ws : Stack) (i j x : ℕ) → i < 8 → j < 8 → get_elem? (saved direct ws i j x) 8 ≡ get_elem? ws 8
+saved_frame ws i j x a b =
+    other (set ws i x) j 8 x (λ e. absurd omega) ∙ other ws i 8 x λ e. absurd omega
+
+-- Either arm can change the total. Neither may clobber the counter.
+updated : {base : ℕ} (plus times : Code) (n : ℕ) (m : Locals) (ws : Stack)
+    → Holds base n m ws
+    → (b : Bool) (x : ℕ) → x < 4294967296
+    → let selected = cond b (increase plus) (triple times) in
+      let out = changed (update m 3 (bool b)) selected.tmp selected.dst x in
+      let slots = saved direct (set ws 3 (bit b)) selected.tmp selected.dst x in
+      Agrees direct out slots → Holds base n out slots
+updated _ _ n m ws h true x fits agree = record {
+  agrees = agree;
+  small = h.small;
+  counter = h.counter;
+  total = x;
+  fits = fits;
+  accumulator = refl;
+  frame =
+      saved_frame (set ws 3 1) 4 1 x omega omega
+      ∙ other ws 3 8 1 (λ e. absurd (omega only e))
+      ∙ h.frame;
+  room = rw (size (set ws 3 1) 4 1 x, length-set ws 3 1) h.room;
+}
+updated _ _ n m ws h false x fits agree = record {
+  agrees = agree;
+  small = h.small;
+  counter = h.counter;
+  total = x;
+  fits = fits;
+  accumulator = refl;
+  frame =
+      saved_frame (set ws 3 0) 5 1 x omega omega
+      ∙ other ws 3 8 0 (λ e. absurd (omega only e))
+      ∙ h.frame;
+  room = rw (size (set ws 3 0) 5 1 x, length-set ws 3 0) h.room;
+}
+
+-- The positive guard rules out underflow. The helper's result is a
+-- mathematical predecessor even though the operation is wrapping.
+predecessor : (n x : ℕ)
+    → suc n < 4294967296
+    → binary_value (sub wrapping) (value (suc n)) (value 1) ≡ some (value x)
+    → x ≡ n
+predecessor n x small result =
+    let standard = (subtraction (suc n) 1 small omega).1 in
+    let same : x ≡ sub32 (suc n) 1 = grind only (sym result ∙ standard) in omega
+
+pub rule :
+    (image : Image) (sites : CodeSites image) (p : Program) (env : Environment)
+    (helpers : Helpers p) (base : ℕ)
+    → Rule p image (outer sites) (context p env) types (inside helpers.names) 26 (Holds base)
+rule image sites p env helpers base = record {
+  typed = refl;
+  ready = λ _ _ _ h. (h.agrees, h.counter, h.small, omega h.room);
+  marked = marked;
+  advance = λ n m ws h w awake done ks s f back.
+      let b = ltb (suc n) 3 in
+      let selected = cond b (increase sites.plus) (triple sites.times) in
+      let args = ready p env helpers sites.plus sites.times (suc n) m ws h b in
+      let first =
+        sites.join p env types m ws (suc n) helpers.names.plus helpers.names.times h.agrees
+          h.counter h.small refl (omega h.room) args w awake done (decrement helpers.names.minus) ks
+          s f back in
+      let mid = changed (update m 3 (bool b)) selected.tmp selected.dst first.0 in
+      let slots = saved direct (set ws 3 (bit b)) selected.tmp selected.dst first.0 in
+      let ok = updated sites.plus sites.times (suc n) m ws h b first.0 first.1 first.3.0 in
+      let one = literal (context p env) mid slots 1 omega in
+      let last =
+        sites.decrement p helpers.names.minus helpers.subtraction env types mid slots (suc n) 1
+          ok.agrees ok.counter one.reads ok.small one.bound refl refl (omega ok.room)
+          (omega ok.room) w awake done skip ks s (record f { code = sites.edge }) back in
+      let smaller = predecessor n last.0 ok.small last.2 in
+      let out = changed mid 6 0 last.0 in
+      let result = saved direct slots 6 0 last.0 in
+      let holds : Holds base n out result = record {
+        agrees = last.3;
+        small = omega ok.small;
+        counter = ap (λ x. some (value x)) smaller;
+        total = ok.total;
+        fits = ok.fits;
+        accumulator = ok.accumulator;
+        frame = saved_frame slots 6 0 last.0 omega omega ∙ ok.frame;
+        room = rw (size slots 6 0 last.0) ok.room;
+      } in
+      (out, result, holds, compose first.3.1 last.4, ap (run image 10) first.3.2 ∙ last.5);
+}

@@ -1,0 +1,306 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A complete function call. The candidate must include the compiler's
+-- stack guard, frame allocation, initial assignment and return sequence.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from RattleDenotation.Context use Context, have_types
+from RattleDenotation.Denotation use
+    Flow, aborting, and_then, check_result, finish_with, goes_on, normally, or_fault,
+    returned_value, returning, run_body, run_function
+from RattleDenotation.Expressions use Locals, update
+from RattleDenotation.Operations use Invocation, call, for_frame, reserve
+from RattleDenotation.Program use Program, enter
+from RattleLanguage.Syntax use
+    Body, Function, Statement, Ty, add as plus, assign, binary, block, constant, copy, exit, loop,
+    mul as times, ne, operand, return, skip, sub as minus, type_overflow, u32, wrapping, ◌⨾◌
+from RattleLanguage.Types use scalar
+from RattleMachine.Machine use is_asleep, moves, running
+from RattleMachine.Thread use Caller, Computation, ThreadStep, at_node, calls, reserves, returns
+from RattleMachine.World use World
+from RattleTrees.Node use op, ret
+from RattleTrees.Proofs.Tree use pure-bind, root-node
+from RattleTrees.Tree use node, root, ◌>>=◌
+from RattleWasm.Call use calling, resumed
+from RattleWasm.CallSite use context, thread
+from RattleWasm.Count use CodeSites, Helpers, Holds, Names, inside, outer, rule, types
+from RattleWasm.Countdown use chain, countdown, visits
+from RattleWasm.Leaf use function as helper
+from RattleWasm.Locals use
+    Agrees, assign_local, continues, direct, is_word, literal, load, local, other, word
+from RattleWasm.Machine use Frame, Image, Stack, Store, active, frame, run, sub32
+from RattleWasm.Memory use Memory
+from RattleWasm.Module use
+    Code, add, call as invoke, const, defined, end_block, global_get, global_set, if_then,
+    local_get, local_set, local_tee, lt_u, return as ret_op, sub, unreachable
+from RattleWasm.Scalar use value
+from RattleWasm.Simulation use Move, compose, schedule
+from native.Bool use leb, ltb
+from native.List use get_elem?, get_elem?-eq-get_or, length
+from std.Bool use cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Option use some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+abbrev unsigned : Ty
+unsigned = Ty.int u32
+
+abbrev tail : Body
+tail = assign 7 (operand (copy 1)) ⨾ return (copy 7) ⨾ skip
+
+abbrev loop_body : Names → Body
+loop_body ids =
+    block (
+      loop (
+        assign 2 (binary ne unsigned (copy 0) (constant unsigned 0))
+        ⨾ Statement.cond (copy 2) (inside ids) (exit 1 ⨾ skip)
+        ⨾ skip)
+      ⨾ skip)
+    ⨾ tail
+
+abbrev pub function : Names → Function
+function ids = record {
+  generics = record { parameter_count = 0; terms = [] };
+  parameters = [ unsigned ];
+  result = unsigned;
+  variables = [ unsigned, Ty.bool, Ty.bool, unsigned, unsigned, unsigned, unsigned ];
+  body = assign 1 (operand (constant unsigned 1)) ⨾ loop_body ids;
+}
+
+abbrev pub invocation : ℕ → ℕ → Invocation
+invocation id n = call (record { id = id; generic_args = [] }) [ value n ] (scalar unsigned)
+
+abbrev finish : Context → Flow → Computation
+finish c flow = or_fault (returned_value c unsigned flow)
+
+abbrev initial : ℕ → Locals
+initial n = update (get_elem? [ value n ]) 1 (value 1)
+
+abbrev slots : ℕ → ℕ → Stack
+slots n base = [ n, 1, 0, 0, 0, 0, 0, 0, base ]
+
+initial_agreement : (n base : ℕ) → Agrees direct (initial n) (slots n base)
+initial_agreement n base zero _ found = found
+initial_agreement n base (suc zero) _ found = found
+initial_agreement n base (suc (suc i)) _ found = absurd (grind only found)
+
+initial_invariant : (n base : ℕ) → n < 4294967296 → Holds base n (initial n) (slots n base)
+initial_invariant n base small = record {
+  agrees = initial_agreement n base;
+  small = small;
+  counter = refl;
+  total = 1;
+  fits = omega;
+  accumulator = refl;
+  room = omega;
+  frame = refl;
+}
+
+abbrev computation : Program → Names → ℕ → Computation
+computation p ids n =
+    run_body (context p []) types (loop_body ids) (initial n) >>= finish (context p [])
+
+enters : (p : Program) (ids : Names) (id n : ℕ)
+    → p.functions id ≡ some (function ids)
+    → n < 4294967296
+    → enter p (invocation id n) ≡ node (op (inl (reserve for_frame)) λ _. computation p ids n)
+enters p ids id n lookup small =
+    let c = context p [] in
+    let f = function ids in
+    let args = [ value n ] in
+    let m = get_elem? args in
+    let types_ok : have_types c args f.parameters ≡ true = rw (is_word c n small) refl in
+    let start = λ (ctx : Context).
+      cond (goes_on ctx f args (scalar unsigned))
+        (or_fault (check_result ctx f (scalar unsigned)) >>= λ _. run_function ctx f args)
+        (aborting type_overflow) in
+    let init = literal c m [] 1 omega in
+    let assigned = ap (λ tree. tree >>= finish_with c types m 1) (load init).computes in
+    let ok : run_function c f args ≡ computation p ids n = rw types_ok (
+      pure-bind m (λ locals. run_body c types f.body locals >>= finish c)
+      ∙ ap (λ tree. tree >>= finish c)
+          (ap (λ t. t >>= and_then (run_body c types (loop_body ids)))
+              (assigned ∙ pure-bind (value 1) (finish_with c types m 1))
+            ∙ pure-bind (normally (initial n)) (and_then (run_body c types (loop_body ids))))) in
+    rw lookup (
+      ap (λ t. node (op (inl (reserve for_frame)) λ _. t))
+        (pure-bind c start ∙ pure-bind tt (λ _. run_function c f args) ∙ ok))
+
+start_call : (p : Program) (ids : Names) (id n : ℕ)
+    → p.functions id ≡ some (function ids)
+    → n < 4294967296
+    → (w : World) → is_asleep w 0 ≡ false
+    → (k : Caller) (ks : List Caller)
+    → Move p
+        (running [ calling (invocation id n) k ks ] w)
+        (running [ at_node (root (computation p ids n)) (k ∷ ks) ] w)
+start_call p ids id n lookup small w awake k ks =
+    let request = op (inl (reserve for_frame)) λ (_ : Unit {0}). computation p ids n in
+    let first : ThreadStep p (calling (invocation id n) k ks) (at_node request (k ∷ ks)) =
+      subst (λ actual. ThreadStep p (calling (invocation id n) k ks) (at_node actual (k ∷ ks)))
+        (ap root (enters p ids id n lookup small) ∙ root-node request)
+        (calls (invocation id n) k ks) in
+    compose (schedule awake (moves first))
+      (schedule awake (moves (reserves for_frame (λ _. computation p ids n) (k ∷ ks))))
+
+end_call : (p : Program) (base : ℕ) (m : Locals) (ws : Stack) (h : Holds base 0 m ws) (w : World)
+    → is_asleep w 0 ≡ false
+    → (k : Caller) (ks : List Caller)
+    → let c = context p [] in
+      Move p
+        (running [ thread (finish c) c types tail m (k ∷ ks) ] w)
+        (running [ resumed (value h.total) k ks ] w)
+end_call p base m ws h w awake k ks =
+    let c = context p [] in
+    let v = value h.total in
+    let typed = is_word c h.total h.fits in
+    let input = local direct c m ws 1 h.total h.agrees h.accumulator h.fits in
+    let store = assign_local direct types 7 unsigned (load input) h.agrees refl typed h.room in
+    let same =
+      ap (λ tree. tree >>= finish c)
+        (continues store (return (copy 7) ⨾ skip)
+          ∙ pure-bind (returning v) (and_then (run_body c types skip)))
+      ∙ pure-bind (returning v) (finish c)
+      ∙ (rw typed refl) in
+    let done = ap root same ∙ root-node (ret v) in rw done (schedule awake (moves (returns v k ks)))
+
+abbrev pub prologue : Code → Code
+prologue code =
+    global_get 0
+    ∷ global_get 1
+    ∷ sub
+    ∷ const 16
+    ∷ lt_u
+    ∷ if_then
+    ∷ unreachable
+    ∷ end_block
+    ∷ global_get 0
+    ∷ const 16
+    ∷ sub
+    ∷ local_tee 8
+    ∷ global_set 0
+    ∷ const 1
+    ∷ local_set 1
+    ∷ code
+
+abbrev pub epilogue : Code
+epilogue =
+    [ local_get 1, local_tee 7, local_get 8, const 16, add, global_set 0, ret_op, unreachable ]
+
+abbrev pub store : ℕ → ℕ → Stack → Memory → Store
+store top bottom globals memory = record { globals = top ∷ bottom ∷ globals; memory = memory }
+
+-- The guard skips its unreachable and matching end. The call instruction
+-- plus twelve executed prologue instructions and local.set take 14 steps.
+allocate : (image : Image) (id : ℕ) (code : Code)
+    → get_elem? image id ≡ some (defined 1 8 true (prologue code))
+    → (n top bottom : ℕ) → bottom + 16 ≤ top
+    → top < 4294967296
+    → (globals : Stack) (memory : Memory) (f : Frame) (back : List Frame)
+    → let base = sub32 top 16 in
+      run image 14 (
+        active
+          (store top bottom globals memory)
+          (record f { code = invoke id ∷ f.code; stack = n ∷ f.stack })
+          back)
+      ≡ active (store base bottom globals memory) (frame code (slots n base) true) (f ∷ back)
+allocate image id code lookup n top bottom room fits globals memory f back =
+    let enough : leb 1 (suc (length f.stack)) ≡ true = grind_qf in
+    let guard : ltb (sub32 top bottom) 16 ≡ false = grind_qf in rw (lookup, enough, guard) refl
+
+release : (image : Image) (top bottom : ℕ)
+    → bottom + 16 ≤ top
+    → top < 4294967296
+    → (globals : Stack) (memory : Memory) (f : Frame) (back : List Frame) (m : Locals) (ws : Stack)
+      (h : Holds (sub32 top 16) 0 m ws)
+    → run image 7
+        (active (store (sub32 top 16) bottom globals memory) (frame epilogue ws true) (f ∷ back))
+      ≡ active (store top bottom globals memory) (record f { stack = h.total ∷ f.stack }) back
+release image top bottom room fits globals memory f back m ws h =
+    let result = h.agrees 1 h.total (ap word h.accumulator) in
+    let exists = get_elem?-eq-get_or ws 0 h.room in
+    let saved = other ws 7 8 h.total (λ e. absurd (omega only e)) ∙ h.frame in
+    let restore : (sub32 top 16 + 16) % 4294967296 ≡ top = omega in
+    rw (result, exists, saved, restore) refl
+
+budget : (n : ℕ) → visits 26 n ≡ 34 * n + 6
+budget zero = refl
+budget (suc n) = omega (budget n)
+
+-- A synchronization point at a real call instruction, including the
+-- continuation and the caller's full operand stack. No iteration limit.
+abbrev pub Call : Image → ℕ → Program → ℕ → Type 0
+Call image index p id =
+    (n : ℕ)
+    → n < 4294967296
+    → (w : World) → is_asleep w 0 ≡ false
+    → (k : Caller) (ks : List Caller) (top bottom : ℕ) → bottom + 16 ≤ top
+    → top < 4294967296
+    → (globals : Stack) (memory : Memory) (f : Frame) (back : List Frame)
+    → (v : ℕ) × (v < 4294967296)
+      × Move p (running [ calling (invocation id n) k ks ] w) (running [ resumed (value v) k ks ] w)
+      × (run image (34 * n + 29) (
+            active (store top bottom globals memory)
+              (record f { code = invoke index ∷ f.code; stack = n ∷ f.stack }) back)
+          ≡ active (store top bottom globals memory) (record f { stack = v ∷ f.stack }) back)
+
+abbrev pub Refines : Image → ℕ → Type 0
+Refines image index =
+    (p : Program) (helpers : Helpers p) (id : ℕ)
+    → p.functions id ≡ some (function helpers.names)
+    → Call image index p id
+
+pub refine : (image : Image) (sites : CodeSites image)
+    → get_elem? image sites.id ≡ some (defined 1 8 true (prologue sites.start))
+    → sites.rest ≡ epilogue
+    → Refines image sites.id
+refine image sites code end p helpers id lookup n small w awake k ks top bottom room fits globals
+      memory f back =
+    let c = context p [] in
+    let ids = helpers.names in
+    let base = sub32 top 16 in
+    let ws = slots n base in
+    let s = store base bottom globals memory in
+    let here = frame sites.start ws true in
+    let first = start_call p ids id n lookup small w awake k ks in
+    let entry =
+      allocate image sites.id sites.start code n top bottom room fits globals memory f back in
+    let middle =
+      countdown p image (outer sites) c types (inside ids) 26 (Holds base)
+        (rule image sites p [] helpers base) w awake (finish c) tail (k ∷ ks) s here (f ∷ back) n
+        (initial n) ws (initial_invariant n base small) in
+    let h = middle.2 in
+    let last = end_call p base middle.0 middle.1 h w awake k ks in
+    let exit = release image top bottom room fits globals memory f back middle.0 middle.1 h in
+    let start =
+      active (store top bottom globals memory)
+        (record f { code = invoke sites.id ∷ f.code; stack = n ∷ f.stack }) back in
+    let cost : 34 * n + 29 ≡ 14 + ((2 + visits 26 n) + 7) = omega (budget n) in
+    (h.total, h.fits, compose (middle.3 _ first) last,
+      rw cost (
+        chain image 14 ((2 + visits 26 n) + 7) start entry (
+          chain image (2 + visits 26 n) 7 (active s here (f ∷ back))
+            (middle.4 ∙ ap (λ code. active s (frame code middle.1 true) (f ∷ back)) end) exit)))
+
+-- A reified four-function table for the integration test. The names on
+-- this side are independent of Wasm indices and the compiler's name section.
+abbrev names : Names
+names = record { plus = 1; times = 2; minus = 3 }
+
+abbrev pub example : Program → Program
+example p = record p {
+  functions = get_elem? [ function names, helper (plus wrapping) unsigned,
+      helper (times wrapping) unsigned, helper (minus wrapping) unsigned ];
+}
+
+pub linked : (image : Image) (index : ℕ)
+    → Refines image index
+    → (p : Program) → Call image index (example p) 0
+linked image index proof p =
+    let helpers : Helpers (example p) = record {
+      names = names;
+      addition = refl;
+      multiplication = refl;
+      subtraction = refl;
+    } in
+    proof (example p) helpers 0 refl
