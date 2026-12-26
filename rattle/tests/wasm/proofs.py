@@ -33,16 +33,17 @@ from std.Path use refl, ◌≡◌
         if "aligned" not in report["declared"]["WasmCertificate"]:
             sys.exit("missing packed MIR correspondence check")
         print("AnTT checked scalar decoding against the compiler's packed MIR semantics.")
-        # A load from a place with one Unaligned projection. The compiler
-        # can parse this body, but the scalar decoder requires a direct dereference.
-        load = bytes([0, 0, 13, 0, 0, 0, 2, 1, 0, 0, 0, 3])
+        # A load from a place with one Element projection. The scalar decoder
+        # accepts this dynamic-index shape together with the compiler.
+        load = bytes([0, 0, 13, 0, 0, 0, 2, 3, 0, 0, 0, 1, 0, 0])
         item = valid[4:-1] + bytes([2]) + len(load).to_bytes(4, "little") + load
         projected = len(item).to_bytes(4, "little") + item
-        # Both decoders reject the first two changes.
+        # Both decoders reject the first two changes. A generic function is
+        # still outside the scalar fragment. Element projections are now
+        # accepted by both decoders and are checked as a positive case below.
         for change, bad, accepted in [("truncated payload", valid[:-1], False),
                                       ("trailing byte", valid + b"\0", False),
-                                      ("generic function", valid[:4] + b"\1" + valid[5:], True),
-                                      ("projected place", projected, True)]:
+                                      ("generic function", valid[:4] + b"\1" + valid[5:], True)]:
             data = reference.literal(bad)
             result = f"IsSome (reference {data})" if accepted else f"reference {data} ≡ none"
             proof.write_text(imports + f"""
@@ -55,6 +56,20 @@ compiler_result = {"tt" if accepted else "refl"}
 """ + reference.alignment({1: valid, 2: bad}))
             reference.expect_failure(theory, "aligned")
             print(f"AnTT rejected the {change} in the second row.")
+
+        data = reference.literal(projected)
+        proof.write_text(imports + f"""
+scalar_accepts : IsSome (decode {data})
+scalar_accepts = tt
+
+compiler_result : IsSome (reference {data})
+{reference.UNFOLDING}
+compiler_result = tt
+""" + reference.alignment({1: valid, 2: projected}))
+        report = check(theory, reference.REFERENCE | {"WasmCertificate"}, declared=True)
+        if "aligned" not in report["declared"]["WasmCertificate"]:
+            sys.exit("element projection was not accepted by the packed MIR certificate")
+        print("AnTT accepted the element projection in the packed MIR decoder.")
 
 
 def check_write():

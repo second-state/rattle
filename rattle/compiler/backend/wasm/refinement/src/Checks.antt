@@ -13,7 +13,10 @@ from RattleLanguage.Bytes use
 from RattleLanguage.MemoryOp use load as mir_load, store as mir_store
 from RattleLanguage.Options use all
 from RattleLanguage.Syntax use
-    Statement, Ty, assign, binary, constant, copy, eq as equal, operand, skip, u32, u8, ◌⨾◌
+    Function, Statement, Ty, address_of, array_term, assign, constant, const_term, copy, deref,
+    binary, element_of, eq as equal, intrinsic, load as mir_load_value, operand, repeat, skip,
+    store as mir_store_value, type_term, u32, u8,
+    usize, with_storage, ◌⨾◌
 from RattleLanguage.Target use address_space, little_endian, x86_64
 from RattleLanguage.Value use Pointer, bool, byte, int, no_provenance, uninit
 from RattleMachine.History use History, empty_history, record_access
@@ -182,6 +185,59 @@ trailing = refl
 
 truncated : decode [ 7, 0, 0, 0, 0, 0, 0, 0, 0, 0 ] ≡ none
 truncated = refl
+
+-- The compiler's plain-Rattle array example reaches the scalar decoder too.
+-- Its terms describe an eight-byte array and its two address-of places carry
+-- the dynamic Element projection. Keeping the exact packed body here makes
+-- the projection part of the checked certificate rather than a codegen-only
+-- smoke test.
+abbrev dynamic_payload : Bytes
+dynamic_payload = [
+    172, 0, 0, 0, 0, 4, 15, 0, 0, 0, 0, 6, 0, 5, 8, 0,
+    0, 0, 0, 0, 0, 0, 6, 0, 1, 0, 6, 0, 15, 17, 0, 0,
+    0, 6, 0, 5, 2, 9, 2, 2, 2, 5, 5, 2, 6, 2, 0, 4,
+    5, 5, 0, 3, 120, 0, 0, 0, 6, 1, 9, 2, 10, 108, 0, 0,
+    0, 0, 3, 27, 4, 9, 2, 2, 11, 0, 0, 0, 1, 6, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 9, 2, 0, 0, 3, 0,
+    2, 0, 1, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0,
+    2, 0, 12, 14, 0, 1, 9, 2, 2, 3, 0, 0, 0, 1, 0, 4,
+    1, 0, 12, 6, 0, 0, 1, 6, 0, 42, 0, 0, 0, 0, 0, 0,
+    0, 0, 5, 0, 0, 2, 0, 12, 14, 0, 1, 9, 2, 2, 3, 0,
+    0, 0, 1, 0, 5, 0, 0, 13, 0, 12, 6, 0, 0, 13, 0, 0
+]
+
+abbrev dynamic_array : Ty
+dynamic_array = Ty.generic 2
+
+abbrev dynamic_function : Function
+dynamic_function = record {
+  generics = record {
+    parameter_count = 0;
+    terms = [ type_term (Ty.int u8), const_term 8, array_term 0 1 ];
+  };
+  parameters = [];
+  result = Ty.int u8;
+  variables = [
+    Ty.int u8, Ty.non_null, Ty.usize, dynamic_array, Ty.usize, Ty.usize,
+    Ty.non_null, Ty.non_null, Ty.usize, Ty.int u32, Ty.unit, Ty.raw_pointer,
+    Ty.non_null, Ty.non_null
+  ];
+  body =
+    with_storage 1 dynamic_array (
+      assign 3 (intrinsic (repeat dynamic_array) [ constant (Ty.int u8) 0 ]) ⨾
+      mir_store_value (deref (copy 1) dynamic_array) (copy 3) ⨾
+      assign 2 (operand (constant usize 2)) ⨾
+      assign 4 (operand (copy 2)) ⨾
+      assign 12 (address_of (element_of (deref (copy 1) dynamic_array) (copy 4))) ⨾
+      mir_store_value (deref (copy 12) (Ty.int u8)) (constant (Ty.int u8) 42) ⨾
+      assign 5 (operand (copy 2)) ⨾
+      assign 12 (address_of (element_of (deref (copy 1) dynamic_array) (copy 5))) ⨾
+      assign 0 (mir_load_value (deref (copy 12) (Ty.int u8))) ⨾ skip
+    ) ⨾ Statement.return (copy 0) ⨾ skip;
+}
+
+dynamic_packed : decode dynamic_payload ≡ some dynamic_function
+dynamic_packed = refl
 
 -- A concrete provenance-aware block can be erased to a Wasm linear address
 -- once its range and bytes fit.
@@ -475,6 +531,22 @@ computed_read_check p =
     (computed_read (four align1) p byte_program two_world byte_store (pointer_into 1 4) 6 1 1
       two_images whole_pointer refl (grind_qf) omega [] (frame [] [] false) [] compare_word
       recorded.0 recorded.1).0
+
+-- The packed plain-Rattle body above contains the Element places that the
+-- compiler lowers through a computed pointer. Pair its checked decoding with
+-- both generic byte-access bridges so the fixture exercises the same MIR to
+-- Wasm32 refinement used by the standalone memory cases.
+dynamic_mir_byte_access : (p : Program) →
+    (decode dynamic_payload ≡ some dynamic_function)
+    × (add32 (pointer_into 1 4).address 1 ≡ (pointer_offset (pointer_into 1 4) 1).address)
+    × Represents (four align1)
+        (image_loaded_bytes two_blocks linear_memory
+          (pointer_offset (pointer_into 1 4) 1) {size = 4}
+          (offset_pointer_image two_blocks linear_memory (pointer_into 1 4) 6 whole_pointer 1 4
+            omega))
+        (wasm_word linear_memory 5)
+dynamic_mir_byte_access p =
+    (dynamic_packed, computed_write_check p, computed_read_check p)
 
 abbrev word_program : Image
 word_program = [ exit_host,

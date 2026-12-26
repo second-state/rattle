@@ -37,18 +37,28 @@ fn main() -> u8 {
 """
 
 
-DYNAMIC_POINTER_SOURCE = """#![dialect(Rust)]
-
+DYNAMIC_POINTER_SOURCE = """
 fn main() -> u8 {
     let mut bytes = [0u8; 8];
-    let pointer = bytes.as_mut_ptr();
     let at = 2usize;
-    unsafe {
-        *pointer.add(at) = 42;
-        *pointer.add(at)
-    }
+    bytes[at] = 42;
+    bytes[at]
 }
 """
+
+DYNAMIC_POINTER_PAYLOAD = bytes([
+    172, 0, 0, 0, 0, 4, 15, 0, 0, 0, 0, 6, 0, 5, 8, 0,
+    0, 0, 0, 0, 0, 0, 6, 0, 1, 0, 6, 0, 15, 17, 0, 0,
+    0, 6, 0, 5, 2, 9, 2, 2, 2, 5, 5, 2, 6, 2, 0, 4,
+    5, 5, 0, 3, 120, 0, 0, 0, 6, 1, 9, 2, 10, 108, 0, 0,
+    0, 0, 3, 27, 4, 9, 2, 2, 11, 0, 0, 0, 1, 6, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 9, 2, 0, 0, 3, 0,
+    2, 0, 1, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0,
+    2, 0, 12, 14, 0, 1, 9, 2, 2, 3, 0, 0, 0, 1, 0, 4,
+    1, 0, 12, 6, 0, 0, 1, 6, 0, 42, 0, 0, 0, 0, 0, 0,
+    0, 0, 5, 0, 0, 2, 0, 12, 14, 0, 1, 9, 2, 2, 3, 0,
+    0, 0, 1, 0, 5, 0, 0, 13, 0, 12, 6, 0, 0, 13, 0, 0,
+])
 
 # WABT proposes the image. AnTT re-encodes the entire file from that image
 # and checks the caller and callee against the same build's packed MIR.
@@ -392,14 +402,18 @@ def check_modes(module, expected, *, trap):
 
 
 def check_dynamic_pointer_codegen():
-    """Exercise the compiler path that computes an i64 pointer offset."""
+    """Exercise computed lowering and project the same plain MIR function."""
     with tempfile.TemporaryDirectory() as work:
         folder = Path(work)
         source = folder / "dynamic_pointer.rt"
         module = folder / "dynamic_pointer.wasm"
         source.write_text(DYNAMIC_POINTER_SOURCE)
-        subprocess.run(["./wasm.sh", source, module, "--stack-size", "64"],
-                       cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+        projected = subprocess.check_output(
+            ["./wasm.sh", source, module, "--stack-size", "64", "--project-mir", "main"],
+            cwd=ROOT, text=True)
+        table = projection(projected)
+        if list(table.values()) != [DYNAMIC_POINTER_PAYLOAD]:
+            raise SystemExit("dynamic pointer projection changed its checked packed MIR")
         wat = subprocess.check_output(["wasm2wat", "--no-debug-names", module], text=True)
         bodies = wat.split("\n  (func ")[1:]
         body = next((body for body in bodies
@@ -409,7 +423,7 @@ def check_dynamic_pointer_codegen():
                 or "i32.load8_u" not in body):
             raise SystemExit("dynamic pointer lowering lost its Wasm32 address conversion")
         check_modes(module, 42, trap=False)
-        print("Compiler, Wasm32 lowering and WasmEdge agree for a computed pointer offset.")
+        print("Compiler, packed MIR, Wasm32 lowering and WasmEdge agree for a computed pointer offset.")
 
 
 def exercise(theory, folder, x, stack, expected, caller=Caller(), *, exact_steps=None):

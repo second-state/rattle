@@ -7,8 +7,9 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
 from RattleDenotation.Program use Program
 from RattleLanguage.Syntax use
     BinaryOp, Body, Function, Operand, Place, Rvalue, Statement, Term, Ty, add, address_of, assign,
-    binary, block, call, constant, copy, deref, eq, exit, function, load, loop, lt, mul, ne,
-    operand, return, skip, store, sub, type_term, u32, u8, with_storage, wrapping, ◌⨾◌
+    array_term, binary, block, call, constant, const_term, copy, deref, element_of, eq, exit,
+    function, load, loop, lt, mul, ne, operand, repeat, return, skip, store, sub, type_term,
+    u32, u8, with_storage, wrapping, ◌⨾◌
 from RattleWasm.Module use Bytes
 from native.Bool use eqb, ltb
 from native.List use length
@@ -76,10 +77,15 @@ ty = tagged [
   (4, pure Ty.raw_pointer),
   (5, pure Ty.non_null),
   (6, tagged [ (0, pure (Ty.int u8)), (2, pure (Ty.int u32)) ]),
+  (9, number >>= λ index. pure (Ty.generic index)),
 ]
 
 abbrev term : Read Term
-term = do _ ← expect 0; t ← ty; pure (type_term t)
+term = tagged [
+  (0, ty >>= λ t. pure (type_term t)),
+  (5, little 8 >>= λ n. pure (const_term n)),
+  (6, do element ← number; length ← number; pure (array_term element length)),
+]
 
 abbrev literal : Read Operand
 literal = do t ← ty; n ← little 8; pure (constant t n)
@@ -100,22 +106,47 @@ operator = tagged [
   (23, pure lt),
 ]
 
-abbrev expression : Read Rvalue
-expression = do op ← operator; t ← ty; a ← arg; b ← arg; pure (binary op t a b)
+abbrev projection : Read (Place → Place)
+projection = tagged [
+  (1, arg >>= λ index. pure (λ place. element_of place index)),
+]
 
--- A direct dereference has an empty list of projections.
+abbrev projections : Place → ℕ → Read Place
+projections place zero = pure place
+projections place (suc n) = projection >>= λ step. projections (step place) n
+
+-- A direct dereference has an empty list of projections. Nonempty lists are
+-- length-prefixed like the compiler's RawList format. This fragment accepts
+-- the single Element projection emitted by the dynamic-index fixture.
 abbrev place : Read Place
-place = do pointer ← arg; t ← ty; _ ← expect 0; pure (deref pointer t)
+place = do
+  pointer ← arg
+  t ← ty
+  count ← number
+  let base = deref pointer t
+  elim count [
+    zero ↦ pure base
+    | suc n ↦ sized (projections base n)
+  ]
+
+abbrev intrinsic_value : Read RattleLanguage.Syntax.Intrinsic
+intrinsic_value = tagged [
+  (4, ty >>= λ t. pure (repeat t)),
+]
+
+abbrev expression : Read Rvalue
+expression = tagged [
+  (0, arg >>= λ a. pure (operand a)),
+  (2, do op ← operator; t ← ty; a ← arg; b ← arg; pure (binary op t a b)),
+  (13, place >>= λ p. pure (load p)),
+  (14, place >>= λ p. pure (address_of p)),
+  (27, do op ← intrinsic_value; args ← items arg; pure (Rvalue.intrinsic op args)),
+]
 
 abbrev assignment : Read Statement
 assignment = do
   i ← number
-  r ← tagged [
-    (0, arg >>= λ a. pure (operand a)),
-    (2, expression),
-    (13, place >>= λ p. pure (load p)),
-    (14, place >>= λ p. pure (address_of p)),
-  ]
+  r ← expression
   pure (assign i r)
 
 abbrev write : Read Statement
