@@ -8,6 +8,7 @@ pub mod Module
 pub mod Packed
 pub mod Memory
 pub mod LinearMemory
+pub mod Word
 pub mod Machine
 pub mod Scalar
 pub mod Locals

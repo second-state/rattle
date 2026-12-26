@@ -525,11 +525,11 @@ def check_options(folder, table):
         raise SystemExit("projecting main did not reach count and its three helpers")
 
 
-def check_byte_access(theory, folder):
-    # This fixture starts the MIR path at a plain store request. The AnTT
-    # image also specifies the three constants that precede it in _start.
-    module = folder / "byte.wasm"
-    wat = """(module
+def check_access(theory, folder, kind, body, expected):
+    # The MIR path starts at a plain store request. The AnTT image also
+    # specifies the three constants that precede it in _start.
+    module = folder / f"{kind}.wasm"
+    wat = f"""(module
       (type (func))
       (type (func (param i32)))
       (import "wasi_snapshot_preview1" "proc_exit" (func (type 1)))
@@ -538,29 +538,37 @@ def check_byte_access(theory, folder):
       (global (mut i32) (i32.const 1040))
       (global (mut i32) (i32.const 1024))
       (func (export "_start") (type 0)
-        i32.const 2 i32.const 3 i32.const 263
-        i32.store8 offset=1 i32.load8_u offset=2 call 0))"""
+        i32.const 2 i32.const 3 {body} call 0))"""
     subprocess.run(["wat2wasm", "-", "-o", module], input=wat, text=True, check=True)
-    (theory / "Lib.antt").write_text(f"""from RattleWasm.Checks use ByteCheck, byte_path
+    claim = f"{kind.title()}Check"
+    (theory / "Lib.antt").write_text(f"""from RattleWasm.Checks use {claim}, {kind}_path
 from std.List use [], ◌∷◌
 from std.Path use refl
 
-checked : ByteCheck {reference.literal(module.read_bytes())}
-checked = record {{ encoded = refl; executes = refl; path = byte_path }}
+checked : {claim} {reference.literal(module.read_bytes())}
+checked = record {{ encoded = refl; executes = refl; path = {kind}_path }}
 """)
-    report = check(theory, {"RattleWasm.ByteAccess", "RattleWasm.Checks", "WasmCertificate"},
-                   declared=True)
+    report = check(theory, {"RattleWasm.ByteAccess", "RattleWasm.Word", "RattleWasm.Checks",
+                            "WasmCertificate"}, declared=True)
     if "checked" not in report["declared"]["WasmCertificate"]:
-        raise SystemExit("missing store8/load8 execution proofs")
+        raise SystemExit(f"missing {kind} execution proof")
     for mode, result in run_modes(module):
-        if result.returncode != 7 or result.stdout or result.stderr:
-            raise SystemExit(f"unexpected byte access in {mode}: {result}")
-    print("AnTT and WasmEdge agree on the store8/load8 fixture in all three modes, exit 7.")
+        if result.returncode != expected or result.stdout or result.stderr:
+            raise SystemExit(f"unexpected {kind} access in {mode}: {result}")
+    print(f"AnTT and WasmEdge agree on the {kind} fixture in all three modes, exit {expected}.")
+
+
+def check_accesses(theory):
+    with tempfile.TemporaryDirectory() as work:
+        check_access(theory, Path(work), "byte",
+                     "i32.const 263 i32.store8 offset=1 i32.load8_u offset=2", 7)
+        check_access(theory, Path(work), "word",
+                     "i32.const 0x89abcdef i32.store offset=2 align=1 i32.load offset=3 align=1 "
+                     "i32.const 0x89abcdef i32.eq", 1)
 
 
 def main(theory):
-    with tempfile.TemporaryDirectory() as work:
-        check_byte_access(theory, Path(work))
+    check_accesses(theory)
     check_chains(theory)
     for case in [(7, 32, 42), (0, 32, 0), (24, 65536, 0), (7, 0, 134), (7, 16, 134)]:
         with tempfile.TemporaryDirectory() as work:

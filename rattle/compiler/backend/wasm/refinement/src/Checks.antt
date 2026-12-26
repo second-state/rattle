@@ -8,12 +8,13 @@ from RattleDenotation.Operations use on_world, plain
 from RattleDenotation.Program use Program
 from RattleIntegers.Integer use pos
 from RattleLanguage.Bytes use
-    Bytes as MirBytes, end_of, from_list, from_offset, is_inside, overwrite, range
+    Bytes as MirBytes, end_of, from_list, from_offset, is_inside, number_bytes, overwrite, range,
+    read_number
 from RattleLanguage.MemoryOp use load as mir_load, store as mir_store
 from RattleLanguage.Options use all
 from RattleLanguage.Syntax use
     Statement, Ty, assign, binary, constant, copy, eq as equal, operand, skip, u32, u8, ◌⨾◌
-from RattleLanguage.Target use address_space, x86_64
+from RattleLanguage.Target use address_space, little_endian, x86_64
 from RattleLanguage.Value use Pointer, bool, byte, int, no_provenance, uninit
 from RattleMachine.History use History, empty_history, record_access
 from RattleMachine.Machine use halts, returned as mir_returned, running
@@ -26,7 +27,7 @@ from RattleMemory.Result use done
 from RattleTrees.Node use op, ret
 from RattleTrees.Proofs.Tree use root-node
 from RattleTrees.Tree use node, pure
-from RattleWasm.ByteAccess use access, prepend_access, read, requesting, write
+from RattleWasm.ByteAccess use access, four, one, prepend_access, read, requesting, write
 from RattleWasm.Invariant use MemoryRelation
 from RattleWasm.LinearMemory use
     AllocationImage, BlockImage, ByteImage, MemoryImage, MemoryStateImage, PointerImage,
@@ -41,15 +42,16 @@ from RattleWasm.Machine use
 from RattleWasm.Memory use
     Memory as WasmMemory, byte as wasm_byte, empty, put, put_word, word as wasm_word
 from RattleWasm.Module use
-    Bytes, Code, Image, add, block, br, br_if, call, const, defined, discard, encode, end_block,
-    envelope, eq, exit_host, global_set, if_then, load32, load8, local_get, local_set, loop,
-    otherwise, return, store32, store8, unreachable
+    Bytes, Code, Image, add, align1, align2, block, br, br_if, call, const, defined, discard,
+    encode, end_block, envelope, eq, exit_host, global_set, if_then, load32, load32_with, load8,
+    local_get, local_set, loop, otherwise, return, store32, store32_with, store8, unreachable
 from RattleWasm.Packed use decode
 from RattleWasm.Scalar use value
 from RattleWasm.Simulation use Path, finish, last, schedule, segment
+from RattleWasm.Word use encoded_word
 from native.Bool use eqb, ltb
 from native.List use set
-from std.Bool use false, true
+from std.Bool use cond, false, true
 from std.List use [], ◌++◌, ◌∷◌
 from std.Logic use inl
 from std.Option use none, some
@@ -114,6 +116,13 @@ unaligned :
       const 1, load8 1, add ]
     ≡ stopped updated (returned [ 0x0102_ff04 + 255 ])
 unaligned = refl
+
+-- Alignment hints affect the binary, while the actual address and width
+-- determine whether the instruction traps.
+alignment_hints :
+    encode [ load32_with align1 1, store32_with align2 2, load32 3, store32 4 ]
+    ≡ [ 40, 0, 1, 54, 1, 2, 40, 2, 3, 54, 2, 4, 11 ]
+alignment_hints = refl
 
 last_word : eval [ const 65532, load32 0 ] ≡ stopped store (returned [ 0 ])
 last_word = refl
@@ -218,7 +227,7 @@ memory_state_relation :
 memory_state_relation = base_memory_state_image
 
 abbrev allocation_block : Block
-allocation_block = new_block pages (range 4 4) λ _. byte 0 no_provenance
+allocation_block = new_block pages (range 4 6) λ _. byte 0 no_provenance
 
 abbrev allocation_block_image : BlockImage allocation_block linear_memory
 allocation_block_image = record { fits = refl; no_holes = refl; bytes = λ offset small. refl }
@@ -360,12 +369,13 @@ pub record ByteCheck (file : Bytes) : Type 0 where
 pub byte_path : (p : Program) → BytePath p
 byte_path p =
     let pointer = pointer_into 1 4 in
-    let written : (h : History) × (record_access 0 (access 1 pointer true) empty_history ≡ done h) =
+    let written : (h : History) × (record_access 0 (access one 1 pointer true) empty_history
+          ≡ done h) =
       (_, refl) in
     let pending = record (frame [ load8 2, call 0 ] [] false) { stack = [ 2 ] } in
     let first =
-      write p byte_program two_world byte_store pointer 1 3 1 two_images second_pointer refl refl
-        refl [] pending [] payload 263 read_back written.0 refl refl written.1 in
+      write one p byte_program two_world byte_store pointer 1 3 1 two_images second_pointer refl
+        refl refl [] pending [] payload 263 read_back written.0 refl refl written.1 in
     prepend_access first λ memory.
       let world = record two_world {
         memory = after_store two_blocks linear_memory pointer second_pointer payload;
@@ -373,9 +383,10 @@ byte_path p =
       } in
       let s = record byte_store { memory = put linear_memory 4 263 } in
       let current =
-        pointer_after_store two_blocks linear_memory pointer second_pointer payload 263 memory in
+        pointer_after_store two_blocks linear_memory pointer second_pointer payload s.memory
+          memory in
       let second =
-        read p byte_program world s pointer 1 2 2 memory current refl refl refl []
+        read one p byte_program world s pointer 1 2 2 memory current refl refl refl []
           (frame [ call 0 ] [] false) [] exit_byte _ refl in
       rw (root-node (op (inl (on_world (plain (mir_load pointer 1 1)))) exit_byte)) (
         prepend_access second.1 λ final.
@@ -383,6 +394,81 @@ byte_path p =
           rw (root-node (ret result)) (
             segment {after = last 7} final
               (schedule refl (halts (at_node (ret result) []) (mir_returned result) refl)) 0
+              (finish (omega, refl))))
+
+-- Exercise a four-byte subrange starting one byte into the second block.
+-- Check all 32 bits before narrowing the result to a process status.
+abbrev word_pointer : PointerImage two_blocks linear_memory (pointer_into 1 5) 4
+word_pointer =
+    locate two_blocks linear_memory (pointer_into 1 5) 4 two_images.image 1 allocation_block refl
+      refl refl refl
+
+abbrev sample_word : ℕ
+sample_word = 0x89ab_cdef
+
+abbrev word_bytes : MirBytes
+word_bytes = number_bytes little_endian 4 sample_word no_provenance
+
+abbrev compare_word : MirBytes → Computation
+compare_word bytes = pure (
+    int u8 (
+      pos (elim (read_number little_endian 4 bytes) [
+        | some n ↦ cond (eqb n sample_word) 1 0
+        | none ↦ 0
+      ])))
+
+abbrev read_word : Unit {0} → Computation
+read_word _ = node (op (inl (on_world (plain (mir_load (pointer_into 1 5) 4 1)))) compare_word)
+
+abbrev word_program : Image
+word_program = [ exit_host,
+    defined 0 0 false [ const 2, const 3, const sample_word, store32_with align1 2,
+      load32_with align1 3, const sample_word, eq, call 0 ] ]
+
+abbrev WordPath : Program → Type 0
+WordPath p =
+    Path p word_program
+      (requesting (mir_store (pointer_into 1 5) 4 1 word_bytes) read_word [] two_world)
+      (run word_program 3 (launch word_program byte_store 1))
+
+pub record WordCheck (file : Bytes) : Type 0 where
+  pub encoded : file ≡ envelope [ 2, 96, 0, 0, 96, 1, 127, 0 ] [ 1, 0 ] [] 1040 1 word_program
+  pub executes :
+      run word_program 8 (launch word_program byte_store 1)
+      ≡ stopped (record byte_store { memory = put_word linear_memory 5 sample_word }) (exited 1)
+  pub path : (p : Program) → WordPath p
+
+pub word_path : (p : Program) → WordPath p
+word_path p =
+    let pointer = pointer_into 1 5 in
+    let written : (h : History) × (record_access 0 (access (four align1) 1 pointer true)
+            empty_history
+          ≡ done h) =
+      (_, refl) in
+    let tail = [ const sample_word, eq, call 0 ] in
+    let pending = record (frame (load32_with align1 3 ∷ tail) [] false) { stack = [ 2 ] } in
+    let first =
+      write (four align1) p word_program two_world byte_store pointer 1 3 2 two_images word_pointer
+        refl refl refl [] pending [] word_bytes sample_word read_word written.0 refl
+        (encoded_word sample_word no_provenance) written.1 in
+    prepend_access first λ memory.
+      let world = record two_world {
+        memory = after_store two_blocks linear_memory pointer word_pointer word_bytes;
+        history = written.0;
+      } in
+      let s = record byte_store { memory = put_word linear_memory 5 sample_word } in
+      let current =
+        pointer_after_store two_blocks linear_memory pointer word_pointer word_bytes s.memory
+          memory in
+      let second =
+        read (four align1) p word_program world s pointer 1 2 3 memory current refl refl refl []
+          (frame tail [] false) [] compare_word _ refl in
+      rw (root-node (op (inl (on_world (plain (mir_load pointer 4 1)))) compare_word)) (
+        prepend_access second.1 λ final.
+          let result = int u8 (pos 1) in
+          rw (root-node (ret result)) (
+            segment {after = last 1} final
+              (schedule refl (halts (at_node (ret result) []) (mir_returned result) refl)) 2
               (finish (omega, refl))))
 
 two_assignments : (c : Context) (scratch a b : ℕ)

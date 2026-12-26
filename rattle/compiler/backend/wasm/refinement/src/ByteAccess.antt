@@ -1,37 +1,111 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- Match a plain one-byte MIR request with one Wasm instruction. The MIR
+-- Match a plain MIR memory request with one Wasm instruction. The MIR
 -- thread must be awake and its access must pass the history's race check.
-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌
 from RattleDenotation.Operations use on_world, plain
 from RattleDenotation.Program use Program
-from RattleLanguage.Bytes use Bytes, from_offset, overwrite, range
+from RattleLanguage.Bytes use Bytes, range
 from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp, load, store
-from RattleLanguage.Value use BlockId, Pointer, uninit
+from RattleLanguage.Value use BlockId, Pointer
 from RattleMachine.History use Access, History, record_access
 from RattleMachine.Machine use State, is_asleep, performs, running
 from RattleMachine.Thread use Caller, Computation, at_node
 from RattleMachine.World use World, perform
+from RattleMemory.Memory use Memory as MirMemory
 from RattleMemory.Result use done
 from RattleTrees.Node use op
 from RattleTrees.Tree use root
 from RattleWasm.Invariant use MemoryRelation
 from RattleWasm.LinearMemory use
-    ByteImage, MemoryStateImage, PointerImage, after_store, load8_matches, load_bytes_matches,
-    store8_matches
+    ByteImage, MemoryStateImage, PointerImage, StoreEffect, after_store, load8_matches,
+    load_bytes_matches, loaded_bytes, put_effect, store_matches
 from RattleWasm.Machine use Frame, Image, State as Wasm, Store, active, step
-from RattleWasm.Memory use byte, put
-from RattleWasm.Module use load8, store8
+from RattleWasm.Memory use Memory, byte, fits, put, put_word, word
+from RattleWasm.Module use Instruction, WordAlignment, load32_with, load8, store32_with, store8
 from RattleWasm.Simulation use Move, Path, schedule, segment
+from RattleWasm.Word use WordImage, load32_matches, word_effect
 from native.Bool use eqb
 from std.Bool use Bool, false, true
 from std.List use List, [], ◌∷◌
 from std.Logic use inl
 from std.Path use refl, subst, sym, ◌≡◌
 
-abbrev pub access : BlockId → Pointer → Bool → Access
-access id pointer writes = record {
-  location = record { block = id; addresses = range pointer.address 1 };
+-- Select the instruction, value relation and footprint together. A word
+-- always records one four-byte access in the history.
+pub data Width : Type 0 where
+  one : Width
+  four : WordAlignment → Width
+
+abbrev pub size : Width → ℕ
+size one = 1
+size (four _) = 4
+
+positive : (width : Width) → 0 < size width
+positive one = omega
+positive (four _) = omega
+
+abbrev save : Width → Memory → ℕ → ℕ → Memory
+save one = put
+save (four _) = put_word
+
+abbrev fetch : Width → Memory → ℕ → ℕ
+fetch one = byte
+fetch (four _) = word
+
+abbrev saving : Width → ℕ → Instruction
+saving one = store8
+saving (four hint) = store32_with hint
+
+abbrev fetching : Width → ℕ → Instruction
+fetching one = load8
+fetching (four hint) = load32_with hint
+
+abbrev pub Represents : Width → Bytes → ℕ → Type 0
+Represents one bytes value = ByteImage (bytes 0) (value % 256)
+Represents (four _) bytes value = WordImage bytes value
+
+effect : (width : Width) (mem : Memory) (address value : ℕ) (bytes : Bytes)
+    → Represents width bytes value
+    → StoreEffect mem (save width mem address value) address (size width) bytes
+effect one = put_effect
+effect (four _) = word_effect
+
+observed :
+    (width : Width) (mir : MirMemory) (mem : Memory) (pointer : Pointer)
+    (w : PointerImage mir mem pointer (size width))
+    → Represents width (loaded_bytes mir mem pointer w) (fetch width mem pointer.address)
+observed one mir mem pointer w =
+    let same : pointer.address + 0 ≡ pointer.address = omega in
+    let reduced : byte mem pointer.address % 256 ≡ byte mem pointer.address = omega in
+    rw (same, reduced) (load8_matches mir mem pointer 1 w omega)
+observed (four _) mir mem pointer w = load32_matches mir mem pointer w
+
+mod _ (image : Image) (s : Store) (f : Frame) (back : List Frame) (base offset addr : ℕ)
+    (address : base + offset ≡ addr) where
+  write_step : (width : Width) (value : ℕ)
+      → fits s.memory addr (size width) ≡ true
+      → step image (
+          active s
+            (record f { code = saving width offset ∷ f.code; stack = value ∷ base ∷ f.stack })
+            back)
+        ≡ active (record s { memory = save width s.memory addr value }) f back
+  write_step one _ bound = rw (address, bound) refl
+  write_step (four _) _ bound = rw (address, bound) refl
+
+  read_step : (width : Width)
+      → fits s.memory addr (size width) ≡ true
+      → step image (
+          active s
+            (record f { code = fetching width offset ∷ f.code; stack = base ∷ f.stack })
+            back)
+        ≡ active s (record f { stack = fetch width s.memory addr ∷ f.stack }) back
+  read_step one bound = rw (address, bound) refl
+  read_step (four _) bound = rw (address, bound) refl
+
+abbrev pub access : Width → BlockId → Pointer → Bool → Access
+access width id pointer writes = record {
+  location = record { block = id; addresses = range pointer.address (size width) };
   writes = writes;
   is_atomic = false;
 }
@@ -60,30 +134,33 @@ prepend_access {p} {image} {after = after} proof tail =
     segment {after = after} proof.before proof.move 0
       (subst (Path p image after) (sym proof.executes) (tail proof.memory))
 
-mod _ (p : Program) (image : Image) (world : World) (s : Store) (pointer : Pointer)
+mod _ (width : Width) (p : Program) (image : Image) (world : World) (s : Store) (pointer : Pointer)
     (align base offset : ℕ) (state : MemoryStateImage world.memory s.memory)
-    (w : PointerImage world.memory s.memory pointer 1) (awake : is_asleep world 0 ≡ false)
-    (aligned : eqb (pointer.address % align) 0 ≡ true) (address : base + offset ≡ pointer.address)
-    (ks : List Caller) (f : Frame) (back : List Frame) where
+    (w : PointerImage world.memory s.memory pointer (size width))
+    (awake : is_asleep world 0 ≡ false) (aligned : eqb (pointer.address % align) 0 ≡ true)
+    (address : base + offset ≡ pointer.address) (ks : List Caller) (f : Frame)
+    (back : List Frame) where
   pub write : (bytes : Bytes) (value : ℕ) (k : Unit {0} → Computation) (history : History)
       → w.block.writable ≡ true
-      → ByteImage (bytes 0) (value % 256)
-      → record_access 0 (access w.id pointer true) world.history ≡ done history
+      → Represents width bytes value
+      → record_access 0 (access width w.id pointer true) world.history ≡ done history
       → Transition p image
-          (requesting (store pointer 1 align bytes) k ks world)
+          (requesting (store pointer (size width) align bytes) k ks world)
           (active s
-            (record f { code = store8 offset ∷ f.code; stack = value ∷ base ∷ f.stack })
+            (record f { code = saving width offset ∷ f.code; stack = value ∷ base ∷ f.stack })
             back)
           (resumed (k tt) ks (record world {
             memory = after_store world.memory s.memory pointer w bytes;
             history = history;
           }))
-          (active (record s { memory = put s.memory pointer.address value }) f back)
+          (active (record s { memory = save width s.memory pointer.address value }) f back)
   write bytes value k history writable equal recorded =
       let stored =
-        store8_matches p.declarations.target world.memory s.memory pointer align value bytes state w
-          aligned writable equal in
-      let o = store pointer 1 align bytes in
+        store_matches p.declarations.target world.memory s.memory
+          (save width s.memory pointer.address value) pointer (size width) align bytes state w
+          (positive width) aligned writable
+          (effect width s.memory pointer.address value bytes equal) in
+      let o = store pointer (size width) align bytes in
       let after = record world {
         memory = after_store world.memory s.memory pointer w bytes;
         history = history;
@@ -93,36 +170,37 @@ mod _ (p : Program) (image : Image) (world : World) (s : Store) (pointer : Point
       record {
         before = state;
         move = schedule awake (performs (plain o) k ks tt tt after performed);
-        executes = rw (address, w.fits) refl;
+        executes = write_step image s f back base offset pointer.address address width value w.fits;
         memory = stored.1;
       }
 
-  -- The MIR continuation receives the entire load result. Only the first
-  -- byte is visible to load8, and uninitialized bytes make no numeric claim.
-  abbrev pub loaded : Bytes
-  loaded = overwrite (range 0 1) (from_offset pointer.address w.block.contents) λ _. uninit
+  -- The continuation receives the complete MIR load result. Uninitialized
+  -- bytes make no numeric claim.
+  abbrev answer : Bytes
+  answer = loaded_bytes world.memory s.memory pointer w
 
   pub read : (k : Bytes → Computation) (history : History)
-      → record_access 0 (access w.id pointer false) world.history ≡ done history
-      → ByteImage (loaded 0) (byte s.memory pointer.address)
+      → record_access 0 (access width w.id pointer false) world.history ≡ done history
+      → Represents width answer (fetch width s.memory pointer.address)
         × Transition p image
-            (requesting (load pointer 1 align) k ks world)
-            (active s (record f { code = load8 offset ∷ f.code; stack = base ∷ f.stack }) back)
-            (resumed (k loaded) ks (record world { history = history }))
-            (active s (record f { stack = byte s.memory pointer.address ∷ f.stack }) back)
+            (requesting (load pointer (size width) align) k ks world)
+            (active s
+              (record f { code = fetching width offset ∷ f.code; stack = base ∷ f.stack })
+              back)
+            (resumed (k answer) ks (record world { history = history }))
+            (active s (record f { stack = fetch width s.memory pointer.address ∷ f.stack }) back)
   read k history recorded =
-      let found = load_bytes_matches world.memory s.memory pointer 1 align w omega aligned in
-      let o = load pointer 1 align in
+      let found =
+        load_bytes_matches world.memory s.memory pointer (size width) align w (positive width)
+          aligned in
+      let o = load pointer (size width) align in
       let after = record world { history = history } in
-      let performed : perform p.declarations.target 0 (plain o) tt world ≡ done (loaded, after) =
+      let performed : perform p.declarations.target 0 (plain o) tt world ≡ done (answer, after) =
         rw (found, w.provenance, recorded) refl in
-      let same : pointer.address + 0 ≡ pointer.address = omega in
-      let observed : ByteImage (loaded 0) (byte s.memory pointer.address) =
-        rw same (load8_matches world.memory s.memory pointer 1 w omega) in
-      (observed,
+      (observed width world.memory s.memory pointer w,
         record {
           before = state;
-          move = schedule awake (performs (plain o) k ks tt loaded after performed);
-          executes = rw (address, w.fits) refl;
+          move = schedule awake (performs (plain o) k ks tt answer after performed);
+          executes = read_step image s f back base offset pointer.address address width w.fits;
           memory = state;
         })

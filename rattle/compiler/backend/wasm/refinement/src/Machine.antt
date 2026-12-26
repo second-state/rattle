@@ -6,8 +6,8 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌
 from RattleWasm.Memory use Memory, byte, fits, put, put_word, word
 from RattleWasm.Module use
     Instruction, add, block, br, br_if, call, const, discard, end_block, eq, eqz, global_get,
-    global_set, if_then, load32, load8, local_get, local_set, local_tee, loop, lt_u, mul, ne, nop,
-    otherwise, return, store32, store8, sub, unreachable
+    global_set, if_then, load32_with, load8, local_get, local_set, local_tee, loop, lt_u, mul, ne,
+    nop, otherwise, return, store32_with, store8, sub, unreachable
 pub from RattleWasm.Module use Code, Function, Image, defined, exit_host
 from native.Bool use eqb, leb, ltb
 from native.List use drop, get_elem?, length, set, take
@@ -168,9 +168,9 @@ mod _ (image : Image) (store : Store) (f : Frame) (callers : List Frame) where
   dispatch eq (b ∷ a ∷ xs) = push (cond (eqb a b) 1 0 ∷ xs)
   dispatch eqz (a ∷ xs) = push (cond (eqb a 0) 1 0 ∷ xs)
   dispatch (load8 offset) (a ∷ xs) = read 1 byte (a + offset) xs
-  dispatch (load32 offset) (a ∷ xs) = read 4 word (a + offset) xs
+  dispatch (load32_with _ offset) (a ∷ xs) = read 4 word (a + offset) xs
   dispatch (store8 offset) (x ∷ a ∷ xs) = write 1 put (a + offset) x xs
-  dispatch (store32 offset) (x ∷ a ∷ xs) = write 4 put_word (a + offset) x xs
+  dispatch (store32_with _ offset) (x ∷ a ∷ xs) = write 4 put_word (a + offset) x xs
   dispatch block _ = open_label store f callers f.code (seek false 0 f.code)
   dispatch loop _ = open_label store f callers f.code (after (loop ∷ f.code))
   dispatch if_then (x ∷ xs) =

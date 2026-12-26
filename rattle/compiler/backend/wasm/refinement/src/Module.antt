@@ -22,11 +22,28 @@ sized bytes = leb 4 128 (length bytes) ++ bytes
 abbrev pub section : ℕ → Bytes → Bytes
 section id bytes = id ∷ sized bytes
 
+-- A memory32 word instruction may specify a smaller alignment than its
+-- natural width. The hint is encoded as log2(bytes).
+pub data WordAlignment : Type 0 where
+  align1 align2 align4 : WordAlignment
+
+abbrev exponent : WordAlignment → ℕ
+exponent align1 = 0
+exponent align2 = 1
+exponent align4 = 2
+
 pub data Instruction : Type 0 where
   discard unreachable nop block loop if_then otherwise end_block return : Instruction
   sub add mul lt_u ne eq eqz : Instruction
   br br_if call local_get local_set local_tee global_get global_set const : ℕ → Instruction
-  load8 store8 load32 store32 : (offset : ℕ) → Instruction
+  load8 store8 : (offset : ℕ) → Instruction
+  load32_with store32_with : WordAlignment → (offset : ℕ) → Instruction
+
+abbrev pub load32 : ℕ → Instruction
+load32 = load32_with align4
+
+abbrev pub store32 : ℕ → Instruction
+store32 = store32_with align4
 
 -- A negative i32 uses the shortest signed encoding of its bit pattern.
 abbrev negative : (more n : ℕ) → Bytes
@@ -61,9 +78,9 @@ opcode (local_set n) = 33 ∷ leb 4 128 n
 opcode (local_tee n) = 34 ∷ leb 4 128 n
 opcode (global_get n) = 35 ∷ leb 4 128 n
 opcode (global_set n) = 36 ∷ leb 4 128 n
-opcode (load32 n) = 40 ∷ 2 ∷ leb 4 128 n
+opcode (load32_with hint n) = 40 ∷ exponent hint ∷ leb 4 128 n
 opcode (load8 n) = 45 ∷ 0 ∷ leb 4 128 n
-opcode (store32 n) = 54 ∷ 2 ∷ leb 4 128 n
+opcode (store32_with hint n) = 54 ∷ exponent hint ∷ leb 4 128 n
 opcode (store8 n) = 58 ∷ 0 ∷ leb 4 128 n
 opcode (const n) = 65 ∷ cond (ltb n 2147483648) (leb 4 64 n) (negative 4 (4294967295 - n))
 opcode eqz = [ 69 ]

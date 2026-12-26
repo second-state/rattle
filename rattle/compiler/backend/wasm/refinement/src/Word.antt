@@ -1,0 +1,119 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A Wasm word corresponds to four MIR bytes, least significant first.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
+from RattleLanguage.Bytes use Bytes, byte_number, in_range, number_bytes, range, read_number
+from RattleLanguage.Target use little_endian
+from RattleLanguage.Value use Byte, Pointer, Provenance, byte, uninit
+from RattleMemory.Memory use Memory as MirMemory
+from RattleWasm.LinearMemory use ByteImage, PointerImage, StoreEffect, load8_byte, loaded_bytes
+from RattleWasm.Memory use Memory, put_word, word
+from native.Bool use eqb
+from std.Bool use false, true
+from std.Option use Option, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub digit : ℕ → ℕ → ℕ
+digit n zero = n % 256
+digit n (suc i) = digit (n / 256) i
+
+abbrev pub WordImage : Bytes → ℕ → Type 0
+WordImage bytes n = (i : ℕ) → i < 4 → ByteImage (bytes i) (digit n i)
+
+pub encoded_word : (n : ℕ) (p : Provenance) → WordImage (number_bytes little_endian 4 n p) n
+encoded_word n p i _ = digits_match n i
+  where
+    digits_match : (v j : ℕ) → ByteImage (number_bytes little_endian 4 v p j) (digit v j)
+    digits_match v zero = omega
+    digits_match v (suc j) = digits_match (v / 256) j
+
+-- Read each byte from the actual stack of four puts, including overwrites
+-- by the higher bytes. An effective address never wraps within memory32.
+written_digit : (linear : Memory) (address value i : ℕ)
+    → i < 4
+    → (put_word linear address value).contents (address + i) ≡ digit value i
+written_digit linear address value i small =
+    let just : (j : ℕ) → eqb (address + j) (address + i) ≡ eqb j i = λ j. grind_qf in
+    let first : eqb address (address + i) ≡ eqb 0 i = grind_qf in
+    rw (just 3, just 2, just 1, first) (select value i small)
+  where
+    select : (v j : ℕ)
+        → j < 4
+        → (put_word (record linear { contents = λ k. linear.contents (address + k) }) 0 v).contents
+            j
+          ≡ digit v j
+    select v zero _ = refl
+    select v (suc zero) _ = refl
+    select v (suc (suc zero)) _ = omega
+    select v (suc (suc (suc zero))) _ = omega
+    select v (suc (suc (suc (suc j)))) small = absurd (omega only small)
+
+pub word_effect : (linear : Memory) (address value : ℕ) (bytes : Bytes)
+    → WordImage bytes value
+    → StoreEffect linear (put_word linear address value) address 4 bytes
+word_effect linear address value bytes equal = record {
+  pages = refl;
+  inside = λ q hit.
+      let i = q - address in
+      let small : i < 4 = grind_qf only hit in
+      let same : q ≡ address + i = grind_qf only hit in
+      let saved =
+        ap (put_word linear address value).contents same
+        ∙ written_digit linear address value i small in
+      subst (ByteImage (bytes i)) (sym saved) (equal i small);
+  outside = λ q miss.
+      let first : eqb address q ≡ false = grind_qf only miss in
+      let apart : (j : ℕ) → j < 4 → eqb (address + j) q ≡ false =
+        λ j small. grind_qf only (miss, small) in
+      rw (apart 3 omega, apart 2 omega, apart 1 omega, first) refl;
+}
+
+read_digit : (linear : Memory) (address i : ℕ)
+    → i < 4
+    → digit (word linear address) i ≡ linear.contents (address + i) % 256
+read_digit linear address zero _ = let same : address + 0 ≡ address = omega in rw same omega
+read_digit linear address (suc zero) _ = omega
+read_digit linear address (suc (suc zero)) _ = omega
+read_digit linear address (suc (suc (suc zero))) _ = omega
+read_digit _ _ (suc (suc (suc (suc i)))) small = absurd (omega only small)
+
+pub load32_matches :
+    (mir : MirMemory) (linear : Memory) (pointer : Pointer) (w : PointerImage mir linear pointer 4)
+    → WordImage (loaded_bytes mir linear pointer w) (word linear pointer.address)
+load32_matches mir linear pointer w i small =
+    let hit : in_range (range 0 4) i ≡ true = grind_qf only small in
+    let same : i - 0 ≡ i = omega in
+    rw (hit, same, read_digit linear pointer.address i small)
+      (load8_byte (w.block.contents (pointer.address + i)) (linear.contents (pointer.address + i))
+        (w.bytes i small))
+
+-- ByteImage intentionally makes no numeric promise about padding. Only
+-- decode a u32 when every MIR byte is initialized and in range.
+abbrev pub Initialized : Byte → Type 0
+Initialized uninit = ⊥
+Initialized (byte n _) = n < 256
+
+known : (b : Byte) (n : ℕ) → Initialized b → ByteImage b n → byte_number b ≡ some n
+known uninit _ never _ = absurd never
+known (byte v _) n bound equal = ap {B = Option ℕ} some omega
+
+pub decoded_word : (bytes : Bytes) (value : ℕ)
+    → WordImage bytes value
+    → ((i : ℕ) → i < 4 → Initialized (bytes i))
+    → read_number little_endian 4 bytes ≡ some (value % 4294967296)
+decoded_word bytes value image initialized =
+    let at : (i : ℕ) → i < 4 → byte_number (bytes i) ≡ some (digit value i) =
+      λ i small. known (bytes i) (digit value i) (initialized i small) (image i small) in
+    rw (at 0 omega, at 1 omega, at 2 omega, at 3 omega) (ap {B = Option ℕ} some omega)
+
+-- On initialized little-endian inputs, the number decoded by MIR is
+-- exactly the i32 that load32 pushes on the operand stack.
+pub decoded_load32 :
+    (mir : MirMemory) (linear : Memory) (pointer : Pointer) (w : PointerImage mir linear pointer 4)
+    → ((i : ℕ) → i < 4 → Initialized (loaded_bytes mir linear pointer w i))
+    → read_number little_endian 4 (loaded_bytes mir linear pointer w)
+      ≡ some (word linear pointer.address)
+decoded_load32 mir linear pointer w initialized =
+    decoded_word (loaded_bytes mir linear pointer w) (word linear pointer.address)
+      (load32_matches mir linear pointer w) initialized
+    ∙ ap {B = Option ℕ} some omega
