@@ -184,7 +184,8 @@ fn emit(top: u32, text: &[u8]) -> Vec<u8> {
         least_memory: (top as u64 + 16 + text.len() as u64).div_ceil(PAGE) as u32,
         segments: vec![Segment { address: top + 16, bytes: text.to_vec() }],
         stack_pointer: top,
-        start: 2,
+        start: Some(2),
+        exported: Vec::new(),
     }
     .encode()
 }

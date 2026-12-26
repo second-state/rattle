@@ -1,7 +1,0 @@
-from Prim.Native.Nat use suc, zero
-from RattleGenerated.Prelude use List, [], cond, eqb, leb, ℕ, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌∷◌
-
--- How many of the bytes are this one.
-abbrev pub count : ℕ → List ℕ → ℕ
-count wanted [] = 0
-count wanted (byte ∷ rest) = cond (eqb byte wanted) 1 0 + count wanted rest

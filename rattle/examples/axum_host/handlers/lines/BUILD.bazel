@@ -1,9 +1,0 @@
-# SPDX-License-Identifier: Apache-2.0
-
-load("//bazel:rules.bzl", "rattle_binary")
-
-# The build fails unless every proof checks. `../../build-wasm.sh` compiles the same source to WebAssembly.
-rattle_binary(
-    name = "lines",
-    deps = ["//library/std"],
-)

@@ -43,6 +43,16 @@ pub fn map(size: usize) -> usize {
     start
 }
 
+/// Room for bytes that the host passes to an exported function, which it asks for as `allocate`. Nothing
+/// gives it back, so it lasts as long as the instance.
+pub fn allocate(size: usize) -> usize {
+    let start = map(if size == 0 { 1 } else { size });
+    if start == 0 {
+        core::process::abort();
+    }
+    start
+}
+
 /// Clears what an earlier owner has written.
 fn hand_out(start: usize, size: usize) {
     let (end, used) = (start + size, read(address_of(&raw const USED)));

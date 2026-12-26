@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The handler of `POST /upper`.
+
+/// The text with its ASCII letters as capitals.
+#[total]
+pub fn upper(text: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.upper text.now }
+{
+    let mut out = Vec::new();
+    for &byte in text {
+        if byte >= b'a' && byte <= b'z' {
+            out.push(byte - 32);
+        } else {
+            out.push(byte);
+        }
+    }
+    out
+}

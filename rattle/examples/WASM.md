@@ -157,17 +157,17 @@ The **verified-write-all** workflow artifact contains the module and its report.
 
 ## Handlers in a Rust web server
 
-[`axum_host`](axum_host/README.md) is a web server in Rust, on [axum](https://github.com/tokio-rs/axum), whose request handlers are Rattle functions. axum does the routing, and each route calls one Rattle function, which is a program in one file and a module of its own. The [image above](#in-docker) compiles the handlers. Cargo then links WasmEdge into the server with the [WasmEdge Rust SDK](https://github.com/WasmEdge/wasmedge-rust-sdk) 0.19.0, and embeds the modules.
+[`axum_host`](axum_host/README.md) is a web server in Rust, on [axum](https://github.com/tokio-rs/axum), whose request handlers are Rattle functions. axum does the routing, and each route calls one Rattle function by its name. The compiler's [`--export`](../compiler/backend/wasm/README.md#exported-functions) puts those names into the module. Cargo then links WasmEdge into the server with the [WasmEdge Rust SDK](https://github.com/WasmEdge/wasmedge-rust-sdk) 0.19.0, and embeds the module.
 
 ```sh
 cd examples/axum_host
 ./build-wasm.sh            # Rattle to WebAssembly, in Docker
-cargo run --release        # the server, with WasmEdge and the modules in it
+cargo run --release        # the server, with WasmEdge and the module in it
 curl http://127.0.0.1:3000/fib/186
 curl -d 'Hello, WasmEdge' http://127.0.0.1:3000/upper
 ```
 
-The handlers are crates of plain Rattle inside the Cargo package. Each has a contract that says what it returns, and [Bazel builds a crate only if its contract is proved](axum_host/README.md#checking-the-proofs). Each request runs one handler's `main` in a fresh instance, whose argument or standard input is the request's and whose standard output is the answer.
+The handlers are a crate of plain Rattle inside the Cargo package, with no `main`. Each has a contract that says what it returns, and [Bazel builds the crate only if every contract is proved](axum_host/README.md#checking-the-proofs). The prebuilt SDK is older than `--export`, so the script builds this checkout's compiler with it first.
 
 ## Source and proofs
 

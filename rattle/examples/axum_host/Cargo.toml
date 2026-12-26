@@ -6,7 +6,7 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 publish = false
-description = "An axum server that answers requests with Rattle programs, in a WasmEdge that is linked into it"
+description = "An axum server whose routes call Rattle functions by name, in a WasmEdge that is linked into it"
 
 # This is a Cargo project of its own, and no part of a workspace above it.
 [workspace]
