@@ -88,7 +88,7 @@ def reject_change(theory, module, before, after, lemma, *, diagnostic="TypeMisma
 
 
 def main():
-    required = REFINEMENT | SCALAR | {"RattleWasm.Checks"}
+    required = REFINEMENT | SCALAR | {"RattleWasm.Checks", "RattleWasm.LinearMemory"}
     report = check(THEORY / "src", required, ROOT / "build/wasm/proofs/refinement.json")
     print(f"AnTT accepted {report['sums']['admitted']} declarations without holes or axioms.")
     check_reference()
