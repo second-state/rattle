@@ -14,9 +14,9 @@ from RattleLanguage.MemoryOp use load as mir_load, store as mir_store
 from RattleLanguage.Options use all
 from RattleLanguage.Syntax use
     Function, Statement, Ty, address_of, array_term, assign, constant, const_term, copy, deref,
-    binary, element_of, eq as equal, intrinsic, load as mir_load_value, operand, repeat, skip,
+    add, binary, element_of, eq as equal, intrinsic, load as mir_load_value, operand, repeat, skip,
     store as mir_store_value, type_term, u32, u8,
-    usize, with_storage, ◌⨾◌
+    usize, with_storage, strict, wrapping, ◌⨾◌
 from RattleLanguage.Target use address_space, little_endian, x86_64
 from RattleLanguage.Value use Pointer, bool, byte, int, no_provenance, uninit
 from RattleMachine.History use History, empty_history, record_access
@@ -193,17 +193,19 @@ truncated = refl
 -- smoke test.
 abbrev dynamic_payload : Bytes
 dynamic_payload = [
-    172, 0, 0, 0, 0, 4, 15, 0, 0, 0, 0, 6, 0, 5, 8, 0,
-    0, 0, 0, 0, 0, 0, 6, 0, 1, 0, 6, 0, 15, 17, 0, 0,
-    0, 6, 0, 5, 2, 9, 2, 2, 2, 5, 5, 2, 6, 2, 0, 4,
-    5, 5, 0, 3, 120, 0, 0, 0, 6, 1, 9, 2, 10, 108, 0, 0,
-    0, 0, 3, 27, 4, 9, 2, 2, 11, 0, 0, 0, 1, 6, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 9, 2, 0, 0, 3, 0,
-    2, 0, 1, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0,
-    2, 0, 12, 14, 0, 1, 9, 2, 2, 3, 0, 0, 0, 1, 0, 4,
-    1, 0, 12, 6, 0, 0, 1, 6, 0, 42, 0, 0, 0, 0, 0, 0,
-    0, 0, 5, 0, 0, 2, 0, 12, 14, 0, 1, 9, 2, 2, 3, 0,
-    0, 0, 1, 0, 5, 0, 0, 13, 0, 12, 6, 0, 0, 13, 0, 0
+    191, 0, 0, 0, 0, 4, 15, 0, 0, 0, 0, 6, 0, 5, 8, 0,
+    0, 0, 0, 0, 0, 0, 6, 0, 1, 0, 6, 0, 16, 18, 0, 0,
+    0, 6, 0, 5, 2, 2, 9, 2, 2, 2, 5, 5, 2, 6, 2, 0,
+    4, 5, 5, 0, 3, 138, 0, 0, 0, 6, 1, 9, 2, 11, 126, 0,
+    0, 0, 0, 4, 27, 4, 9, 2, 2, 11, 0, 0, 0, 1, 6, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 9, 2, 0, 0, 4,
+    0, 2, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 3, 2,
+    0, 0, 2, 0, 2, 1, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+    5, 0, 0, 3, 0, 13, 14, 0, 1, 9, 2, 2, 3, 0, 0, 0,
+    1, 0, 5, 1, 0, 13, 6, 0, 0, 1, 6, 0, 42, 0, 0, 0,
+    0, 0, 0, 0, 0, 6, 0, 0, 3, 0, 13, 14, 0, 1, 9, 2,
+    2, 3, 0, 0, 0, 1, 0, 6, 0, 0, 13, 0, 13, 6, 0, 0,
+    13, 0, 0
 ]
 
 abbrev dynamic_array : Ty
@@ -218,21 +220,22 @@ dynamic_function = record {
   parameters = [];
   result = Ty.int u8;
   variables = [
-    Ty.int u8, Ty.non_null, Ty.usize, dynamic_array, Ty.usize, Ty.usize,
+    Ty.int u8, Ty.non_null, Ty.usize, Ty.usize, dynamic_array, Ty.usize, Ty.usize,
     Ty.non_null, Ty.non_null, Ty.usize, Ty.int u32, Ty.unit, Ty.raw_pointer,
     Ty.non_null, Ty.non_null
   ];
   body =
     with_storage 1 dynamic_array (
-      assign 3 (intrinsic (repeat dynamic_array) [ constant (Ty.int u8) 0 ]) ⨾
-      mir_store_value (deref (copy 1) dynamic_array) (copy 3) ⨾
-      assign 2 (operand (constant usize 2)) ⨾
-      assign 4 (operand (copy 2)) ⨾
-      assign 12 (address_of (element_of (deref (copy 1) dynamic_array) (copy 4))) ⨾
-      mir_store_value (deref (copy 12) (Ty.int u8)) (constant (Ty.int u8) 42) ⨾
-      assign 5 (operand (copy 2)) ⨾
-      assign 12 (address_of (element_of (deref (copy 1) dynamic_array) (copy 5))) ⨾
-      assign 0 (mir_load_value (deref (copy 12) (Ty.int u8))) ⨾ skip
+      assign 4 (intrinsic (repeat dynamic_array) [ constant (Ty.int u8) 0 ]) ⨾
+      mir_store_value (deref (copy 1) dynamic_array) (copy 4) ⨾
+      assign 2 (operand (constant usize 1)) ⨾
+      assign 3 (binary (add strict) usize (copy 2) (constant usize 1)) ⨾
+      assign 5 (operand (copy 3)) ⨾
+      assign 13 (address_of (element_of (deref (copy 1) dynamic_array) (copy 5))) ⨾
+      mir_store_value (deref (copy 13) (Ty.int u8)) (constant (Ty.int u8) 42) ⨾
+      assign 6 (operand (copy 3)) ⨾
+      assign 13 (address_of (element_of (deref (copy 1) dynamic_array) (copy 6))) ⨾
+      assign 0 (mir_load_value (deref (copy 13) (Ty.int u8))) ⨾ skip
     ) ⨾ Statement.return (copy 0) ⨾ skip;
 }
 

@@ -6,10 +6,11 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
 from RattleDenotation.Program use Program
 from RattleLanguage.Syntax use
-    BinaryOp, Body, Function, Operand, Place, Rvalue, Statement, Term, Ty, add, address_of, assign,
+    BinaryOp, Body, Function, Mode, Operand, Place, Rvalue, Statement, Term, Ty, add, address_of,
+    assign,
     array_term, binary, block, call, constant, const_term, copy, deref, element_of, eq, exit,
     function, load, loop, lt, mul, ne, operand, repeat, return, skip, store, sub, type_term,
-    u32, u8, with_storage, wrapping, ◌⨾◌
+    u32, u8, with_storage, strict, wrapping, ◌⨾◌
 from RattleWasm.Module use Bytes
 from native.Bool use eqb, ltb
 from native.List use length
@@ -93,14 +94,17 @@ literal = do t ← ty; n ← little 8; pure (constant t n)
 abbrev arg : Read Operand
 arg = tagged [ (0, number >>= λ i. pure (copy i)), (1, literal) ]
 
-abbrev wraps : BinaryOp → Read BinaryOp
-wraps op = expect 1 >>= λ _. pure op
+abbrev modes : (Mode → BinaryOp) → Read BinaryOp
+modes op = tagged [
+  (0, pure (op strict)),
+  (1, pure (op wrapping)),
+]
 
 abbrev operator : Read BinaryOp
 operator = tagged [
-  (0, wraps (add wrapping)),
-  (1, wraps (sub wrapping)),
-  (2, wraps (mul wrapping)),
+  (0, modes add),
+  (1, modes sub),
+  (2, modes mul),
   (21, pure eq),
   (22, pure ne),
   (23, pure lt),
