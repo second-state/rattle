@@ -36,6 +36,20 @@ fn main() -> u8 {
 }
 """
 
+
+DYNAMIC_POINTER_SOURCE = """#![dialect(Rust)]
+
+fn main() -> u8 {
+    let mut bytes = [0u8; 8];
+    let pointer = bytes.as_mut_ptr();
+    let at = 2usize;
+    unsafe {
+        *pointer.add(at) = 42;
+        *pointer.add(at)
+    }
+}
+"""
+
 # WABT proposes the image. AnTT re-encodes the entire file from that image
 # and checks the caller and callee against the same build's packed MIR.
 PRELUDE = reference.IMPORTS + """from RattleBehavior.Behavior use Allows
@@ -375,6 +389,27 @@ def check_modes(module, expected, *, trap):
         diagnostic = b"execution failed: unreachable" in log if trap else not log
         if result.returncode != expected or not diagnostic:
             raise SystemExit(f"unexpected {mode} outcome: {result}")
+
+
+def check_dynamic_pointer_codegen():
+    """Exercise the compiler path that computes an i64 pointer offset."""
+    with tempfile.TemporaryDirectory() as work:
+        folder = Path(work)
+        source = folder / "dynamic_pointer.rt"
+        module = folder / "dynamic_pointer.wasm"
+        source.write_text(DYNAMIC_POINTER_SOURCE)
+        subprocess.run(["./wasm.sh", source, module, "--stack-size", "64"],
+                       cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+        wat = subprocess.check_output(["wasm2wat", "--no-debug-names", module], text=True)
+        bodies = wat.split("\n  (func ")[1:]
+        body = next((body for body in bodies
+                     if body.count("i32.wrap_i64") >= 2
+                     and "i32.store8" in body and "i32.load8_u" in body), "")
+        if (body.count("i32.wrap_i64") < 2 or "i32.store8" not in body
+                or "i32.load8_u" not in body):
+            raise SystemExit("dynamic pointer lowering lost its Wasm32 address conversion")
+        check_modes(module, 42, trap=False)
+        print("Compiler, Wasm32 lowering and WasmEdge agree for a computed pointer offset.")
 
 
 def exercise(theory, folder, x, stack, expected, caller=Caller(), *, exact_steps=None):
@@ -962,6 +997,7 @@ def check_frame_chains(theory):
 
 
 def main(theory):
+    check_dynamic_pointer_codegen()
     check_accesses(theory)
     check_slot(theory)
     check_pair(theory)
