@@ -4,10 +4,10 @@
 -- byte-addressed linear memory.  The relation is intentionally explicit
 -- about the assumptions that a code-generation proof must discharge.
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
-from RattleLanguage.Bytes use Bytes, end_of, from_offset, is_inside, overwrite, range
+from RattleLanguage.Bytes use Bytes, end_of, from_offset, in_range, is_inside, overwrite, range
 from RattleLanguage.Options use all
 from RattleLanguage.Target use Target, address_space
-from RattleLanguage.Value use BlockId, Byte, Pointer, byte, uninit
+from RattleLanguage.Value use BlockId, Byte, Pointer, Provenance, byte, uninit
 from RattleMemory.Memory use
     Block, Memory as MirMemory, allocate, block_id, is_clear_of, load_bytes, pointer_into,
     store_bytes
@@ -149,6 +149,110 @@ pub byte_after_put : (linear : WasmMemory) (address value : ℕ)
     → (put linear address value).contents address ≡ value % 256
 byte_after_put linear address value _ =
     let same : eqb address address ≡ true = grind_qf in rw same refl
+
+put_at : (linear : WasmMemory) (address value q : ℕ)
+    → eqb address q ≡ true
+    → (put linear address value).contents q ≡ value % 256
+put_at linear address value q selected = rw selected refl
+
+put_initialized_at :
+    (block : Block) (linear : WasmMemory) (address value number : ℕ) (provenance : Provenance)
+    (image : BlockImage block linear)
+    → value % 256 ≡ number % 256
+    → (offset : ℕ)
+    → offset < block.addresses.size
+    → ByteImage
+        ((record block {
+          contents = overwrite (range address 1) (λ _. byte number provenance) block.contents;
+        }).contents (block.addresses.start + offset))
+        ((put linear address value).contents (block.addresses.start + offset))
+put_initialized_at block linear address value number provenance image equal offset small =
+    go (eqb address (block.addresses.start + offset)) refl
+  where
+    go : (choice : Bool) → eqb address (block.addresses.start + offset) ≡ choice
+        → ByteImage
+            ((record block {
+              contents = overwrite (range address 1) (λ _. byte number provenance) block.contents;
+            }).contents (block.addresses.start + offset))
+            ((put linear address value).contents (block.addresses.start + offset))
+    go true selected =
+      let written :
+          (put linear address value).contents (block.addresses.start + offset)
+            ≡ value % 256 = put_at linear address value (block.addresses.start + offset) selected in
+      grind_qf only (selected, written, equal)
+    go false selected =
+      let outside :
+          in_range (range address 1) (block.addresses.start + offset) ≡ false =
+        grind_qf only selected in
+      let unchanged :
+          (put linear address value).contents (block.addresses.start + offset)
+            ≡ linear.contents (block.addresses.start + offset) = rw selected refl in
+      grind_qf only (outside, unchanged, image.bytes offset small)
+
+pub put_initialized_matches :
+    (block : Block) (linear : WasmMemory) (address value number : ℕ) (provenance : Provenance)
+    (image : BlockImage block linear)
+    → is_inside (range address 1) block.addresses ≡ true
+    → value % 256 ≡ number % 256
+    → BlockImage
+        (record block {
+          contents = overwrite (range address 1) (λ _. byte number provenance) block.contents;
+        })
+        (put linear address value)
+put_initialized_matches block linear address value number provenance image inside equal = record {
+  fits = image.fits;
+  no_holes = image.no_holes;
+  bytes = λ offset small.
+    put_initialized_at block linear address value number provenance image equal offset small;
+}
+
+put_uninit_at :
+    (block : Block) (linear : WasmMemory) (address value : ℕ)
+    (image : BlockImage block linear)
+    → (offset : ℕ)
+    → offset < block.addresses.size
+    → ByteImage
+        ((record block {
+          contents = overwrite (range address 1) (λ _. uninit) block.contents;
+        }).contents (block.addresses.start + offset))
+        ((put linear address value).contents (block.addresses.start + offset))
+put_uninit_at block linear address value image offset small =
+    go (eqb address (block.addresses.start + offset)) refl
+  where
+    go : (choice : Bool) → eqb address (block.addresses.start + offset) ≡ choice
+        → ByteImage
+            ((record block {
+              contents = overwrite (range address 1) (λ _. uninit) block.contents;
+            }).contents (block.addresses.start + offset))
+            ((put linear address value).contents (block.addresses.start + offset))
+    go true selected =
+      let inside :
+          in_range (range address 1) (block.addresses.start + offset) ≡ true =
+        grind_qf only selected in
+      rw inside tt
+    go false selected =
+      let outside :
+          in_range (range address 1) (block.addresses.start + offset) ≡ false =
+        grind_qf only selected in
+      let unchanged :
+          (put linear address value).contents (block.addresses.start + offset)
+            ≡ linear.contents (block.addresses.start + offset) = rw selected refl in
+      grind_qf only (outside, unchanged, image.bytes offset small)
+
+pub put_uninit_matches :
+    (block : Block) (linear : WasmMemory) (address value : ℕ)
+    (image : BlockImage block linear)
+    → is_inside (range address 1) block.addresses ≡ true
+    → BlockImage
+        (record block {
+          contents = overwrite (range address 1) (λ _. uninit) block.contents;
+        })
+        (put linear address value)
+put_uninit_matches block linear address value image inside = record {
+  fits = image.fits;
+  no_holes = image.no_holes;
+  bytes = λ offset small. put_uninit_at block linear address value image offset small;
+}
 
 load8_byte :
     (source : Byte) (actual : ℕ) → ByteImage source actual → ByteImage source (actual % 256)

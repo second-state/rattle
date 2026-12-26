@@ -4,7 +4,7 @@
 from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌<◌
 from RattleDenotation.Context use Context
 from RattleDenotation.Expressions use update
-from RattleLanguage.Bytes use end_of, from_offset, overwrite, range
+from RattleLanguage.Bytes use end_of, from_offset, is_inside, overwrite, range
 from RattleLanguage.Options use all
 from RattleLanguage.Syntax use
     Statement, Ty, assign, binary, constant, copy, eq as equal, operand, skip, u32, ◌⨾◌
@@ -17,8 +17,8 @@ from RattleMemory.Memory use
 from RattleMemory.Result use done
 from RattleWasm.LinearMemory use
     AllocationImage, BlockImage, ByteImage, MemoryImage, PointerImage, allocate_matches,
-    byte_after_put, load8_matches, load_bytes_matches, store_bytes_matches, word_after_put_word,
-    word_matches
+    byte_after_put, load8_matches, load_bytes_matches, put_initialized_matches,
+    put_uninit_matches, store_bytes_matches, word_after_put_word, word_matches
 from RattleWasm.Invariant use MemoryRelation
 from RattleWasm.Locals use
     Agrees, Layout, Prefix, assign_local, bit, combine, equality, is_word, literal, load, local,
@@ -273,6 +273,26 @@ unfolding pointer_image_one
 stored_mir =
     store_bytes_matches mir_memory linear_memory wasm_pointer 1 1 (λ _. byte 7 no_provenance)
       pointer_image_one omega grind_qf grind_qf
+
+stored_initialized_image :
+    BlockImage
+      (record memory_block {
+        contents = overwrite (range 0 1) (λ _. byte 7 no_provenance) memory_block.contents;
+      })
+      (put linear_memory 0 7)
+stored_initialized_image =
+    let inside : is_inside (range 0 1) memory_block.addresses ≡ true = grind_qf in
+    put_initialized_matches memory_block linear_memory 0 7 7 no_provenance block_image inside refl
+
+stored_uninit_image :
+    BlockImage
+      (record memory_block {
+        contents = overwrite (range 0 1) (λ _. uninit) memory_block.contents;
+      })
+      (put linear_memory 0 7)
+stored_uninit_image =
+    let inside : is_inside (range 0 1) memory_block.addresses ≡ true = grind_qf in
+    put_uninit_matches memory_block linear_memory 0 7 block_image inside
 
 two_assignments : (c : Context) (scratch a b : ℕ)
     → a < 4294967296
