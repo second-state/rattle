@@ -20,7 +20,7 @@ The machine assumes a validated, instantiated module with i32 parameters and mut
 
 [Simulation.antt](src/Simulation.antt) follows the native [function simulation](../../refinement/function/src/Function.antt) design. The native [Processor](../../refinement/function/src/Processor.antt) interface expects a byte-addressed executable image, per-instruction memory rights and a witness table cache. Wasm has indexed functions, structured labels and separate linear memory. We relate its states directly to [RattleMachine](../../../../logic/semantics/machine/src/Machine.antt) and reuse [RattleBehavior.Allows](../../refinement/behavior/src/Behavior.antt).
 
-[Invariant.antt](src/Invariant.antt) defines the reusable `StateInvariant` interface. It packages the initial MIR state, its `StartsIn` witness, a relation between MIR and Wasm states, and the relation at the launched Wasm state. `Simulation` consumes this package and adds the progress-preserving `advance` rule. Scalar proofs now provide this same interface, so later memory and ABI refinements can reuse the simulation theorem without changing its state boundary.
+[Invariant.antt](src/Invariant.antt) defines the reusable `StateInvariant` interface. It packages the initial MIR state, its `StartsIn` witness, a relation between MIR and Wasm states, and the relation at the launched Wasm state. `MemoryRelation` and `MemoryStateInvariant` add the concrete `MemoryImage` obligation to every related active-state pair without changing existing scalar certificates. `Simulation` consumes the base package and adds the progress-preserving `advance` rule. Scalar proofs now provide this same interface, so later memory and ABI refinements can reuse the simulation theorem without changing its control-state boundary.
 
 1. Supply an initial MIR state satisfying `StartsIn` and an invariant relating it to the launched Wasm state.
 2. At every live synchronization point, advance both sides. A `Move` consists of one or more genuine single-thread MIR scheduling steps. Wasm takes one step plus a finite delay. Every intervening step decreases the remaining delay.
@@ -187,7 +187,7 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] Define a reusable MIR state and Wasm state invariant for execution simulations.
 - [x] Define the explicit MIR block and provenance pointer boundary for Wasm32 linear memory.
 - [ ] Allow independently computed operands, branching between calls and computed exit bytes.
-- [ ] Relate MIR allocations, provenance and 64-bit pointers to Wasm32 linear memory. Prove the loader and link the general function list to the full binary.
+- [ ] Relate MIR allocations, provenance and 64-bit pointers to Wasm32 linear memory. The successful allocation result now has an append-preserving `MemoryImage` and `PointerImage` witness, and `MemoryStateInvariant` exposes the state-level obligation. The loader, memory transition rules and pointer-width proof remain open. Link the general function list to the full binary.
 - [ ] Define how traps, resource refusals, divergence and scheduling relate to MIR. Restrict claims to supported programs until the serial scheduler can justify the required progress properties.
 
 ## Reproduce the checks

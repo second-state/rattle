@@ -10,6 +10,8 @@ from RattleLanguage.Syntax use
     Statement, Ty, assign, binary, constant, copy, eq as equal, operand, skip, u32, ◌⨾◌
 from RattleLanguage.Target use address_space, x86_64
 from RattleLanguage.Value use Pointer, bool, byte, no_provenance, uninit
+from RattleMachine.History use empty_history
+from RattleMachine.Machine use running
 from RattleMemory.Memory use
     Block, Memory as MirMemory, is_clear_of, load_bytes, new_block, pages, pointer_into, store_bytes
 from RattleMemory.Result use done
@@ -17,6 +19,7 @@ from RattleWasm.LinearMemory use
     AllocationImage, BlockImage, ByteImage, MemoryImage, PointerImage, allocate_matches,
     byte_after_put, load8_matches, load_bytes_matches, store_bytes_matches, word_after_put_word,
     word_matches
+from RattleWasm.Invariant use MemoryRelation
 from RattleWasm.Locals use
     Agrees, Layout, Prefix, assign_local, bit, combine, equality, is_word, literal, load, local,
     sequence, single
@@ -208,6 +211,12 @@ base_memory_image = record {
     let same : block ≡ memory_block = grind_qf only found in
     subst (λ b. BlockImage b linear_memory) (sym same) block_image;
 }
+
+memory_state_relation :
+    MemoryRelation
+      (running [] (record { memory = mir_memory; history = empty_history; sleepers = []; trace = [] }))
+      (active (record { globals = []; memory = linear_memory }) (frame [] [] false) [])
+memory_state_relation = base_memory_image
 
 abbrev allocation_block : Block
 allocation_block = new_block pages (range 4 4) λ _. byte 0 no_provenance
