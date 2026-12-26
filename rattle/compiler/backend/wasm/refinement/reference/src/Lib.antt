@@ -1,0 +1,87 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Interpret the very same payloads using the compiler's packed format
+-- and the MIR semantics used in its specification.
+from Prim.Native.Nat use ℕ
+from Rattle.encoding.specs.File use read_all
+from Rattle.mir.specs.Formats.PackedPackedFunction use format
+from Rattle.mir.specs.Items use function_of
+from Rattle.mir.specs.Types.PackedPackedFunction use PackedFunction
+from RattleBehavior.Behavior use Source
+from RattleLanguage.Syntax use Function
+use RattleWasm.Command
+from RattleWasm.Command use ExecutionOf
+use RattleWasm.File
+from RattleWasm.Mir use command
+from RattleWasm.Module use Bytes, Image
+from RattleWasm.Packed use Table, decode, lookup, lookup_with
+from std.List use List, [], ◌∷◌
+from std.Option use Option, map, none, some
+from std.Path use ap, fun_ext, refl, subst, ◌≡◌
+
+abbrev pub reference : Bytes → Option Function
+reference bytes = map function_of (read_all format bytes)
+
+-- Two rejections do not establish correspondence.
+abbrev Matches : Bytes → Option PackedFunction → Type 0
+Matches _ none = ⊥
+Matches bytes (some item) = decode bytes ≡ some (function_of item)
+
+abbrev pub Agrees : Bytes → Type 0
+Agrees bytes = Matches bytes (read_all format bytes)
+
+-- The second premise is exactly the postcondition of encoding::to_payload.
+pub payload : (bytes : Bytes) (item : PackedFunction)
+    → Agrees bytes
+    → read_all format bytes ≡ some item
+    → decode bytes ≡ some (function_of item)
+payload bytes item checked encoded = subst (Matches bytes) encoded checked
+
+agreement : (bytes : Bytes) (item : Option PackedFunction)
+    → Matches bytes item
+    → decode bytes ≡ map function_of item
+agreement _ none bad = absurd bad
+agreement _ (some _) ok = ok
+
+abbrev pub Aligned : Table → Type 0
+Aligned [] = Unit
+Aligned (pair ∷ rest) = Agrees pair.1 × Aligned rest
+
+-- Include absent IDs and preserve the order of lookups.
+pub functions : (entries : Table)
+    → Aligned entries
+    → (id : ℕ) → lookup entries id ≡ lookup_with reference entries id
+functions [] _ _ = refl
+functions (pair ∷ rest) ok id =
+    rw (agreement pair.1 (read_all format pair.1) ok.0, functions rest ok.1 id) refl
+
+abbrev pub source : Table → ℕ → ℕ → Source
+source entries main stack = command (lookup_with reference entries) main stack
+
+pub same_source : (entries : Table) (main stack : ℕ)
+    → Aligned entries
+    → Command.source entries main stack ≡ source entries main stack
+same_source entries main stack ok =
+    ap (λ fs. command fs main stack) (fun_ext (functions entries ok))
+
+pub record Certificate (bytes : Bytes) (entries : Table) (main stack : ℕ) (image : Image)
+    (root fuel : ℕ) (labels : List Bytes) : Type 1 where
+  pub emitted : File.binary image root stack labels ≡ some bytes
+  pub aligned : Aligned entries
+  pub refines : ExecutionOf (source entries main stack) stack image root fuel
+
+pub certify :
+    {bytes : Bytes} {entries : Table} {main stack : ℕ} {image : Image} {root fuel : ℕ}
+    {labels : List Bytes}
+    → Aligned entries
+    → File.Certificate bytes entries main stack image root fuel labels
+    → Certificate bytes entries main stack image root fuel labels
+certify {entries = entries} {main = main} {stack = stack} {image = image} {root = root}
+      {fuel = fuel} ok file =
+    record {
+      emitted = file.emitted;
+      aligned = ok;
+      refines =
+          subst (λ src. ExecutionOf src stack image root fuel) (same_source entries main stack ok)
+            file.refines;
+    }

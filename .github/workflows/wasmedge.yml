@@ -79,6 +79,7 @@ jobs:
           name: wasmedge-proof-report
           path: |
             rattle/build/wasm/proofs/refinement.json
+            rattle/build/wasm/proofs/reference.json
             rattle/build/wasm/proofs/write.json
             rattle/build/wasm/proofs/hello.json
             rattle/build/wasm/proofs/whole.json

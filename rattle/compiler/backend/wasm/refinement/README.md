@@ -55,7 +55,15 @@ The [machine test](../../../../tests/wasm/machine.py) passes `--project-mir main
 
 [Packed.antt](src/Packed.antt) decodes these bytes into the function table used by the MIR machine. The test proposes the three helper IDs in discovery order. AnTT checks every lookup, including the IDs embedded in the calls, the entry, type terms, parameters, result, all local types and the complete nested bodies. The injective layout for `count` maps MIR local 0 to Wasm local 0, return local 1 to slot 7 and locals 2 through 7 to slots 1 through 6. The unused scratch locals remain uninitialized. Wasm slot 8 holds the saved stack pointer.
 
-This diagnostic limits the projection to 32 functions with at most 4096 payload bytes each. The decoder accepts a scalar subset with direct calls, `Entry::Start`, no generic parameters and at most 16 nested body levels including the outermost body. Unsupported tags, malformed lengths and trailing bytes fail the lookup. We trust the selection and extraction of the packed items and the correspondence of this decoder to the compiler's [MIR format](../../../mir/src/packed.rt).
+This diagnostic limits the projection to 32 functions with at most 4096 payload bytes each. The decoder accepts a scalar subset with direct calls, `Entry::Start`, no generic parameters and at most 16 nested body levels including the outermost body. Unsupported tags, malformed lengths and trailing bytes fail the lookup.
+
+### Checking against the compiler's MIR semantics
+
+[RattleWasmReference](reference/src/Lib.antt) reads the same bytes with the compiler's [`read_all`](../../../encoding/specs/File.antt) and [`PackedFunction` format](../../../mir/specs/Formats/PackedPackedFunction.antt). For every row, `Aligned` requires a successful parse and equality of the scalar decoder's result with the compiler's [`function_of`](../../../mir/specs/Items.antt) applied to that item. If both decoders reject a row, the proof fails. The `payload` lemma relates this check to the postcondition of [`encoding::to_payload`](../../../encoding/src/file.rt).
+
+For any table satisfying `Aligned`, induction proves that every function lookup agrees, including a lookup of a missing ID. The resulting equality of MIR sources transports the simulation, progress bound and all successful exits to the compiler's interpretation of the table. The certificate retains the equality with the entire Wasm file. AnTT checks each concrete table independently. Agreement on arbitrary input bytes remains open.
+
+[The test harness](../../../../tests/wasm/reference.py) uses the [native recheck script](../../../../bootstrap/recheck/claim.sh) to stage the compiler specs and their [type declarations](../../../../bootstrap/recheck/README.md#what-is-trusted) in a private directory. We trust those declarations, the selection and extraction of packed items, and the closed program context in [`Mir.command`](src/Mir.antt). The proof job checks a small table before building the compiler. It rejects a truncated row, trailing data and an unsupported generic function. Integration also changes the meaning of `<` in a private copy of the compiler specs. The scalar execution still succeeds, but the correspondence proof must fail and block the certificate.
 
 ### Checking a complete scalar command
 
@@ -171,7 +179,8 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] [Decode the compiler's packed MIR](#from-packed-mir-to-the-call-theorem) for `count` and its three callees. Check the bodies, local layout and function table used by the instruction rules.
 - [x] [Compose the `count` call with its caller, entry and exit paths](#checking-a-complete-scalar-command). Check the complete scalar module and prove the observed result.
 - [x] [Compose chains of unary and binary calls](#checking-a-complete-scalar-command) with result forwarding, three comparisons and joined, direct or early returns.
-- [ ] Allow independently computed operands, branching between calls and computed exit bytes. Connect packed function decoding to the compiler's reference MIR semantics.
+- [x] [Check each packed function against the compiler's reference MIR semantics](#checking-against-the-compilers-mir-semantics) and transport the scalar command proof to that source.
+- [ ] Allow independently computed operands, branching between calls and computed exit bytes.
 - [ ] Relate MIR allocations, provenance and 64-bit pointers to Wasm32 linear memory. Prove the loader and link the general function list to the full binary.
 - [ ] Define how traps, resource refusals, divergence and scheduling relate to MIR. Restrict claims to supported programs until the serial scheduler can justify the required progress properties.
 

@@ -11,6 +11,45 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "compiler/cli/wasm"))
 from checker import (ANTT, HELLO, REFINEMENT, ROOT, SCALAR, THEORY, WHOLE, WRITE, check, check_contract,
                      ensure_table, project, rebased, write_project)
+import reference
+
+
+def check_reference():
+    # A packed unit function with no arguments, locals or statements.
+    # This runs in the proof job before the Rattle compiler is available.
+    valid = bytes([7]) + bytes(10)
+    imports = reference.IMPORTS + """from RattleWasm.Packed use decode
+from RattleWasmReference use reference
+from std.List use [], ◌∷◌
+from std.Option use IsSome, none
+from std.Path use refl, ◌≡◌
+"""
+    with tempfile.TemporaryDirectory() as work:
+        theory = reference.prepare(Path(work))
+        proof = theory / "Lib.antt"
+        proof.write_text(imports + reference.alignment({1: valid, 2: valid}))
+        report = check(theory, reference.REFERENCE | {"WasmCertificate"},
+                       ROOT / "build/wasm/proofs/reference.json", declared=True)
+        if "aligned" not in report["declared"]["WasmCertificate"]:
+            sys.exit("missing packed MIR correspondence check")
+        print("AnTT checked scalar decoding against the compiler's packed MIR semantics.")
+        # Both decoders reject the first two changes. The compiler accepts
+        # one generic parameter, which the scalar decoder does not support.
+        for change, bad, accepted in [("truncated payload", valid[:-1], False),
+                                      ("trailing byte", valid + b"\0", False),
+                                      ("generic function", valid[:4] + b"\1" + valid[5:], True)]:
+            data = reference.literal(bad)
+            result = f"IsSome (reference {data})" if accepted else f"reference {data} ≡ none"
+            proof.write_text(imports + f"""
+scalar_rejects : decode {data} ≡ none
+scalar_rejects = refl
+
+compiler_result : {result}
+{reference.UNFOLDING}
+compiler_result = {"tt" if accepted else "refl"}
+""" + reference.alignment({1: valid, 2: bad}))
+            reference.expect_failure(theory, "aligned")
+            print(f"AnTT rejected the {change} in the second row.")
 
 
 def check_write():
@@ -52,6 +91,7 @@ def main():
     required = REFINEMENT | SCALAR | {"RattleWasm.Checks"}
     report = check(THEORY / "src", required, ROOT / "build/wasm/proofs/refinement.json")
     print(f"AnTT accepted {report['sums']['admitted']} declarations without holes or axioms.")
+    check_reference()
     reject_change("machine", "Machine", "(a + b) % 4294967296", "(a * b) % 4294967296", "addition")
     reject_change("machine", "Machine", "ltb a b", "ltb b a", "less")
     reject_change("machine", "Machine", "{ locals = set f.locals i x }", "{ locals = f.locals }",

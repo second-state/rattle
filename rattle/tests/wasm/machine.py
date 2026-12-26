@@ -14,7 +14,8 @@ from finish import run_modes
 from imports import module_imports
 
 sys.path.insert(0, str(ROOT / "compiler/cli/wasm"))
-from checker import ANTT, SCALAR, check, project
+from checker import SCALAR, check
+import reference
 
 
 SOURCE = """fn count(mut x: u32) -> u32 {
@@ -37,7 +38,7 @@ fn main() -> u8 {
 
 # WABT proposes the image. AnTT re-encodes the entire file from that image
 # and checks the caller and callee against the same build's packed MIR.
-PRELUDE = """from RattleBehavior.Behavior use Allows
+PRELUDE = reference.IMPORTS + """from RattleBehavior.Behavior use Allows
 from RattleDenotation.Program use Program
 from RattleLanguage.Syntax use
     Ty, add as plus, constant, copy, eq as equal, lt as less_than, mul as times, ne as not_equal, sub as minus,
@@ -49,7 +50,7 @@ from RattleWasm.Count use Names, increase as add_arm, layout, triple as mul_arm
 from RattleWasm.CountCall use Call, cost, function as count_function, refine as refine_count
 from RattleWasm.Entry use Test, direct, early, entry as entry_function, joined
 from RattleWasm.Execution use Gives, exit_of, normal, outcome, proc_exit, trap
-from RattleWasm.File use Certificate, binary
+from RattleWasm.File use binary
 from RattleWasm.Guard use AtGuard, at, at_guard
 from RattleWasm.Join use Arm, Implements, RefinesIf, join
 from RattleWasm.Leaf use ArithmeticCall, function as helper, wrapping_call
@@ -60,11 +61,12 @@ from RattleWasm.Module use
     Bytes, Code, Image, add, block, br, call, const, defined, end_block, eq,
     exit_host, global_get, global_set, if_then, local_get, local_set, local_tee, loop,
     lt_u, mul, ne, otherwise, return, sub, unreachable
-from RattleWasm.Packed use Table, lookup, projected
+from RattleWasm.Packed use lookup, projected
 from RattleWasm.Scalar use ImplementsCall, addition, apply_helper, multiplication, subtraction
 from RattleWasm.Stages use Inputs, binary as pair_args, one, two, unary
 from RattleWasm.Status use Linked
 from RattleWasm.Termination use terminal
+from RattleWasmReference use Certificate, certify, source as compiler_source
 from native.Bool use eqb, ltb
 from native.List use take
 from std.Bool use false, true
@@ -178,12 +180,7 @@ def mir_table(table, x, caller, names, stages):
     # decoded root must target precisely these IDs in these positions.
     main, root, *_ = table
     op, instruction, predicate, comparison = COMPARISONS[caller.comparison]
-    entries = ",\n    ".join(f"({key}, [ {', '.join(map(str, data))} ])"
-                             for key, data in table.items())
-    text = f"""
-abbrev entries : Table
-entries = [ {entries} ]
-
+    text = reference.alignment(table) + f"""
 abbrev test : Test
 test = record {{
     stages = {stages}; returns = {caller.returns};
@@ -336,9 +333,9 @@ certificate =
     let p = (source entries {main} {stack}).program in
     let checked = prove entries {main} {root} {stack} program {entry} {count} test cost
         omega omega mir_main linked (count_call p) {rules} in
-    (checked.0, record {{ emitted = encoded; refines = checked.1 }})
+    (checked.0, certify aligned (record {{ emitted = encoded; refines = checked.1 }}))
 
-sample : Allows (source entries {main} {stack}) (λ _ _. false) (terminal {expected} [])
+sample : Allows (compiler_source entries {main} {stack}) (λ _ _. false) (terminal {expected} [])
 sample = certificate.1.refines.all_exits {fuel} {expected}
     (exit_of (run program {fuel} (initial program {entry} {stack})) {expected} (subst (λ end. Gives end {expected}) (sym executed) refl))
 """
@@ -364,16 +361,16 @@ def build(folder, text, stack):
     return module, table
 
 
-def exercise(folder, x, stack, expected, caller=Caller(), *, exact_steps=None):
+def exercise(theory, folder, x, stack, expected, caller=Caller(), *, exact_steps=None):
     module, table = build(folder, caller.source(x), stack)
     ordinary = folder / "ordinary.wasm"
     output = subprocess.check_output(["./wasm.sh", folder / "loops.rt", ordinary,
                                       "--stack-size", str(stack)], cwd=ROOT)
     if output or ordinary.read_bytes() != module.read_bytes():
         raise SystemExit("projecting MIR changed ordinary codegen")
-    theory = project(folder, model(module, table, x, stack, expected, caller, exact_steps))
-    report = check(theory, SCALAR | {"WasmCertificate"}, declared=True)
-    required = {"encoded", "linked", "mir_main", "count_call", "executed"}
+    (theory / "Lib.antt").write_text(model(module, table, x, stack, expected, caller, exact_steps))
+    report = check(theory, SCALAR | reference.REFERENCE | {"WasmCertificate"}, declared=True)
+    required = {"aligned", "encoded", "linked", "mir_main", "count_call", "executed"}
     required.update({"certificate", "sample"} if stack >= 32 else {"guard_trap"})
     if exact_steps is not None:
         required.add("before_exit")
@@ -389,28 +386,15 @@ def exercise(folder, x, stack, expected, caller=Caller(), *, exact_steps=None):
     return module, table
 
 
-def reject(module, table, change, lemma, *dependent, caller=Caller()):
+def reject(theory, module, table, change, lemma, *dependent, caller=Caller()):
     # Bounded execution must still check. Require the exact failure and
     # every skipped dependent up through the observable behavior.
-    with tempfile.TemporaryDirectory() as work:
-        theory = project(Path(work), model(module, table, 2, 32, 0, caller))
-        result = subprocess.run([ANTT, "report", "--no-cache", theory], stdout=subprocess.PIPE)
-        report = json.loads(result.stdout)
-        proof = next(m for m in report["modules"] if m["name"] == "WasmCertificate")
-        failures = {d["name"]: (d["status"], [e["kind"] for e in d["errors"]],
-                                d["depends_on_unadmitted"])
-                    for d in proof["declaration_reports"] if d["status"] in ("rejected", "skipped")}
-        dependent = (*dependent, "certificate", "sample")
-        expected = {lemma: ("rejected", ["TypeMismatch"], [])}
-        for parent, child in zip((lemma, *dependent), dependent):
-            expected[child] = ("skipped", ["DependsOnUnadmitted"], [parent])
-        if (result.returncode != 1 or report["verdict"] != "rejected:user"
-                or report["sums"]["not_admitted"] != len(expected) or failures != expected):
-            raise SystemExit(f"expected {expected}, got {failures}")
-        print(f"AnTT rejected {change} at {lemma} despite the matching sample exit.")
+    (theory / "Lib.antt").write_text(model(module, table, 2, 32, 0, caller))
+    reference.expect_failure(theory, lemma, *dependent, "certificate", "sample")
+    print(f"AnTT rejected {change} at {lemma} despite the matching sample exit.")
 
 
-def reject_changed_site(module, table, before, after, lemma, *dependent, caller=Caller()):
+def reject_changed_site(theory, module, table, before, after, lemma, *dependent, caller=Caller()):
     # Each source edit preserves the sample exit. Cross the two builds
     # to isolate the MIR check from the instruction proof and vice versa.
     with tempfile.TemporaryDirectory() as work:
@@ -419,14 +403,14 @@ def reject_changed_site(module, table, before, after, lemma, *dependent, caller=
             raise ValueError(f"ambiguous change to {before}")
         changed = source.replace(before, after)
         other, mir = build(Path(work), changed, 32)
-        reject(other, table, f"Wasm for {after}", lemma, *dependent, caller=caller)
+        reject(theory, other, table, f"Wasm for {after}", lemma, *dependent, caller=caller)
         if lemma == "linked":
-            reject(module, mir, f"MIR for {after}", "mir_main", caller=caller)
+            reject(theory, module, mir, f"MIR for {after}", "mir_main", caller=caller)
         else:
-            reject(module, mir, f"MIR for {after}", "mir_root", "count_call", caller=caller)
+            reject(theory, module, mir, f"MIR for {after}", "mir_root", "count_call", caller=caller)
 
 
-def check_chains():
+def check_chains(theory):
     # count(2) = 4, count(4 + 1) = 30. Both frames fit exactly even when
     # the caller alternates between the loop and the binary helpers.
     stages = (("add", 1), ("count", None), ("mul", 3))
@@ -440,17 +424,17 @@ def check_chains():
         (0, 32, 134, Caller((("sub", 1),), "==", 0, hit=134, returns="early")),
     ]:
         with tempfile.TemporaryDirectory() as work:
-            exercise(Path(work), x, stack, expected, caller)
+            exercise(theory, Path(work), x, stack, expected, caller)
 
     caller = Caller(stages, "==", 42, returns="early")
     with tempfile.TemporaryDirectory() as work:
         folder = Path(work)
         # The zero exit uses all 23 steps in finish. Check both sides
         # of the resulting bound, independently of the call proof.
-        module, table = exercise(folder, 2, 32, 0, caller, exact_steps=360)
+        module, table = exercise(theory, folder, 2, 32, 0, caller, exact_steps=360)
         for before, after in [("wrapping_add(1)", "wrapping_add(2)"), ("== 42", "< 42"),
                               ("return 42", "return 43")]:
-            reject_changed_site(module, table, before, after, "linked", caller=caller)
+            reject_changed_site(theory, module, table, before, after, "linked", caller=caller)
 
         # Feed the second count from temporary 5 instead of 4. Both are
         # initialized and neither value makes the final comparison true.
@@ -460,7 +444,7 @@ def check_chains():
         if table[main].count(before) != 1:
             raise ValueError("ambiguous forwarded MIR operand")
         changed = {**table, main: table[main].replace(before, prefix + bytes([5]))}
-        reject(module, changed, "forwarded MIR operand", "mir_main", caller=caller)
+        reject(theory, module, changed, "forwarded MIR operand", "mir_main", caller=caller)
 
         # A tee to the wrong slot still forwards the operand on the stack.
         body = module.read_bytes()
@@ -469,10 +453,10 @@ def check_chains():
             raise ValueError("ambiguous forwarding tee")
         other = folder / "wrong-slot.wasm"
         other.write_bytes(body.replace(tee, b"\x22\x00\x10"))
-        reject(other, table, "forwarding tee", "linked", caller=caller)
+        reject(theory, other, table, "forwarding tee", "linked", caller=caller)
 
 
-def reject_changed_mir(module, table):
+def reject_changed_mir(theory, module, table):
     main, root, add, mul, sub = table
     # Keep the byte lengths and syntax valid. Even an unused variable or
     # an internal type term must match before the call theorem is usable.
@@ -487,10 +471,10 @@ def reject_changed_mir(module, table):
             raise ValueError(f"ambiguous MIR change to {change}")
         changed = {**table, key: table[key].replace(before, after)}
         dependent = () if key == main else ("count_call",)
-        reject(module, changed, change, lemma, *dependent)
+        reject(theory, module, changed, change, lemma, *dependent)
 
 
-def reject_changed_file(module, table):
+def reject_changed_file(theory, module, table):
     with tempfile.TemporaryDirectory() as work:
         other = Path(work) / "changed.wasm"
         body = module.read_bytes()
@@ -503,9 +487,24 @@ def reject_changed_file(module, table):
             if body.count(before) != 1:
                 raise ValueError(f"ambiguous change to {change}")
             other.write_bytes(body.replace(before, after))
-            reject(other, table, change, lemma)
+            reject(theory, other, table, change, lemma)
         other.write_bytes(body + b"\x00\x01\x00")
-        reject(other, table, "extra custom section", "encoded")
+        reject(theory, other, table, "extra custom section", "encoded")
+
+
+def reject_changed_meaning(theory, module, table):
+    # Only the private copy of the compiler's semantics changes. Both the
+    # scalar proof and the independent execution must still check.
+    meaning = theory.parent / "Rattle-mir-specs/src/Meaning.antt"
+    original = meaning.read_text()
+    before = "binary_op_of BinaryOp.Lt = Syntax.lt"
+    if original.count(before) != 1:
+        raise ValueError("ambiguous MIR comparison mapping")
+    try:
+        meaning.write_text(original.replace(before, "binary_op_of BinaryOp.Lt = Syntax.eq"))
+        reject(theory, module, table, "compiler MIR comparison mapping", "aligned")
+    finally:
+        meaning.write_text(original)
 
 
 def check_options(folder, table):
@@ -526,19 +525,25 @@ def check_options(folder, table):
         raise SystemExit("projecting main did not reach count and its three helpers")
 
 
-if __name__ == "__main__":
-    check_chains()
+def main(theory):
+    check_chains(theory)
     for case in [(7, 32, 42), (0, 32, 0), (24, 65536, 0), (7, 0, 134), (7, 16, 134)]:
         with tempfile.TemporaryDirectory() as work:
-            exercise(Path(work), *case)
+            exercise(theory, Path(work), *case)
     with tempfile.TemporaryDirectory() as work:
-        baseline = exercise(Path(work), 2, 32, 0)
+        baseline = exercise(theory, Path(work), 2, 32, 0)
         check_options(Path(work), baseline[1])
-        reject_changed_site(*baseline, "x < 3", "x < 4", "inner_guard", "inner_join", "count_call")
-        reject_changed_site(*baseline, "wrapping_mul(3)", "wrapping_mul(4)",
+        reject_changed_site(theory, *baseline, "x < 3", "x < 4", "inner_guard", "inner_join", "count_call")
+        reject_changed_site(theory, *baseline, "wrapping_mul(3)", "wrapping_mul(4)",
                             "site_mul", "inner_join", "count_call")
-        reject_changed_site(*baseline, "wrapping_sub(1)", "wrapping_sub(2)", "site_sub", "count_call")
-        reject_changed_site(*baseline, "total = 1u32", "total = 2u32", "count_call")
-        reject_changed_site(*baseline, "== 246", "== 247", "linked")
-        reject_changed_mir(*baseline)
-        reject_changed_file(*baseline)
+        reject_changed_site(theory, *baseline, "wrapping_sub(1)", "wrapping_sub(2)", "site_sub", "count_call")
+        reject_changed_site(theory, *baseline, "total = 1u32", "total = 2u32", "count_call")
+        reject_changed_site(theory, *baseline, "== 246", "== 247", "linked")
+        reject_changed_mir(theory, *baseline)
+        reject_changed_file(theory, *baseline)
+        reject_changed_meaning(theory, *baseline)
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as project:
+        main(reference.prepare(Path(project)))

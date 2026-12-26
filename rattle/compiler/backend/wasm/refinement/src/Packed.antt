@@ -165,9 +165,12 @@ decode bytes = elim (sized item bytes) [ some (f, []) ↦ some f | _ ↦ none ]
 abbrev pub Table : Type 0
 Table = List (ℕ × Bytes)
 
+abbrev pub lookup_with : (Bytes → Option Function) → Table → ℕ → Option Function
+lookup_with _ [] _ = none
+lookup_with read (pair ∷ rest) id = cond (eqb id pair.0) (read pair.1) (lookup_with read rest id)
+
 abbrev pub lookup : Table → ℕ → Option Function
-lookup [] _ = none
-lookup (pair ∷ rest) id = cond (eqb id pair.0) (decode pair.1) (lookup rest id)
+lookup = lookup_with decode
 
 abbrev pub projected : Table → Program → Program
 projected entries p = record p { functions = lookup entries }

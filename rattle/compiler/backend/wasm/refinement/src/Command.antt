@@ -47,18 +47,21 @@ source entries main stack = command (lookup entries) main stack
 
 -- The bound includes both frames. A host exit can happen before the
 -- last step, so the conclusion uses an absorbing state and a fuel bound.
-pub record Refines (entries : Table) (main stack : ℕ) (image : Image) (root fuel : ℕ) : Type 1 where
+pub record ExecutionOf (src : Source) (stack : ℕ) (image : Image) (root fuel : ℕ) : Type 1 where
   pub code : ℕ
   pub byte_code : code < 256
   pub reaches : Exits (run image fuel (initial image root stack)) code
   pub observed :
       outcome (run image fuel (initial image root stack))
       ≡ some (Status.expected (1024 + stack) code)
-  pub simulation : Simulation (source entries main stack) image (initial image root stack)
-  pub explains : Allows (source entries main stack) (λ _ _. false) (terminal code [])
+  pub simulation : Simulation src image (initial image root stack)
+  pub explains : Allows src (λ _ _. false) (terminal code [])
   pub all_exits : (time n : ℕ)
       → Exits (run image time (initial image root stack)) n
-      → Allows (source entries main stack) (λ _ _. false) (terminal n [])
+      → Allows src (λ _ _. false) (terminal n [])
+
+abbrev pub Refines : Table → ℕ → ℕ → Image → ℕ → ℕ → Type 1
+Refines entries main stack = ExecutionOf (source entries main stack) stack
 
 starts :
     (entries : Table) (main stack : ℕ) → StartsIn (source entries main stack) (Entry.initial main)
