@@ -127,10 +127,12 @@ mod _ (code stack : ℕ) (tree : Returns code stack) where
       → Exits (run (image code) 40 (initial top code)) code
       → Simulation (source code stack) (image code) (initial top code)
   simulate top byte ended = record {
-    initial = state_at 0;
-    starts = starts;
-    Invariant = Path (source code stack).program (image code);
-    at_start = path;
+    invariant = record {
+      initial = state_at 0;
+      starts = starts;
+      relation = Path (source code stack).program (image code);
+      at_start = path;
+    };
     advance = from_path;
   }
     where

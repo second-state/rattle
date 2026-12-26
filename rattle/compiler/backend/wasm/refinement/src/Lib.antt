@@ -23,6 +23,7 @@ pub mod Stages
 pub mod Entry
 pub mod Status
 pub mod Command
+pub mod Invariant
 pub mod File
 pub mod CountCall
 pub mod Termination

@@ -166,10 +166,12 @@ prove entries main id stack image root index t cost room fits lookup_main linked
     let path : Path p image (Entry.initial main) (Status.initial top mem) =
       segment first 12 (rw open_main middle) in
     let sim : Simulation src image (initial image root stack) = record {
-      initial = Entry.initial main;
-      starts = starts entries main stack;
-      Invariant = Path p image;
-      at_start = rw launch_ok path;
+      invariant = record {
+        initial = Entry.initial main;
+        starts = starts entries main stack;
+        relation = Path p image;
+        at_start = rw launch_ok path;
+      };
       advance = from_path;
     } in
     let bound : budget t cost result.0 ≡ (13 + (total + (extra + release t))) + 23 = omega in

@@ -17,9 +17,9 @@ SCALAR = MACHINE | {"RattleWasm.Scalar", "RattleWasm.Locals", "RattleWasm.Guard"
                     "RattleWasm.Simulation", "RattleWasm.Countdown", "RattleWasm.Count",
                     "RattleWasm.CountCall", "RattleWasm.Packed", "RattleWasm.Unary",
                     "RattleWasm.Stages", "RattleWasm.Entry", "RattleWasm.Status",
-                    "RattleWasm.Command", "RattleWasm.File",
+                    "RattleWasm.Command", "RattleWasm.File", "RattleWasm.Invariant",
                     "RattleWasm.Mir", "RattleWasm.Execution", "RattleWasm.Termination"}
-REFINEMENT = MACHINE | {"RattleWasm", "RattleWasm.Mir", "RattleWasm.Execution",
+REFINEMENT = MACHINE | {"RattleWasm", "RattleWasm.Mir", "RattleWasm.Execution", "RattleWasm.Invariant",
                         "RattleWasm.Simulation", "RattleWasm.Termination"}
 WRITE = {"RattleWasmWrite", "RattleLinux.SystemCalls"}
 HELLO = WRITE | {"RattleWasm.Module", "RattleWasm.Termination", "RattleWasmHello",

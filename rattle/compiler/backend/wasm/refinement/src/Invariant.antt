@@ -1,0 +1,18 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The reusable relation between a MIR state and a Wasm machine state.
+-- Concrete instruction proofs provide the relation. The simulation layer
+-- only needs its initial witness and the source state from which it starts.
+from RattleBehavior.Behavior use Source, StartsIn
+from RattleMachine.Machine use State
+from RattleWasm.Machine use State as Wasm
+from RattleWasm.Module use Image
+
+abbrev pub Relation : Type 1
+Relation = State → Wasm → Type 0
+
+pub record StateInvariant (source : Source) (image : Image) (entry : Wasm) : Type 1 where
+  pub initial : State
+  pub starts : StartsIn source initial
+  pub relation : Relation
+  pub at_start : relation initial entry

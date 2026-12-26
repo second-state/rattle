@@ -18,6 +18,8 @@ The machine assumes a validated, instantiated module with i32 parameters and mut
 
 [Simulation.antt](src/Simulation.antt) follows the native [function simulation](../../refinement/function/src/Function.antt) design. The native [Processor](../../refinement/function/src/Processor.antt) interface expects a byte-addressed executable image, per-instruction memory rights and a witness table cache. Wasm has indexed functions, structured labels and separate linear memory. We relate its states directly to [RattleMachine](../../../../logic/semantics/machine/src/Machine.antt) and reuse [RattleBehavior.Allows](../../refinement/behavior/src/Behavior.antt).
 
+[Invariant.antt](src/Invariant.antt) defines the reusable `StateInvariant` interface. It packages the initial MIR state, its `StartsIn` witness, a relation between MIR and Wasm states, and the relation at the launched Wasm state. `Simulation` consumes this package and adds the progress-preserving `advance` rule. Scalar proofs now provide this same interface, so later memory and ABI refinements can reuse the simulation theorem without changing its state boundary.
+
 1. Supply an initial MIR state satisfying `StartsIn` and an invariant relating it to the launched Wasm state.
 2. At every live synchronization point, advance both sides. A `Move` consists of one or more genuine single-thread MIR scheduling steps. Wasm takes one step plus a finite delay. Every intervening step decreases the remaining delay.
 3. For any fuel, `explains` gives a reachable MIR state and a pending synchronization or a matching terminal state. Invalid states, traps and stray results at command exit are excluded by this pure relation.
@@ -180,6 +182,7 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] [Compose the `count` call with its caller, entry and exit paths](#checking-a-complete-scalar-command). Check the complete scalar module and prove the observed result.
 - [x] [Compose chains of unary and binary calls](#checking-a-complete-scalar-command) with result forwarding, three comparisons and joined, direct or early returns.
 - [x] [Check each packed function against the compiler's reference MIR semantics](#checking-against-the-compilers-mir-semantics) and transport the scalar command proof to that source.
+- [x] Define a reusable MIR state and Wasm state invariant for execution simulations.
 - [ ] Allow independently computed operands, branching between calls and computed exit bytes.
 - [ ] Relate MIR allocations, provenance and 64-bit pointers to Wasm32 linear memory. Prove the loader and link the general function list to the full binary.
 - [ ] Define how traps, resource refusals, divergence and scheduling relate to MIR. Restrict claims to supported programs until the serial scheduler can justify the required progress properties.
