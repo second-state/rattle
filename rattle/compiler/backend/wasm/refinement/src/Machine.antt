@@ -113,7 +113,7 @@ skip_true store f callers (after rest) = active store (record f { code = rest })
 skip_true store f callers (alternative body) = open_label store f callers body (seek false 0 body)
 skip_true _ _ _ _ = invalid
 
-abbrev zeroes : ℕ → Stack
+abbrev pub zeroes : ℕ → Stack
 zeroes zero = []
 zeroes (suc n) = 0 ∷ zeroes n
 

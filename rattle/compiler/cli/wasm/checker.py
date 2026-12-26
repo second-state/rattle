@@ -16,7 +16,8 @@ SCALAR = MACHINE | {"RattleWasm.Scalar", "RattleWasm.Locals", "RattleWasm.Guard"
                     "RattleWasm.Leaf", "RattleWasm.Call", "RattleWasm.CallSite", "RattleWasm.Loop",
                     "RattleWasm.Simulation", "RattleWasm.Countdown", "RattleWasm.Count",
                     "RattleWasm.CountCall", "RattleWasm.Packed", "RattleWasm.Unary",
-                    "RattleWasm.Entry", "RattleWasm.Status", "RattleWasm.Command", "RattleWasm.File",
+                    "RattleWasm.Stages", "RattleWasm.Entry", "RattleWasm.Status",
+                    "RattleWasm.Command", "RattleWasm.File",
                     "RattleWasm.Mir", "RattleWasm.Execution", "RattleWasm.Termination"}
 REFINEMENT = MACHINE | {"RattleWasm", "RattleWasm.Mir", "RattleWasm.Execution",
                         "RattleWasm.Simulation", "RattleWasm.Termination"}
@@ -33,11 +34,12 @@ WHOLE = WRITE | MACHINE | {"RattleWasmHello.Host",
 ANTT = os.environ.get("ANTT") or str(ROOT / "build/cargo/release/antt")
 
 
-def check(source, required, output=None):
+def check(source, required, output=None, *, declared=False):
     if output:
         output.parent.mkdir(parents=True, exist_ok=True)
         output.unlink(missing_ok=True)
-    result = subprocess.run([ANTT, "report", "--no-cache", source], stdout=subprocess.PIPE)
+    options = ["--declared"] if declared else []
+    result = subprocess.run([ANTT, "report", "--no-cache", *options, source], stdout=subprocess.PIPE)
     if output:
         output.write_bytes(result.stdout)
     if result.returncode:

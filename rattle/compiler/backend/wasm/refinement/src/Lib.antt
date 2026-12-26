@@ -19,6 +19,7 @@ pub mod Loop
 pub mod Countdown
 pub mod Count
 pub mod Unary
+pub mod Stages
 pub mod Entry
 pub mod Status
 pub mod Command

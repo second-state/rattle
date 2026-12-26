@@ -1,17 +1,20 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- A pure MIR main calls a u32 function on a literal, compares the result
--- and returns one of two bytes. The continuation is independent of the callee.
-from Prim.Native.Nat use ℕ, ◌<◌
+-- A pure MIR main evaluates nested calls, compares the last result
+-- and returns one of two bytes. Each call writes the next lower temporary.
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
 from RattleDenotation.Context use Context, has_type
-from RattleDenotation.Denotation use Flow, and_then, finish_with, or_fault, returned_value, run_body
+from RattleDenotation.Denotation use
+    Flow, aborting, and_then, can_enter, check_result, finish_with, goes_on, or_fault,
+    returned_value, run_body, run_function, run_statement
 from RattleDenotation.Expressions use Locals, read, update
 from RattleDenotation.Operations use for_frame, reserve
 from RattleDenotation.Program use Program, enter
-from RattleIntegers.Integer use eqb_ℤ, pos
+from RattleIntegers.Integer use pos
 from RattleLanguage.Syntax use
-    Body, Function, Statement, Ty, assign, binary, call, constant, copy, eq, function, operand,
-    return, skip, u32, u8, ◌⨾◌
+    BinaryOp, Body, Function, Statement, Ty, assign, binary, call, constant, copy, function,
+    operand, return, skip, type_overflow, u32, u8, ◌⨾◌
+from RattleLanguage.Types use scalar
 from RattleLanguage.Value use Value, bool, fits, int
 from RattleMachine.History use empty_history
 from RattleMachine.Machine use State, halts, moves, returned, running
@@ -24,20 +27,34 @@ from RattleTrees.Tree use node, pure, root, ◌>>=◌
 from RattleWasm.Call use calling, resumed
 from RattleWasm.CallSite use context
 from RattleWasm.Leaf use scratch
-from RattleWasm.Locals use is_word, literal
+from RattleWasm.Locals use Compares, is_word, literal
 from RattleWasm.Mir use entry_call
+from RattleWasm.Module use Instruction
 from RattleWasm.Scalar use value
 from RattleWasm.Simulation use Move, compose, last, schedule
+from RattleWasm.Stages use Stage, arguments, binary as pair_args, request as invoke, unary
 from RattleWasm.Unary use invocation
 from native.Bool use eqb, ltb
-from native.List use get_elem?
+from native.List use get_elem?, length
 from std.Bool use Bool, cond, false, true
-from std.List use List, [], ◌++◌, ◌∷◌
+from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr
 from std.Option use some
 from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
 
+pub record Comparison : Type 0 where
+  pub op : BinaryOp
+  pub instruction : Instruction
+  pub test : ℕ → ℕ → Bool
+  pub proof : Compares op instruction test
+
+pub data Return : Type 0 where
+  joined direct early : Return
+
 pub record Test : Type 0 where
+  pub returns : Return
+  pub stages : List Stage
+  pub comparison : Comparison
   pub input : ℕ
   pub target : ℕ
   pub hit : ℕ
@@ -48,10 +65,10 @@ pub record Test : Type 0 where
   pub on_miss : miss < 256
 
 abbrev pub status : Test → ℕ → ℕ
-status t v = cond (eqb v t.target) t.hit t.miss
+status t v = cond (t.comparison.test v t.target) t.hit t.miss
 
 pub byte : (t : Test) (v : ℕ) → status t v < 256
-byte t v = bounded (eqb v t.target)
+byte t v = bounded (t.comparison.test v t.target)
   where
     bounded : (b : Bool) → cond b t.hit t.miss < 256
     bounded true = t.on_hit
@@ -66,26 +83,51 @@ result = Ty.int u8
 abbrev output : ℕ → Value
 output n = int u8 (pos n)
 
-abbrev types : List Ty
-types = [ result, Ty.bool, unsigned ] ++ scratch
+abbrev words : List Stage → List Ty
+words [] = scratch
+words (_ ∷ rest) = unsigned ∷ words rest
+
+abbrev types : Test → List Ty
+types t = result ∷ Ty.bool ∷ unsigned ∷ words t.stages
+
+abbrev dst : List Stage → ℕ
+dst ss = suc (suc (length ss))
+
+temporary :
+    (ss : List Stage) (i : ℕ) → i ≤ length ss → get_elem? (unsigned ∷ words ss) i ≡ some unsigned
+temporary _ zero _ = refl
+temporary [] (suc _) impossible = absurd omega
+temporary (_ ∷ rest) (suc i) ok = temporary rest i omega
 
 abbrev arm : ℕ → Body
 arm n = assign 0 (operand (constant result n)) ⨾ skip
 
-abbrev tail : Test → Body
-tail t =
-    assign 1 (binary eq unsigned (copy 2) (constant unsigned t.target))
-    ⨾ Statement.cond (copy 1) (arm t.hit) (arm t.miss)
+abbrev exit : ℕ → Body
+exit n = return (constant result n) ⨾ skip
+
+abbrev decision : Test → Return → Body
+decision t joined = Statement.cond (copy 1) (arm t.hit) (arm t.miss) ⨾ return (copy 0) ⨾ skip
+decision t direct = Statement.cond (copy 1) (exit t.hit) (exit t.miss) ⨾ skip
+decision t early =
+    Statement.cond (copy 1) (exit t.hit) skip
+    ⨾ assign 0 (operand (constant result t.miss))
     ⨾ return (copy 0)
     ⨾ skip
+
+abbrev tail : Test → List Stage → Body
+tail t (s ∷ rest) =
+    call (dst rest) (function s.id []) (arguments s.kind (suc (dst rest))) ⨾ tail t rest
+tail t [] =
+    assign 1 (binary t.comparison.op unsigned (copy 2) (constant unsigned t.target))
+    ⨾ decision t t.returns
 
 abbrev pub entry : Test → ℕ → Function
 entry t id = record {
   generics = record { parameter_count = 0; terms = [] };
   parameters = [];
   result = result;
-  variables = types;
-  body = call 2 (function id []) [ constant unsigned t.input ] ⨾ tail t;
+  variables = types t;
+  body = call (dst t.stages) (function id []) [ constant unsigned t.input ] ⨾ tail t t.stages;
 }
 
 abbrev pub world : World
@@ -97,20 +139,50 @@ initial main = running [ new_thread (entry_call main) ] world
 abbrev finish : Context → Flow → Computation
 finish c flow = or_fault (returned_value c result flow)
 
-abbrev pub next : Program → Test → Caller
-next p t v =
+abbrev pub resume : Program → Test → List Stage → Locals → Caller
+resume p t ss m v =
     let c = context p [] in
-    finish_with c types (get_elem? []) 2 v >>= and_then (run_body c types (tail t)) >>= finish c
+    finish_with c (types t) m (dst ss) v
+    >>= and_then (run_body c (types t) (tail t ss))
+    >>= finish c
+
+abbrev pub next : Program → Test → Caller
+next p t = resume p t t.stages (get_elem? [])
 
 abbrev request : Program → Test → ℕ → Computation
 request p t id = node (op (inr (invocation id t.input)) (next p t))
+
+layouts : (p : Program) (ss : List Stage) → can_enter (context p []) (words ss) ≡ true
+layouts _ [] = refl
+layouts p (_ ∷ rest) = layouts p rest
 
 enters : (p : Program) (t : Test) (main id : ℕ)
     → p.functions main ≡ some (entry t id)
     → enter p (entry_call main) ≡ node (op (inl (reserve for_frame)) λ _. request p t id)
 enters p t main id lookup =
-    let arg = literal (context p []) (get_elem? []) [] t.input t.argument in
-    rw lookup (simp (pure-bind, trigger-bind, node-bind, arg.reads))
+    let c = context p [] in
+    let m = get_elem? [] in
+    let f = entry t id in
+    let i = dst t.stages in
+    let start = λ (ctx : Context).
+      cond (goes_on ctx f [] (scalar result))
+        (or_fault (check_result ctx f (scalar result)) >>= λ _. run_function ctx f [])
+        (aborting type_overflow) in
+    let arg = literal c m [] t.input t.argument in
+    let write = finish_with c (types t) m i in
+    let more = and_then (run_body c (types t) (tail t t.stages)) in
+    let statement = call i (function id []) [ constant unsigned t.input ] in
+    let body : run_statement c (types t) statement m
+        ≡ node (op (inr (invocation id t.input)) write) =
+      rw (temporary t.stages (length t.stages) omega, arg.reads) (simp (pure-bind, trigger-bind)) in
+    let ok : run_function c f [] ≡ request p t id =
+      pure-bind m (λ locals. run_body c (types t) f.body locals >>= finish c)
+      ∙ ap (λ tree. tree >>= more >>= finish c) body
+      ∙ ap (λ tree. tree >>= finish c) (node-bind (op (inr (invocation id t.input)) write) more)
+      ∙ node-bind (op (inr (invocation id t.input)) λ x. write x >>= more) (finish c) in
+    let go : start c ≡ request p t id =
+      rw (layouts p t.stages) (pure-bind tt (λ _. run_function c f []) ∙ ok) in
+    rw lookup (ap (λ t. node (op (inl (reserve for_frame)) λ _. t)) (pure-bind c start ∙ go))
 
 pub begin : (p : Program) (t : Test) (main id : ℕ)
     → p.functions main ≡ some (entry t id)
@@ -135,37 +207,85 @@ reads c m n small =
     let ok : ltb n 256 ≡ true = grind_qf in
     let fit : fits u8 (pos n) ≡ true = grind_qf in rw (ok, fit, typed c n small) refl
 
-comparison : (v n : ℕ) → eqb_ℤ (pos v) (pos n) ≡ eqb v n
-comparison v n = grind_qf
+abbrev pub saved : List Stage → Locals → ℕ → Locals
+saved ss m v = update m (dst ss) (value v)
 
-answer : (p : Program) (t : Test) (v : ℕ)
+-- The resumed computation checks and stores the previous result, then
+-- the next call reads the same temporary as its first argument.
+pub advance : (p : Program) (t : Test) (s : Stage) (rest : List Stage) (m : Locals) (v : ℕ)
+    → length (s ∷ rest) ≤ length t.stages
     → v < 4294967296
-    → (b : Bool) → eqb v t.target ≡ b
-    → next p t (value v) ≡ pure (output (cond b t.hit t.miss))
-answer p t v small true hit =
+    → resume p t (s ∷ rest) m (value v)
+      ≡ node (op (inr (invoke s.kind s.id v)) (resume p t rest (saved (s ∷ rest) m v)))
+advance p t s rest m v room small =
     let c = context p [] in
-    let m = update (get_elem? []) 2 (value v) in
-    let target = literal c m [] t.target t.limit in
-    let marked = update m 1 (bool true) in
-    simp (pure-bind, is_word c v small, target.reads, comparison v t.target ∙ hit,
-      reads c marked t.hit t.on_hit, typed c t.hit t.on_hit)
-answer p t v small false miss =
+    let i = suc (dst rest) in
+    let first = temporary t.stages (suc (length rest)) room in
+    let second = temporary t.stages (length rest) omega in
+    let hit : eqb i i ≡ true = grind_qf in
+    let locals = saved (s ∷ rest) m v in
+    let write = finish_with c (types t) locals (dst rest) in
+    let more = and_then (run_body c (types t) (tail t rest)) in
+    let args = arguments s.kind i in
+    let body : run_statement c (types t) (call (dst rest) (function s.id []) args) locals
+        ≡ node (op (inr (invoke s.kind s.id v)) write) =
+      elim s.kind
+        as (λ kind.
+          run_statement c (types t) (call (dst rest) (function s.id []) (arguments kind i)) locals
+          ≡ node (op (inr (invoke kind s.id v)) write)) [
+            | unary _ ↦ rw (second, hit) (simp (pure-bind, trigger-bind))
+            | pair_args rhs bound ↦
+                let arg = literal c locals [] rhs bound in
+                rw (second, hit, arg.reads) (simp (pure-bind, trigger-bind))
+          ] in
+    let enter : resume p t (s ∷ rest) m (value v)
+        ≡ (run_body c (types t) (tail t (s ∷ rest)) locals >>= finish c) =
+      rw (first, is_word c v small)
+        (ap (λ tree. tree >>= finish c)
+          (pure-bind _ (and_then (run_body c (types t) (tail t (s ∷ rest)))))) in
+    enter
+    ∙ ap (λ tree. tree >>= more >>= finish c) body
+    ∙ ap (λ tree. tree >>= finish c) (node-bind (op (inr (invoke s.kind s.id v)) write) more)
+    ∙ node-bind (op (inr (invoke s.kind s.id v)) λ x. write x >>= more) (finish c)
+
+decide : (c : Context) (t : Test) (m : Locals) (style : Return) (b : Bool)
+    → (run_body c (types t) (decision t style) (update m 1 (bool b)) >>= finish c)
+      ≡ pure (output (cond b t.hit t.miss))
+decide c t m joined true =
+    simp (pure-bind, reads c (update m 1 (bool true)) t.hit t.on_hit, typed c t.hit t.on_hit)
+decide c t m joined false =
+    simp (pure-bind, reads c (update m 1 (bool false)) t.miss t.on_miss, typed c t.miss t.on_miss)
+decide c t m direct true =
+    simp (pure-bind, reads c (update m 1 (bool true)) t.hit t.on_hit, typed c t.hit t.on_hit)
+decide c t m direct false =
+    simp (pure-bind, reads c (update m 1 (bool false)) t.miss t.on_miss, typed c t.miss t.on_miss)
+decide c t m early true =
+    simp (pure-bind, reads c (update m 1 (bool true)) t.hit t.on_hit, typed c t.hit t.on_hit)
+decide c t m early false =
+    simp (pure-bind, reads c (update m 1 (bool false)) t.miss t.on_miss, typed c t.miss t.on_miss)
+
+answer : (p : Program) (t : Test) (locals : Locals) (v : ℕ)
+    → v < 4294967296
+    → resume p t [] locals (value v) ≡ pure (output (status t v))
+answer p t locals v small =
     let c = context p [] in
-    let m = update (get_elem? []) 2 (value v) in
+    let m = update locals 2 (value v) in
     let target = literal c m [] t.target t.limit in
-    let marked = update m 1 (bool false) in
-    simp (pure-bind, is_word c v small, target.reads, comparison v t.target ∙ miss,
-      reads c marked t.miss t.on_miss, typed c t.miss t.on_miss)
+    let rule = t.comparison.proof v t.target in
+    simp (pure-bind, is_word c v small, target.reads, rule.result, rule.mode)
+      (decide c t m t.returns (t.comparison.test v t.target))
 
 abbrev pub done : ℕ → State
 done n = running [ at_node (ret (output n)) [] ] world
 
-pub end_call : (p : Program) (t : Test) (v : ℕ)
+pub end_call : (p : Program) (t : Test) (locals : Locals) (v : ℕ)
     → v < 4294967296
-    → Move p (running [ resumed (value v) (next p t) [ pure ] ] world) (done (status t v))
-end_call p t v small =
+    → Move p
+        (running [ resumed (value v) (resume p t [] locals) [ pure ] ] world)
+        (done (status t v))
+end_call p t locals v small =
     let out = output (status t v) in
-    let same = ap root (answer p t v small (eqb v t.target) refl) ∙ root-node (ret out) in
+    let same = ap root (answer p t locals v small) ∙ root-node (ret out) in
     let returned : ThreadStep p (at_node (ret out) [ pure ]) (at_node (ret out) []) =
       subst (λ n. ThreadStep p (at_node (ret out) [ pure ]) (at_node n [])) (root-node (ret out))
         (returns out pure []) in

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compare the i32 model with ordinary codegen and three WasmEdge execution modes."""
 
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import re
@@ -30,7 +31,7 @@ SOURCE = """fn count(mut x: u32) -> u32 {
 }
 
 fn main() -> u8 {
-    if count(INPUT) == 246 { 42 } else { 0 }
+    if CONDITION
 }
 """
 
@@ -39,20 +40,20 @@ fn main() -> u8 {
 PRELUDE = """from RattleBehavior.Behavior use Allows
 from RattleDenotation.Program use Program
 from RattleLanguage.Syntax use
-    Ty, add as plus, constant, copy, lt as less_than, mul as times, ne as not_equal, sub as minus,
+    Ty, add as plus, constant, copy, eq as equal, lt as less_than, mul as times, ne as not_equal, sub as minus,
     u32, wrapping
 from RattleWasm.Call use RefinesCall, refine
 from RattleWasm.CallSite use RefinesSite, direct_call, from_local, immediate
-from RattleWasm.Command use initial, prove, short, source
+from RattleWasm.Command use budget, initial, prove, short, source
 from RattleWasm.Count use Names, increase as add_arm, layout, triple as mul_arm
 from RattleWasm.CountCall use Call, cost, function as count_function, refine as refine_count
-from RattleWasm.Entry use Test, entry as entry_function
+from RattleWasm.Entry use Test, direct, early, entry as entry_function, joined
 from RattleWasm.Execution use Gives, exit_of, normal, outcome, proc_exit, trap
 from RattleWasm.File use Certificate, binary
 from RattleWasm.Guard use AtGuard, at, at_guard
 from RattleWasm.Join use Arm, Implements, RefinesIf, join
 from RattleWasm.Leaf use ArithmeticCall, function as helper, wrapping_call
-from RattleWasm.Locals use different, inequality, less
+from RattleWasm.Locals use different, equality, inequality, less
 from RattleWasm.Loop use Control, control
 from RattleWasm.Machine use after, alternative, run, seek
 from RattleWasm.Module use
@@ -61,13 +62,14 @@ from RattleWasm.Module use
     lt_u, mul, ne, otherwise, return, sub, unreachable
 from RattleWasm.Packed use Table, lookup, projected
 from RattleWasm.Scalar use ImplementsCall, addition, apply_helper, multiplication, subtraction
+from RattleWasm.Stages use Inputs, binary as pair_args, one, two, unary
 from RattleWasm.Status use Linked
 from RattleWasm.Termination use terminal
-from native.Bool use ltb
+from native.Bool use eqb, ltb
 from native.List use take
 from std.Bool use false, true
 from std.List use List, [], ◌∷◌
-from std.Option use some
+from std.Option use none, some
 from std.Path use refl, subst, sym, ◌≡◌
 
 abbrev right : Code → Code
@@ -79,6 +81,54 @@ rest code = elim (seek false 0 code) [ after tail ↦ tail | _ ↦ [] ]
 
 HELPERS = {"add": ("plus", "addition"), "mul": ("times", "multiplication"),
            "sub": ("minus", "subtraction")}
+COMPARISONS = {"==": ("equal", "eq", "eqb", "equality"),
+               "!=": ("not_equal", "ne", "different", "inequality"),
+               "<": ("less_than", "lt_u", "ltb", "less")}
+
+
+@dataclass(frozen=True)
+class Caller:
+    stages: tuple[tuple[str, int | None], ...] = ()
+    comparison: str = "=="
+    target: int = 246
+    hit: int = 42
+    miss: int = 0
+    returns: str = "joined"
+
+    def expression(self, x):
+        term = f"count({x})"
+        for op, rhs in self.stages:
+            term = f"count({term})" if op == "count" else f"{term}.wrapping_{op}({rhs})"
+        return term
+
+    def source(self, x):
+        condition = f"{self.expression(x)} {self.comparison} {self.target}"
+        arms = {"joined": f"{{ {self.hit} }} else {{ {self.miss} }}",
+                "direct": f"{{ return {self.hit}; }} else {{ return {self.miss}; }}",
+                "early": f"{{ return {self.hit}; }}\n    {self.miss}"}
+        return SOURCE.replace("CONDITION", f"{condition} {arms[self.returns]}")
+
+    def evidence(self, table, count, helpers):
+        # Direct callees of main precede any remaining helpers reached via count.
+        _, root, *ids = table
+        order = dict.fromkeys([op for op, _ in self.stages if op != "count"] + list(HELPERS))
+        names = dict(zip(order, ids, strict=True))
+        stages, rules = [], []
+        for op, rhs in self.stages:
+            if op == "count":
+                key, index, kind = root, count, "unary cost"
+                rule = f"one p program {key} {index} cost (count_call p)"
+            else:
+                key, index, kind = names[op], helpers[op], f"pair_args {rhs} omega"
+                rule = (f"two p program {key} {index} {rhs} omega "
+                        f"({HELPERS[op][0]} wrapping) mir_{op} move_{op}")
+            stages.append(f"record {{ id = {key}; index = {index}; kind = {kind} }}")
+            rules.append(rule)
+        proof = "tt"
+        for rule in reversed(rules):
+            proof = f"({rule}, {proof})"
+        sequence = "[ " + ", ".join(stages) + " ]" if stages else "[]"
+        return names, sequence, proof
 
 
 def instruction(line):
@@ -123,10 +173,11 @@ def projection(output):
     return table
 
 
-def mir_table(table, x):
+def mir_table(table, x, caller, names, stages):
     # Discovery order supplies candidates only. The actual calls in the
     # decoded root must target precisely these IDs in these positions.
-    main, root, add, mul, sub = table
+    main, root, *_ = table
+    op, instruction, predicate, comparison = COMPARISONS[caller.comparison]
     entries = ",\n    ".join(f"({key}, [ {', '.join(map(str, data))} ])"
                              for key, data in table.items())
     text = f"""
@@ -135,7 +186,9 @@ entries = [ {entries} ]
 
 abbrev test : Test
 test = record {{
-    input = {x}; target = 246; hit = 42; miss = 0;
+    stages = {stages}; returns = {caller.returns};
+    comparison = record {{ op = {op}; instruction = {instruction}; test = {predicate}; proof = {comparison} }};
+    input = {x}; target = {caller.target}; hit = {caller.hit}; miss = {caller.miss};
     argument = omega; limit = omega; on_hit = omega; on_miss = omega;
 }}
 
@@ -143,7 +196,7 @@ mir_main : lookup entries {main} ≡ some (entry_function test {root})
 mir_main = refl
 
 abbrev names : Names
-names = record {{ plus = {add}; times = {mul}; minus = {sub} }}
+names = record {{ plus = {names["add"]}; times = {names["mul"]}; minus = {names["sub"]} }}
 
 mir_root : lookup entries {root} ≡ some (count_function names)
 mir_root = refl
@@ -156,7 +209,7 @@ mir_{op} = refl
     return text
 
 
-def model(module, table, x, stack, expected):
+def model(module, table, x, stack, expected, caller=Caller(), exact_steps=None):
     if module_imports(module, "wasi_snapshot_preview1") != {"proc_exit"}:
         raise ValueError("unexpected host interface")
     wat = subprocess.check_output(["wasm2wat", "--no-debug-names", module], text=True)
@@ -184,10 +237,15 @@ def model(module, table, x, stack, expected):
 
     labels = ["proc_exit", *re.findall(r"func\[\d+\] .*<(.+)>", names)]
     symbols = ", ".join(f"[ {', '.join(map(str, label.encode()))} ]" for label in labels)
-    end = {0: f"(normal {1024 + stack})", 42: "(proc_exit 42)", 134: "trap"}[expected]
+    end = f"(proc_exit {expected})" if expected else f"(normal {1024 + stack})"
+    if stack < 32:
+        end = "trap"
     main, root, *_ = table
-    fuel = 34 * x + 79
-    text = PRELUDE + mir_table(table, x) + f"""
+    # This independent evaluation uses a fixed allowance for chained
+    # examples. The proof derives its own bound from the actual call results.
+    fuel = exact_steps or (1024 if caller.stages else 34 * x + 79)
+    ids, stages, rules = caller.evidence(table, count, helpers)
+    text = PRELUDE + mir_table(table, x, caller, ids, stages) + f"""
 abbrev program : Image
 program = [ {', '.join(functions)} ]
 
@@ -205,6 +263,11 @@ linked = record {{ exit = refl; main = refl; finish = refl; start_at = refl }}
 
 executed : outcome (run program {fuel} (initial program {entry} {stack})) ≡ some {end}
 executed = refl
+"""
+    if exact_steps is not None:
+        text += f"""
+before_exit : outcome (run program {fuel - 1} (initial program {entry} {stack})) ≡ none
+before_exit = refl
 """
     for op, (mir, proof) in HELPERS.items():
         index = helpers[op]
@@ -267,15 +330,16 @@ count_call p = refine_count program (record {{
 """
     if stack >= 32:
         text += f"""
-certificate : Certificate bytes entries {main} {stack} program {entry} {fuel} labels
-certificate = record {{
-  emitted = encoded;
-  refines = prove entries {main} {root} {stack} program {entry} {count} test cost
-      omega omega mir_main linked (count_call (source entries {main} {stack}).program);
-}}
+certificate : (ns : Inputs test.stages) ×
+    Certificate bytes entries {main} {stack} program {entry} (budget test cost ns) labels
+certificate =
+    let p = (source entries {main} {stack}).program in
+    let checked = prove entries {main} {root} {stack} program {entry} {count} test cost
+        omega omega mir_main linked (count_call p) {rules} in
+    (checked.0, record {{ emitted = encoded; refines = checked.1 }})
 
 sample : Allows (source entries {main} {stack}) (λ _ _. false) (terminal {expected} [])
-sample = certificate.refines.all_exits {fuel} {expected}
+sample = certificate.1.refines.all_exits {fuel} {expected}
     (exit_of (run program {fuel} (initial program {entry} {stack})) {expected} (subst (λ end. Gives end {expected}) (sym executed) refl))
 """
     else:
@@ -300,28 +364,36 @@ def build(folder, text, stack):
     return module, table
 
 
-def exercise(folder, x, stack, expected):
-    module, table = build(folder, SOURCE.replace("INPUT", str(x)), stack)
+def exercise(folder, x, stack, expected, caller=Caller(), *, exact_steps=None):
+    module, table = build(folder, caller.source(x), stack)
     ordinary = folder / "ordinary.wasm"
     output = subprocess.check_output(["./wasm.sh", folder / "loops.rt", ordinary,
                                       "--stack-size", str(stack)], cwd=ROOT)
     if output or ordinary.read_bytes() != module.read_bytes():
         raise SystemExit("projecting MIR changed ordinary codegen")
-    check(project(folder, model(module, table, x, stack, expected)), SCALAR | {"WasmCertificate"})
+    theory = project(folder, model(module, table, x, stack, expected, caller, exact_steps))
+    report = check(theory, SCALAR | {"WasmCertificate"}, declared=True)
+    required = {"encoded", "linked", "mir_main", "count_call", "executed"}
+    required.update({"certificate", "sample"} if stack >= 32 else {"guard_trap"})
+    if exact_steps is not None:
+        required.add("before_exit")
+    missing = required - set(report["declared"]["WasmCertificate"])
+    if missing:
+        raise SystemExit(f"missing checks for {caller.expression(x)}: {sorted(missing)}")
     for mode, result in run_modes(module):
         log = result.stdout + result.stderr
-        diagnostic = b"execution failed: unreachable" in log if expected == 134 else not log
+        diagnostic = b"execution failed: unreachable" in log if stack < 32 else not log
         if result.returncode != expected or not diagnostic:
             raise SystemExit(f"unexpected {mode} outcome: {result}")
-    print(f"Ordinary codegen, AnTT and WasmEdge agree for count({x}), stack {stack}, exit {expected}.")
+    print(f"Codegen, AnTT and WasmEdge agree for {caller.expression(x)}, stack {stack}, exit {expected}.")
     return module, table
 
 
-def reject(module, table, change, lemma, *dependent):
+def reject(module, table, change, lemma, *dependent, caller=Caller()):
     # Bounded execution must still check. Require the exact failure and
     # every skipped dependent up through the observable behavior.
     with tempfile.TemporaryDirectory() as work:
-        theory = project(Path(work), model(module, table, 2, 32, 0))
+        theory = project(Path(work), model(module, table, 2, 32, 0, caller))
         result = subprocess.run([ANTT, "report", "--no-cache", theory], stdout=subprocess.PIPE)
         report = json.loads(result.stdout)
         proof = next(m for m in report["modules"] if m["name"] == "WasmCertificate")
@@ -338,19 +410,66 @@ def reject(module, table, change, lemma, *dependent):
         print(f"AnTT rejected {change} at {lemma} despite the matching sample exit.")
 
 
-def reject_changed_site(module, table, before, after, lemma, *dependent):
+def reject_changed_site(module, table, before, after, lemma, *dependent, caller=Caller()):
     # Each source edit preserves the sample exit. Cross the two builds
     # to isolate the MIR check from the instruction proof and vice versa.
     with tempfile.TemporaryDirectory() as work:
-        if SOURCE.count(before) != 1:
+        source = caller.source(2)
+        if source.count(before) != 1:
             raise ValueError(f"ambiguous change to {before}")
-        changed = SOURCE.replace("INPUT", "2").replace(before, after)
+        changed = source.replace(before, after)
         other, mir = build(Path(work), changed, 32)
-        reject(other, table, f"Wasm for {after}", lemma, *dependent)
+        reject(other, table, f"Wasm for {after}", lemma, *dependent, caller=caller)
         if lemma == "linked":
-            reject(module, mir, f"MIR for {after}", "mir_main")
+            reject(module, mir, f"MIR for {after}", "mir_main", caller=caller)
         else:
-            reject(module, mir, f"MIR for {after}", "mir_root", "count_call")
+            reject(module, mir, f"MIR for {after}", "mir_root", "count_call", caller=caller)
+
+
+def check_chains():
+    # count(2) = 4, count(4 + 1) = 30. Both frames fit exactly even when
+    # the caller alternates between the loop and the binary helpers.
+    stages = (("add", 1), ("count", None), ("mul", 3))
+    direct = Caller(stages, "!=", 90, 17, 255, "direct")
+    for x, stack, expected, caller in [
+        (2, 32, 255, direct), (1, 32, 17, direct), (2, 16, 134, direct),
+        (2, 32, 42, Caller((("count", None),), "<", 13, returns="early")),
+        (7, 32, 0, Caller((("sub", 247), ("mul", 2)), "<", 2)),
+        (0, 32, 42, Caller((("add", 4294967295),), "==", 0)),
+        # proc_exit(134) and a stack trap share the process status.
+        (0, 32, 134, Caller((("sub", 1),), "==", 0, hit=134, returns="early")),
+    ]:
+        with tempfile.TemporaryDirectory() as work:
+            exercise(Path(work), x, stack, expected, caller)
+
+    caller = Caller(stages, "==", 42, returns="early")
+    with tempfile.TemporaryDirectory() as work:
+        folder = Path(work)
+        # The zero exit uses all 23 steps in finish. Check both sides
+        # of the resulting bound, independently of the call proof.
+        module, table = exercise(folder, 2, 32, 0, caller, exact_steps=360)
+        for before, after in [("wrapping_add(1)", "wrapping_add(2)"), ("== 42", "< 42"),
+                              ("return 42", "return 43")]:
+            reject_changed_site(module, table, before, after, "linked", caller=caller)
+
+        # Feed the second count from temporary 5 instead of 4. Both are
+        # initialized and neither value makes the final comparison true.
+        main, root, *_ = table
+        prefix = root.to_bytes(8, "little") + bytes([0, 2, 2, 0, 0, 0, 0])
+        before = prefix + bytes([4])
+        if table[main].count(before) != 1:
+            raise ValueError("ambiguous forwarded MIR operand")
+        changed = {**table, main: table[main].replace(before, prefix + bytes([5]))}
+        reject(module, changed, "forwarded MIR operand", "mir_main", caller=caller)
+
+        # A tee to the wrong slot still forwards the operand on the stack.
+        body = module.read_bytes()
+        tee = b"\x22\x01\x10"
+        if body.count(tee) != 1:
+            raise ValueError("ambiguous forwarding tee")
+        other = folder / "wrong-slot.wasm"
+        other.write_bytes(body.replace(tee, b"\x22\x00\x10"))
+        reject(other, table, "forwarding tee", "linked", caller=caller)
 
 
 def reject_changed_mir(module, table):
@@ -408,6 +527,7 @@ def check_options(folder, table):
 
 
 if __name__ == "__main__":
+    check_chains()
     for case in [(7, 32, 42), (0, 32, 0), (24, 65536, 0), (7, 0, 134), (7, 16, 134)]:
         with tempfile.TemporaryDirectory() as work:
             exercise(Path(work), *case)

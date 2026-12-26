@@ -47,7 +47,7 @@ word _ = none
 abbrev pub Agrees : Layout → Locals → Stack → Type 0
 Agrees layout m ws = (i n : ℕ) → word (m i) ≡ some n → get_elem? ws (layout.slot i) ≡ some n
 
-same : (ws : Stack) (i x : ℕ) → i < length ws → get_elem? (set ws i x) i ≡ some x
+pub same : (ws : Stack) (i x : ℕ) → i < length ws → get_elem? (set ws i x) i ≡ some x
 same [] _ _ h = absurd omega
 same (_ ∷ _) zero _ _ = refl
 same (_ ∷ rest) (suc i) x h = same rest i x omega

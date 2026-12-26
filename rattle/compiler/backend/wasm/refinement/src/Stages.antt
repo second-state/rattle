@@ -1,0 +1,98 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Additional calls in a scalar expression. Each consumes the previous
+-- result and may load a second argument before the call.
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleDenotation.Operations use Invocation
+from RattleDenotation.Program use Program
+from RattleLanguage.Syntax use BinaryOp, Operand, Ty, constant, copy, u32
+from RattleMachine.Machine use is_asleep, running
+from RattleMachine.Thread use Caller
+from RattleMachine.World use World
+from RattleWasm.Call use RefinesCall, calling, resumed, site
+from RattleWasm.Leaf use function
+from RattleWasm.Machine use Frame, Image, Stack, active, run
+from RattleWasm.Memory use Memory
+from RattleWasm.Module use Code, call, const
+from RattleWasm.Scalar use value
+from RattleWasm.Simulation use Move
+from RattleWasm.Unary use Call, invocation, store
+from native.Bool use ltb
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+pub data Kind : Type 0 where
+  unary : (ℕ → ℕ) → Kind
+  binary : (rhs : ℕ) → rhs < 4294967296 → Kind
+
+pub record Stage : Type 0 where
+  pub id : ℕ
+  pub index : ℕ
+  pub kind : Kind
+
+abbrev pub arguments : Kind → ℕ → List Operand
+arguments (unary _) i = [ copy i ]
+arguments (binary rhs _) i = [ copy i, constant (Ty.int u32) rhs ]
+
+abbrev pub request : Kind → ℕ → ℕ → Invocation
+request (unary _) id n = invocation id n
+request (binary rhs _) id n = site id n rhs
+
+abbrev pub instructions : Kind → ℕ → Code → Code
+instructions (unary _) index tail = call index ∷ tail
+instructions (binary rhs _) index tail = const rhs ∷ call index ∷ tail
+
+-- The cost starts just after the tee. A binary helper spends one step
+-- loading the constant, then six steps calling and returning.
+abbrev pub steps : Kind → ℕ → ℕ
+steps (unary cost) n = cost n
+steps (binary _ _) _ = 7
+
+abbrev pub Rule : Program → Image → Stage → Type 0
+Rule p image s =
+    (n : ℕ)
+    → n < 4294967296
+    → (w : World) → is_asleep w 0 ≡ false
+    → (k : Caller) (ks : List Caller) (top bottom : ℕ) → bottom + 16 ≤ top
+    → top < 4294967296
+    → (globals : Stack) (memory : Memory) (f : Frame) (back : List Frame)
+    → (v : ℕ) × (v < 4294967296)
+      × Move p (running [ calling (request s.kind s.id n) k ks ] w)
+          (running [ resumed (value v) k ks ] w)
+      × (run image (steps s.kind n) (
+            active (store top bottom globals memory)
+              (record f { code = instructions s.kind s.index f.code; stack = n ∷ f.stack }) back)
+          ≡ active (store top bottom globals memory) (record f { stack = v ∷ f.stack }) back)
+
+pub one : (p : Program) (image : Image) (id index : ℕ) (cost : ℕ → ℕ)
+    → Call cost image index p id
+    → Rule p image (record { id = id; index = index; kind = unary cost })
+one _ _ _ _ _ proof = proof
+
+pub two :
+    (p : Program) (image : Image) (id index rhs : ℕ) (bound : rhs < 4294967296) (op : BinaryOp)
+    → p.functions id ≡ some (function op (Ty.int u32))
+    → RefinesCall op image index
+    → Rule p image (record { id = id; index = index; kind = binary rhs bound })
+two p image id index rhs bound op lookup proof n small w awake k ks top bottom _ _ globals mem f
+      back =
+    let result =
+      proof p id lookup n rhs small bound w awake k ks (store top bottom globals mem) f back in
+    let fits : ltb rhs 4294967296 ≡ true = grind_qf only bound in
+    (result.0, result.1, result.2, rw fits result.3)
+
+abbrev pub Rules : Program → Image → List Stage → Type 0
+Rules _ _ [] = Unit
+Rules p image (s ∷ rest) = Rule p image s × Rules p image rest
+
+-- Only a later unary call has a data-dependent cost. Its argument is
+-- supplied by the preceding call proof, never by the certificate generator.
+abbrev pub Inputs : List Stage → Type 0
+Inputs [] = Unit
+Inputs (_ ∷ rest) = (n : ℕ) × (n < 4294967296) × Inputs rest
+
+abbrev pub ticks : (ss : List Stage) → Inputs ss → ℕ
+ticks [] _ = 0
+ticks (s ∷ rest) ns = suc (steps s.kind ns.0) + ticks rest ns.2

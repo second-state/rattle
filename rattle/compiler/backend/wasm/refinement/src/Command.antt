@@ -1,30 +1,37 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- Compose the entry, a proved unary call, and WASI termination.
-from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+-- Compose the entry, a nonempty sequence of proved calls, and WASI termination.
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from RattleBehavior.Behavior use Allows, Source, StartsIn
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Program use Program
 from RattleMachine.Machine use running
-from RattleTrees.Tree use pure
-from RattleWasm.Call use calling
+from RattleTrees.Node use op
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use pure, root as tree_root
+from RattleWasm.Call use calling, resumed
 from RattleWasm.Countdown use chain
 use RattleWasm.Entry
 from RattleWasm.Entry use Test, byte, next, status, world
 from RattleWasm.Execution use outcome, trap
-from RattleWasm.Machine use Image, State, launch, run, run_after, sub32
+from RattleWasm.Machine use Image, Stack, State, frame, launch, run, run_after, sub32
 from RattleWasm.Memory use Memory, empty
 from RattleWasm.Mir use command
 from RattleWasm.Module use Code, allocate, defined
 from RattleWasm.Packed use Table, lookup
+from RattleWasm.Scalar use value
 from RattleWasm.Simulation use
-    Exits, Path, Simulation, allowed, completed, compose, from_path, segment
+    Exits, Move, Path, Simulation, allowed, completed, compose, from_path, segment
+from RattleWasm.Stages use Inputs, Rules, Stage, request, steps, ticks
 use RattleWasm.Status
-from RattleWasm.Status use Linked, closing, continuation, outer
+from RattleWasm.Status use Linked, closing, continuation, outer, release
 from RattleWasm.Termination use terminal
 from RattleWasm.Unary use Call, invocation, store
 from native.Bool use ltb
-from native.List use get_elem?
+from native.List use get_elem?, get_elem?-eq-get_or, set
 from std.Bool use Bool, false, true
-from std.List use [], ◌∷◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inr
 from std.Option use some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -64,6 +71,51 @@ starts entries main stack =
     },
       refl)
 
+-- Each induction step uses the returned word on both machines. The
+-- caller's frame remains live, but callees reuse the same 16 bytes.
+mod _ (p : Program) {image : Image} {root index : ℕ} {t : Test} (linked : Linked image root index t)
+    (top : ℕ) (mem : Memory) (room : 1056 ≤ top) (fits : top < 4294967296) where
+  follow : (ss : List Stage)
+      → Rules p image ss
+      → (m : Locals) (j : ℕ) (ws : Stack) → Status.Ready t ss j (sub32 top 16) ws
+      → (v : ℕ) → v < 4294967296
+      → (ns : Inputs ss) × (code : ℕ) × (code < 256)
+        × Move p
+            (running [ resumed (value v) (Entry.resume p t ss m) [ pure ] ] world)
+            (Entry.done code)
+        × (run image (ticks ss ns + release t) (Status.resumed t ss j ws (sub32 top 16) mem v)
+            ≡ closing top mem code)
+  follow [] _ m j ws ok v small =
+      let base : 0 + release t ≡ release t = omega in
+      (tt, status t v, byte t v, Entry.end_call p t m v small,
+        rw base (Status.result linked top mem omega fits j ws v ok))
+  follow (s ∷ rest) rules m j ws ok v small =
+      let base = sub32 top 16 in
+      let locals = Entry.saved (s ∷ rest) m v in
+      let saved = set ws j v in
+      let k = Entry.resume p t rest locals in
+      let f = frame (Status.suffix t rest (suc j)) saved true in
+      let call = rules.0 v small world refl k [ pure ] base 1024 omega omega [] mem f [ outer ] in
+      let more =
+        follow rest rules.1 locals (suc j) saved (Status.saved t s rest j base ws v ok) call.0
+          call.1 in
+      let enters =
+        ap tree_root (Entry.advance p t s rest m v (omega ok.position) small)
+        ∙ root-node (op (inr (request s.kind s.id v)) k) in
+      let start = Status.resumed t (s ∷ rest) j ws base mem v in
+      let exists = get_elem?-eq-get_or ws 0 {n = j} (omega (ok.position, ok.space)) in
+      let first : run image (suc (steps s.kind v)) start
+          ≡ Status.resumed t rest (suc j) saved base mem call.0 =
+        rw exists call.3 in
+      let cost = suc (steps s.kind v) in
+      let later = ticks rest more.0 in
+      let assoc : (cost + later) + release t ≡ cost + (later + release t) = omega in
+      ((v, small, more.0), more.1, more.2, rw enters (compose call.2 more.3),
+        rw assoc (chain image cost (later + release t) start first more.4))
+
+abbrev pub budget : (t : Test) → (ℕ → ℕ) → Inputs t.stages → ℕ
+budget t cost ns = cost t.input + (36 + release t + ticks t.stages ns)
+
 pub prove :
     (entries : Table) (main id stack : ℕ) (image : Image) (root index : ℕ) (t : Test) (cost : ℕ → ℕ)
     → 32 ≤ stack
@@ -71,8 +123,9 @@ pub prove :
     → lookup entries main ≡ some (Entry.entry t id)
     → Linked image root index t
     → Call cost image index (source entries main stack).program id
-    → Refines entries main stack image root (cost t.input + 50)
-prove entries main id stack image root index t cost room fits lookup_main linked call =
+    → Rules (source entries main stack).program image t.stages
+    → (ns : Inputs t.stages) × Refines entries main stack image root (budget t cost ns)
+prove entries main id stack image root index t cost room fits lookup_main linked call rules =
     let src = source entries main stack in
     let p = src.program in
     let top = 1024 + stack in
@@ -84,23 +137,26 @@ prove entries main id stack image root index t cost room fits lookup_main linked
     let in_call =
       call t.input t.argument world refl (next p t) [ pure ] base 1024 omega omega [] mem
         (continuation t base) [ outer ] in
-    let v = in_call.0 in
-    let code = status t v in
-    let byte_ok = byte t v in
-    let return_main = Status.result linked top mem omega fits v in
+    let result =
+      follow p linked top mem omega fits t.stages rules (get_elem? []) 0 (Status.slots t base)
+        (Status.ready t base) in_call.0 in_call.1 in
+    let extra = ticks t.stages result.0 in
+    let code = result.1 in
+    let byte_ok = result.2 in
     let end = Status.close linked top mem omega fits code in
     let call_and_return =
-      chain image total 14 (Status.calling t index base mem) in_call.3 return_main in
+      chain image total (extra + release t) (Status.calling t index base mem) in_call.3 result.4 in
     let first = Entry.begin p t main id lookup_main in
-    let second = compose in_call.2 (Entry.end_call p t v in_call.1) in
+    let second = compose in_call.2 result.3 in
     let third = Entry.halt p code in
     let tail : Path p image (Entry.done code) (closing top mem code) =
       segment third 22 (completed byte_ok end.0) in
-    let steps : suc (total + 13) ≡ total + 14 = omega in
+    let delay = total + extra + release t - 1 in
+    let steps : suc delay ≡ total + (extra + release t) = omega in
     let middle : Path p image
         (running [ calling (invocation id t.input) (next p t) [ pure ] ] world)
         (Status.calling t index base mem) =
-      segment second (total + 13) (
+      segment second delay (
         subst (Path p image (Entry.done code))
           (sym (ap (λ n. run image n (Status.calling t index base mem)) steps ∙ call_and_return))
           tail) in
@@ -113,23 +169,28 @@ prove entries main id stack image root index t cost room fits lookup_main linked
       at_start = rw launch_ok path;
       advance = from_path;
     } in
-    let bound : total + 50 ≡ (13 + (total + 14)) + 23 = omega in
-    let close_at = chain image 13 (total + 14) (Status.initial top mem) open_main call_and_return in
-    let reached : run image (total + 50) (initial image root stack)
+    let bound : budget t cost result.0 ≡ (13 + (total + (extra + release t))) + 23 = omega in
+    let close_at =
+      chain image 13 (total + (extra + release t)) (Status.initial top mem) open_main
+        call_and_return in
+    let reached : run image (budget t cost result.0) (initial image root stack)
         ≡ run image 23 (closing top mem code) =
-      rw (bound, launch_ok, run_after image (13 + (total + 14)) 23 (Status.initial top mem),
+      rw (bound, launch_ok,
+          run_after image (13 + (total + (extra + release t))) 23 (Status.initial top mem),
           close_at)
         refl in
-    let exit : Exits (run image (total + 50) (initial image root stack)) code = rw reached end.0 in
-    record {
-      code = code;
-      byte_code = byte_ok;
-      reaches = exit;
-      observed = ap outcome reached ∙ end.1;
-      simulation = sim;
-      explains = allowed sim (total + 50) code exit;
-      all_exits = allowed sim;
-    }
+    let exit : Exits (run image (budget t cost result.0) (initial image root stack)) code =
+      rw reached end.0 in
+    (result.0,
+      record {
+        code = code;
+        byte_code = byte_ok;
+        reaches = exit;
+        observed = ap outcome reached ∙ end.1;
+        simulation = sim;
+        explains = allowed sim (budget t cost result.0) code exit;
+        all_exits = allowed sim;
+      })
 
 -- Below 32 bytes one of the nested guards must trap. This fact concerns
 -- the Wasm machine alone and cannot serve as a successful MIR exit.

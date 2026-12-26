@@ -62,9 +62,17 @@ def main():
     reject_change("machine", "CountCall", "cost n = 34 * n + 29", "cost n = 34 * n + 28",
                   "refine", diagnostic="RewriteNoOccurrence")
     reject_change("machine", "Entry", "(arm t.hit) (arm t.miss)", "(arm t.miss) (arm t.hit)",
-                  "answer", diagnostic="NoProofFound")
+                  "decide", diagnostic="NoProofFound")
+    reject_change("machine", "Entry", "(exit t.hit) skip", "(exit t.miss) skip",
+                  "decide", diagnostic="NoProofFound")
     reject_change("machine", "Status", "run image 23", "run image 22", "close")
-    reject_change("machine", "Command", "cost t.input + 50", "cost t.input + 49", "prove")
+    reject_change("machine", "Stages", "const rhs ∷ call", "const 0 ∷ call", "two",
+                  diagnostic="RewriteNoOccurrence")
+    reject_change("machine", "Stages", "steps (binary _ _) _ = 7", "steps (binary _ _) _ = 6", "two")
+    reject_change("machine", "Status", "remaining joined = 11", "remaining joined = 10", "result")
+    reject_change("machine", "Stages", "suc (steps s.kind ns.0)", "steps s.kind ns.0", "follow",
+                  diagnostic="RewriteNoOccurrence")
+    reject_change("machine", "Command", "36 + release", "35 + release", "prove", diagnostic="TacticRefused")
     reject_change("machine", "Simulation", "m ≡ last 0", "m ≡ last 1", "completed")
     check_write()
     with tempfile.TemporaryDirectory() as work:

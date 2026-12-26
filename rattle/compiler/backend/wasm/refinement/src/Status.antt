@@ -1,42 +1,117 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- The Wasm caller of a unary function and the shared WASI exit routine.
+-- The Wasm caller of a chain of scalar functions and the shared WASI exit routine.
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
-from RattleWasm.Entry use Test, status
+from RattleWasm.Entry use Return, Test, direct, early, joined, status
 from RattleWasm.Execution use End, normal, outcome, proc_exit
-from RattleWasm.Machine use Frame, Image, State, active, frame, launch, run, sub32
+from RattleWasm.Locals use bit, other, same
+from RattleWasm.Machine use Frame, Image, Stack, State, active, frame, launch, run, sub32, zeroes
 from RattleWasm.Memory use Memory
 from RattleWasm.Module use
-    Code, add, allocate, call, const, defined, end_block, eq, exit_host, finish_body, global_set,
+    Code, add, allocate, call, const, defined, end_block, exit_host, finish_body, global_set,
     if_then, local_get, local_set, local_tee, otherwise, return, start, unreachable
 from RattleWasm.Simulation use Exits, host, success
+from RattleWasm.Stages use Stage, instructions
 from RattleWasm.Unary use store
 from native.Bool use eqb, ltb
-from native.List use get_elem?
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, length, length-set, set
 from std.Bool use Bool, cond, false, true
-from std.List use [], ◌∷◌
+from std.List use List, [], ◌∷◌
 from std.Option use some
-from std.Path use refl, ◌≡◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
-abbrev suffix : Test → Code
-suffix t = [ local_tee 0, const t.target, eq, local_tee 1, if_then, const t.hit, local_set 2,
-    otherwise, const t.miss, local_set 2, end_block, local_get 2, local_get 3, const 16, add,
-    global_set 0, return, unreachable ]
+-- Only a join needs a local for the selected byte. Returning in the
+-- arm skips the store, the delimiter and the reload.
+abbrev output_slots : Return → ℕ
+output_slots joined = 1
+output_slots _ = 0
+
+abbrev pub fp : Test → ℕ
+fp t = suc (suc (length t.stages + output_slots t.returns))
+
+abbrev remaining : Return → ℕ
+remaining joined = 11
+remaining _ = 8
+
+abbrev pub release : Test → ℕ
+release t = suc (suc (suc (remaining t.returns)))
+
+abbrev leave : Test → Code → Code
+leave t rest = local_get (fp t) ∷ const 16 ∷ add ∷ global_set 0 ∷ return ∷ rest
+
+abbrev arms : Test → ℕ → Return → Code
+arms t out joined =
+    const t.hit
+    ∷ local_set out
+    ∷ otherwise
+    ∷ const t.miss
+    ∷ local_set out
+    ∷ end_block
+    ∷ local_get out
+    ∷ leave t [ unreachable ]
+arms t _ direct =
+    const t.hit ∷ leave t (otherwise ∷ const t.miss ∷ leave t [ end_block, unreachable ])
+arms t _ early = const t.hit ∷ leave t (end_block ∷ const t.miss ∷ leave t [ unreachable ])
+
+abbrev pub suffix : Test → List Stage → ℕ → Code
+suffix t (s ∷ rest) j = local_tee j ∷ instructions s.kind s.index (suffix t rest (suc j))
+suffix t [] j =
+    let flag = suc j in
+    let out = suc flag in
+    local_tee j
+    ∷ const t.target
+    ∷ t.comparison.instruction
+    ∷ local_tee flag
+    ∷ if_then
+    ∷ arms t out t.returns
 
 abbrev pub caller : Test → ℕ → Code
-caller t index = allocate 3 (const t.input ∷ call index ∷ suffix t)
+caller t index = allocate (fp t) (const t.input ∷ call index ∷ suffix t t.stages 0)
 
 pub record Linked (image : Image) (root index : ℕ) (t : Test) : Type 0 where
   pub exit : get_elem? image 0 ≡ some exit_host
-  pub main : get_elem? image 1 ≡ some (defined 0 4 true (caller t index))
+  pub main : get_elem? image 1 ≡ some (defined 0 (suc (fp t)) true (caller t index))
   pub finish : get_elem? image 2 ≡ some (defined 1 3 false finish_body)
   pub start_at : get_elem? image root ≡ some (defined 0 0 false start)
 
 abbrev pub outer : Frame
 outer = frame [ call 2 ] [] false
 
+abbrev pub slots : Test → ℕ → Stack
+slots t base = set (zeroes (suc (fp t))) (fp t) base
+
 abbrev pub continuation : Test → ℕ → Frame
-continuation t base = frame (suffix t) [ 0, 0, 0, base ] true
+continuation t base = frame (suffix t t.stages 0) (slots t base) true
+
+-- j rises as MIR destinations fall. Neither tee nor the final two
+-- locals may touch the saved pointer at the end of the frame.
+pub record Ready (t : Test) (ss : List Stage) (j base : ℕ) (ws : Stack) : Type 0 where
+  pub position : j + length ss ≡ length t.stages
+  pub space : length ws ≡ suc (fp t)
+  pub pointer : get_elem? ws (fp t) ≡ some base
+
+size : (n : ℕ) → length (zeroes n) ≡ n
+size zero = refl
+size (suc n) = ap suc (size n)
+
+pub ready : (t : Test) (base : ℕ) → Ready t t.stages 0 base (slots t base)
+ready t base =
+    let ws = zeroes (suc (fp t)) in
+    let enough = size (suc (fp t)) in
+    record {
+      position = omega;
+      space = length-set ws (fp t) base ∙ enough;
+      pointer = same ws (fp t) base omega;
+    }
+
+pub saved : (t : Test) (s : Stage) (rest : List Stage) (j base : ℕ) (ws : Stack) (v : ℕ)
+    → Ready t (s ∷ rest) j base ws
+    → Ready t rest (suc j) base (set ws j v)
+saved t s rest j base ws v ok = record {
+  position = omega ok.position;
+  space = length-set ws j v ∙ ok.space;
+  pointer = other ws j (fp t) v (λ e. absurd (omega ok.position)) ∙ ok.pointer;
+}
 
 abbrev pub initial : ℕ → Memory → State
 initial top mem = active (store top 1024 [] mem) (frame start [] false) []
@@ -44,11 +119,16 @@ initial top mem = active (store top 1024 [] mem) (frame start [] false) []
 abbrev pub calling : Test → ℕ → ℕ → Memory → State
 calling t index base mem =
     active (store base 1024 [] mem)
-      (record (continuation t base) { code = call index ∷ suffix t; stack = [ t.input ] }) [ outer ]
+      (record (continuation t base) {
+        code = call index ∷ suffix t t.stages 0;
+        stack = [ t.input ];
+      })
+      [ outer ]
 
-abbrev pub resumed : Test → ℕ → Memory → ℕ → State
-resumed t base mem v =
-    active (store base 1024 [] mem) (record (continuation t base) { stack = [ v ] }) [ outer ]
+abbrev pub resumed : Test → List Stage → ℕ → Stack → ℕ → Memory → ℕ → State
+resumed t ss j ws base mem v =
+    active (store base 1024 [] mem) (record (frame (suffix t ss j) ws true) { stack = [ v ] })
+      [ outer ]
 
 abbrev pub closing : ℕ → Memory → ℕ → State
 closing top mem n = active (store top 1024 [] mem) (record outer { stack = [ n ] }) []
@@ -69,29 +149,91 @@ mod _ {image : Image} {root index : ℕ} {t : Test} (linked : Linked image root 
   begin room fits =
       let guard : ltb (sub32 top 1024) 16 ≡ false = grind_qf in
       let arg : ltb t.input 4294967296 ≡ true = grind_qf t.argument in
-      rw (linked.main, guard, arg) refl
+      let exists =
+        get_elem?-eq-get_or (zeroes (suc (fp t))) 0 {n = fp t} (omega (size (suc (fp t)))) in
+      rw (linked.main, guard, exists, arg) refl
 
-  -- Both paths spend one step on the delimiter, either else or end.
+  -- Both sides of a comparison spend the same number of steps for a given return form.
   pub result :
       1040 ≤ top
       → top < 4294967296
-      → (v : ℕ) → run image 14 (resumed t (sub32 top 16) mem v) ≡ closing top mem (status t v)
-  result room fits v =
+      → (j : ℕ) (ws : Stack) (v : ℕ) → Ready t [] j (sub32 top 16) ws
+      → run image (release t) (resumed t [] j ws (sub32 top 16) mem v)
+        ≡ closing top mem (status t v)
+  result room fits j ws v ok =
+      let base = sub32 top 16 in
+      let flag = suc j in
+      let out = suc flag in
       let limit : ltb t.target 4294967296 ≡ true = grind_qf t.limit in
-      let hit : ltb t.hit 4294967296 ≡ true = grind_qf t.on_hit in
-      let miss : ltb t.miss 4294967296 ≡ true = grind_qf t.on_miss in
-      let restore : (sub32 top 16 + 16) % 4294967296 ≡ top = omega in
-      branch (eqb v t.target) refl limit hit miss restore
+      let stored = set ws j v in
+      let has_j = get_elem?-eq-get_or ws 0 {n = j} (omega (ok.position, ok.space)) in
+      let f = frame (local_tee flag ∷ if_then ∷ arms t out t.returns) stored true in
+      let compare =
+        (t.comparison.proof v t.target).acts image (store base 1024 [] mem) f [ outer ] in
+      rw (has_j, limit, compare) (branch t.returns refl (t.comparison.test v t.target))
     where
-      branch : (b : Bool)
-          → eqb v t.target ≡ b
-          → ltb t.target 4294967296 ≡ true
-          → ltb t.hit 4294967296 ≡ true
-          → ltb t.miss 4294967296 ≡ true
-          → (sub32 top 16 + 16) % 4294967296 ≡ top
-          → run image 14 (resumed t (sub32 top 16) mem v) ≡ closing top mem (cond b t.hit t.miss)
-      branch true test limit hit _ restore = rw (limit, test, hit, restore) refl
-      branch false test limit _ miss restore = rw (limit, test, miss, restore) refl
+      mark : (b : Bool) (x : ℕ)
+          → x < 256
+          → let flag = suc j in
+            let a = set ws j v in
+            let marked = set a flag (bit b) in
+            (get_elem? a flag ≡ some (get_or a flag 0))
+            × (ltb x 4294967296 ≡ true)
+            × (get_elem? marked (fp t) ≡ some (sub32 top 16))
+            × ((sub32 top 16 + 16) % 4294967296 ≡ top)
+      mark b x small =
+          let a = set ws j v in
+          let first = length-set ws j v ∙ ok.space in
+          (get_elem?-eq-get_or a 0 (omega (ok.position, first)), grind_qf only small,
+            other a (suc j) (fp t) (bit b) (λ e. absurd (omega ok.position))
+              ∙ other ws j (fp t) v (λ e. absurd (omega ok.position))
+              ∙ ok.pointer,
+            omega)
+
+      writes :
+          t.returns ≡ joined
+          → (b : Bool) (x : ℕ) → x < 256
+          → let flag = suc j in
+            let out = suc flag in
+            let a = set ws j v in
+            let marked = set a flag (bit b) in
+            let result = set marked out x in
+            (get_elem? a flag ≡ some (get_or a flag 0))
+            × (ltb x 4294967296 ≡ true)
+            × (get_elem? marked out ≡ some (get_or marked out 0))
+            × (get_elem? result out ≡ some x)
+            × (get_elem? result (fp t) ≡ some (sub32 top 16))
+            × ((sub32 top 16 + 16) % 4294967296 ≡ top)
+      writes style b x small =
+          let extra : output_slots t.returns ≡ 1 = rw style refl in
+          let h = mark b x small in
+          let flag = suc j in
+          let out = suc flag in
+          let a = set ws j v in
+          let marked = set a flag (bit b) in
+          let first = length-set ws j v ∙ ok.space in
+          let second = length-set a flag (bit b) ∙ first in
+          let enough : out < length marked = omega (ok.position, second) in
+          (h.0, h.1, get_elem?-eq-get_or marked 0 enough, same marked out x enough,
+            other marked out (fp t) x (λ e. absurd (omega ok.position)) ∙ h.2, h.3)
+
+      branch : (style : Return)
+          → t.returns ≡ style
+          → (b : Bool)
+          → let f =
+              frame (local_tee (suc j) ∷ if_then ∷ arms t (suc (suc j)) style) (set ws j v) true in
+            run image
+              (remaining style)
+              (active (store (sub32 top 16) 1024 [] mem) (record f { stack = [ bit b ] }) [ outer ])
+            ≡ closing top mem (cond b t.hit t.miss)
+      branch joined e true =
+          let h = writes e true t.hit t.on_hit in rw (h.0, h.1, h.2, h.3, h.4, h.5) refl
+      branch joined e false =
+          let h = writes e false t.miss t.on_miss in rw (h.0, h.1, h.2, h.3, h.4, h.5) refl
+      branch direct _ true = let h = mark true t.hit t.on_hit in rw (h.0, h.1, h.2, h.3) refl
+      branch direct _ false = let h = mark false t.miss t.on_miss in rw (h.0, h.1, h.2, h.3) refl
+      branch early _ true = let h = mark true t.hit t.on_hit in rw (h.0, h.1, h.2, h.3) refl
+      branch early _ false = let h = mark false t.miss t.on_miss in rw (h.0, h.1, h.2, h.3) refl
 
   -- On success finish returns to _start, which falls through with an
   -- empty stack. A nonzero byte reaches the absorbing host exit sooner.
