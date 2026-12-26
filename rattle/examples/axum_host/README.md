@@ -15,7 +15,7 @@ This writes `handlers.wasm`. The Rattle compiler runs on x86-64 Linux, so [the s
     --export fibonacci --export upper --export reversed --export count
 ```
 
-Each `--export` makes a Rattle function one that a host calls by its name. The [prebuilt compiler](../wasmedge/Dockerfile) is older than that option, so the script first builds this checkout's compiler with it, which takes about three minutes, once.
+Each `--export` makes a Rattle function one that a host calls by its name. The [prebuilt compiler](../wasmedge/Dockerfile) predates that option, so the script first builds this checkout's compiler with it. This takes a few minutes. The script caches the compiler and libraries in `../../build/axum_host`, separate from local `./wasm.sh setup` builds. Editing a handler only rebuilds the module.
 
 **2. Build the server with Cargo, and run it.** Cargo downloads WasmEdge 0.19.0 as a static library, checks its SHA-256 and links it into the server. It also puts `handlers.wasm` into the executable, so the result is one file that needs no WasmEdge installation.
 

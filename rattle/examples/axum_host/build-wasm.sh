@@ -5,7 +5,7 @@
 # `cargo build` puts into the server. It needs Docker, and builds the image of ../wasmedge/Dockerfile once.
 #
 # The compiler of that image is older than `--export`. So this first builds the compiler of this checkout
-# with it, which takes a few minutes, once. Remove ../../build/wasm to have it built again.
+# with it, which takes a few minutes. Keep the cache separate from a developer's local compiler.
 #
 # This compiles and checks no proof. `bazel build //examples/axum_host/handlers` is what checks them.
 
@@ -13,12 +13,18 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 docker build --quiet --platform linux/amd64 --tag rattle-wasm-sdk examples/wasmedge > /dev/null
-sdk=(docker run --rm --platform linux/amd64 --user "$(id -u):$(id -g)" --volume "$PWD:/src")
-if [ ! -x build/wasm/compiler/wasm_compiler ]; then
+cache=build/axum_host
+mkdir -p "$cache"
+sdk=(docker run --rm --platform linux/amd64 --user "$(id -u):$(id -g)"
+     --volume "$PWD:/src" --volume "$PWD/$cache:/src/build")
+ready=$cache/wasm/libraries/.ready
+if [ ! -x "$cache/wasm/compiler/wasm_compiler" ] || [ ! -s "$cache/wasm/libraries/wasi.mir" ] ||
+   [ ! -f "$ready" ] || [ -n "$(find compiler library third_party wasm.sh examples/wasmedge/Dockerfile \
+      -type f -newer "$ready" -print -quit)" ]; then
   "${sdk[@]}" --entrypoint bash rattle-wasm-sdk -ec '
-    mkdir -p build
-    [ -d build/compiler ] || cp -R /opt/rattle/build/compiler build/
-    ./wasm.sh setup /opt/rattle/build/wasm/compiler/wasm_compiler'
+    cp -R /opt/rattle/build/compiler build/
+    ./wasm.sh setup /opt/rattle/build/wasm/compiler/wasm_compiler
+    touch build/wasm/libraries/.ready'
 fi
 
 module=examples/axum_host/handlers.wasm

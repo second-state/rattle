@@ -13,6 +13,8 @@ import tarfile
 import tempfile
 import zipfile
 
+from imports import module_imports
+
 
 ROOT = Path(__file__).resolve().parents[2]
 BUILD = ROOT / "build/wasm"
@@ -117,10 +119,14 @@ def verify(archive, bundle, work):
         subprocess.run(["./wasm.sh", f"examples/{folder}:{name}", name + ".wasm"], cwd=sdk, check=True)
         if digest(sdk / (name + ".wasm")) != digest(demo / (name + ".wasm")):
             raise SystemExit(f"the SDK did not reproduce {name}.wasm")
-    # A release has to have `--export`, which the axum host's handlers are compiled with.
+    # Compile the exact set the Rust host embeds. Its VM provides no imports.
     subprocess.run(["./wasm.sh", "examples/axum_host/handlers:handlers", "handlers.wasm",
-                    "--export", "fibonacci"], cwd=sdk, check=True)
-    called = subprocess.check_output([engine, "--reactor", "handlers.wasm", "fibonacci", "10"], cwd=sdk)
+                    "--export", "fibonacci", "--export", "upper", "--export", "reversed",
+                    "--export", "count"], cwd=sdk, check=True)
+    if module_imports(sdk / "handlers.wasm", "wasi_snapshot_preview1"):
+        raise SystemExit("the axum host needs an import-free module")
+    called = subprocess.check_output([engine, "--log-level", "error", "--reactor", "handlers.wasm",
+                                      "fibonacci", "10"], cwd=sdk, timeout=60)
     if called.split() != [b"1", b"0", b"55", b"0"]:
         raise SystemExit(f"the SDK's exported fibonacci gave {called!r}")
     if len(list((demo / "wasmedge").glob("*.gif"))) != 5 or not (demo / "public/index.html").is_file():
