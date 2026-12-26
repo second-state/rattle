@@ -37,7 +37,7 @@ The [constant entry](src/Mir.antt) instantiates this relation at call, frame res
 
 [ByteAccess.antt](src/ByteAccess.antt) matches a plain MIR request to a single Wasm `store8`, unsigned `load8`, `store32` or `load32`. Each transition schedules thread 0, executes the instruction and supplies the next memory image to the continuation. A word operation records one four-byte access in the MIR history. The thread must be awake, the history must accept the access, and the Wasm base plus offset must equal the MIR address. MIR alignment and write permission remain explicit obligations. The Wasm word instructions encode alignment hints of 1, 2 or 4 bytes, as in [the compiler](../src/code.rt). The hint affects the binary. Only the effective address and access width determine whether the Wasm bounds check succeeds.
 
-[Checks.antt](src/Checks.antt) composes a store and a load with a halt in two fixtures. Both use two adjacent live blocks. The byte case stores the low byte of 263 at 3 + 1, reads it at 2 + 2 and passes 7 to `proc_exit`. The word case stores `0x89abcdef` at unaligned address 5 with MIR alignment 1 and Wasm hint `align=1`. It compares all 32 bits of the loaded word and exits with 1 on equality. [machine.py](../../../../tests/wasm/machine.py) assembles both fixtures with WABT, checks the entire binaries and their six-step and eight-step executions with AnTT, and compares interpreter, JIT and AOT outcomes. Both MIR paths start at the store request after Wasm prepares its operands. Proving that a compiled Rattle entry reaches these pairs of states remains open.
+[Checks.antt](src/Checks.antt) composes a store and a load with a halt in two fixtures. Both use two adjacent live blocks. The byte case stores the low byte of 263 at 3 + 1, reads it at 2 + 2 and passes 7 to `proc_exit`. The word case stores `0x89abcdef` at unaligned address 5 with MIR alignment 1 and Wasm hint `align=1`. It compares all 32 bits of the loaded word and exits with 1 on equality. [machine.py](../../../../tests/wasm/machine.py) assembles both fixtures with WABT, checks the entire binaries and their six-step and eight-step executions with AnTT, and compares interpreter, JIT and AOT outcomes. Both MIR paths start at the store request after Wasm prepares its operands. The [stack slot proof](#checking-a-compiled-stack-slot) uses the same byte rules starting from a compiled entry.
 
 [Scalar.antt](src/Scalar.antt) relates wrapping `u32` addition, subtraction and multiplication to MIR's `binary_value` for all input pairs. The instruction rule preserves the rest of the operand stack, locals, labels, callers and store. A second rule composes it with the compiler's two-argument helper body and the calling convention at any matching function index.
 
@@ -67,7 +67,7 @@ The [machine test](../../../../tests/wasm/machine.py) passes `--project-mir main
 
 [Packed.antt](src/Packed.antt) decodes these bytes into the function table used by the MIR machine. The test proposes the three helper IDs in discovery order. AnTT checks every lookup, including the IDs embedded in the calls, the entry, type terms, parameters, result, all local types and the complete nested bodies. The injective layout for `count` maps MIR local 0 to Wasm local 0, return local 1 to slot 7 and locals 2 through 7 to slots 1 through 6. The unused scratch locals remain uninitialized. Wasm slot 8 holds the saved stack pointer.
 
-This diagnostic limits the projection to 32 functions with at most 4096 payload bytes each. The decoder accepts a scalar subset with direct calls, `Entry::Start`, no generic parameters and at most 16 nested body levels including the outermost body. Unsupported tags, malformed lengths and trailing bytes fail the lookup.
+This diagnostic limits the projection to 32 functions with at most 4096 payload bytes each. The decoder accepts a scalar subset with direct calls, `Entry::Start`, no generic parameters and at most 16 nested body levels including the outermost body. For memory operations it accepts `with_storage`, `store`, `address_of` and `load` on direct dereferences with an empty projection list. Unsupported tags, malformed lengths and trailing bytes fail the lookup.
 
 ### Checking against the compiler's MIR semantics
 
@@ -75,7 +75,35 @@ This diagnostic limits the projection to 32 functions with at most 4096 payload 
 
 For any table satisfying `Aligned`, induction proves that every function lookup agrees, including a lookup of a missing ID. The resulting equality of MIR sources transports the simulation, progress bound and all successful exits to the compiler's interpretation of the table. The certificate retains the equality with the entire Wasm file. AnTT checks each concrete table independently. Agreement on arbitrary input bytes remains open.
 
-[The test harness](../../../../tests/wasm/reference.py) uses the [native recheck script](../../../../bootstrap/recheck/claim.sh) to stage the compiler specs and their [type declarations](../../../../bootstrap/recheck/README.md#what-is-trusted) in a private directory. We trust those declarations, the selection and extraction of packed items, and the closed program context in [`Mir.command`](src/Mir.antt). The proof job checks a small table before building the compiler. It rejects a truncated row, trailing data and an unsupported generic function. Integration also changes the meaning of `<` in a private copy of the compiler specs. The scalar execution still succeeds, but the correspondence proof must fail and block the certificate.
+[The test harness](../../../../tests/wasm/reference.py) uses the [native recheck script](../../../../bootstrap/recheck/claim.sh) to stage the compiler specs and their [type declarations](../../../../bootstrap/recheck/README.md#what-is-trusted) in a private directory. We trust those declarations, the selection and extraction of packed items, and the closed program context in [`Mir.command`](src/Mir.antt). The proof job checks a small table before building the compiler. It rejects a truncated row, trailing data, a generic function and a place with an unaligned projection. Integration also changes the meaning of `<` in a private copy of the compiler specs. The scalar execution still succeeds, but the correspondence proof must fail and block the certificate.
+
+### Checking a compiled stack slot
+
+The [machine test](../../../../tests/wasm/machine.py) compiles this entry with and without `--project-mir main`. Both builds must emit identical Wasm. AnTT checks the complete file against [the three-signature command encoding](src/Module.antt) and the packed entry against the compiler's MIR semantics.
+
+```rattle
+fn main() -> u8 {
+    let mut slot = 7u8;
+    let ptr = &mut slot;
+    *ptr = 42;
+    *ptr
+}
+```
+
+[SlotMir.antt](src/SlotMir.antt) proves the sequence of requests from the entry's denotation for any pair of `u8` literals. [Slot.antt](src/Slot.antt) starts the MIR machine and launches Wasm at `_start`. The two frames for `main` and WASI `finish` reuse the same space. The proof requires `16 ≤ stack` and `1024 + stack < 2^32`.
+
+| Wasm model steps | What the simulation checks |
+| --- | --- |
+| 14 | Call and reserve the frame. Allocate one uninitialized MIR byte at the frame base, `1024 + stack - 16`, and prepare the first store. |
+| 3 | Store the initializer and prepare the second store. The mutable reference retains the same live MIR block and Wasm local 0 supplies its address. |
+| 2 | Overwrite the byte through the reference and push the address for the load. |
+| 1 | Load the byte and pass the MIR load result to the continuation. |
+| 6 | Free the MIR block, restore the Wasm stack pointer and return the loaded byte. |
+| At most 23 | Complete the WASI exit and match a fair MIR run with that status and an empty trace. |
+
+Each MIR memory operation passes the history check. The certificate proves progress within 49 steps and explains every successful exit. With less than 16 bytes, a separate Wasm proof reaches the guard trap in eight steps. The test checks the minimum stack, two memory pages and a trap with a would-be return value of 134. It also pairs MIR and Wasm from builds with different initializers. Both builds return 42, yet both mismatches must be rejected.
+
+This case uses the frame base directly. It leaves computed pointer offsets, multiple slots, and 64-bit pointer conversions open. The integration test generates the certificate locally. The public verification commands still cover the fragments listed below.
 
 ### Checking a complete scalar command
 
@@ -196,9 +224,10 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] Define the explicit MIR block and provenance pointer boundary for Wasm32 linear memory.
 - [x] Require disjoint memory images at simulation synchronization points.
 - [x] Match one-byte and four-byte MIR stores and loads with [Wasm instruction steps](src/ByteAccess.antt), including the access history, little-endian word decoding and preservation of unaffected bytes.
-- [ ] Derive the memory requests and address calculations from a compiled Rattle function, then connect its entry, frame and return to the memory transitions.
+- [x] [Derive the memory requests from a compiled entry with a mutable byte](#checking-a-compiled-stack-slot). Prove allocation at the frame base, both stores, the load, release and return from the initial machine states.
+- [ ] Extend the compiled entry proof to a four-byte value and nonzero offsets. Track multiple live slots and their layout across calls.
 - [ ] Allow independently computed operands, branching between calls and computed exit bytes.
-- [ ] Connect allocation, data segments and 64-bit pointer lowering to ordinary compiled commands. `allocate_matches` extends the memory image given an image for the new block. The loader, frame layout, allocation transitions and proof that address wrapping preserves valid accesses remain open.
+- [ ] Connect heap allocation, data segments and 64-bit pointer lowering to ordinary compiled commands. Prove that wrapping a valid MIR address for memory32 preserves the access.
 - [ ] Link the general function list to the full binary.
 - [ ] Define how traps, resource refusals, divergence and scheduling relate to MIR. Restrict claims to supported programs until the serial scheduler can justify the required progress properties.
 

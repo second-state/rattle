@@ -33,11 +33,16 @@ from std.Path use refl, ◌≡◌
         if "aligned" not in report["declared"]["WasmCertificate"]:
             sys.exit("missing packed MIR correspondence check")
         print("AnTT checked scalar decoding against the compiler's packed MIR semantics.")
-        # Both decoders reject the first two changes. The compiler accepts
-        # one generic parameter, which the scalar decoder does not support.
+        # A load from a place with one Unaligned projection. The compiler
+        # can parse this body, but the scalar decoder requires a direct dereference.
+        load = bytes([0, 0, 13, 0, 0, 0, 2, 1, 0, 0, 0, 3])
+        item = valid[4:-1] + bytes([2]) + len(load).to_bytes(4, "little") + load
+        projected = len(item).to_bytes(4, "little") + item
+        # Both decoders reject the first two changes.
         for change, bad, accepted in [("truncated payload", valid[:-1], False),
                                       ("trailing byte", valid + b"\0", False),
-                                      ("generic function", valid[:4] + b"\1" + valid[5:], True)]:
+                                      ("generic function", valid[:4] + b"\1" + valid[5:], True),
+                                      ("projected place", projected, True)]:
             data = reference.literal(bad)
             result = f"IsSome (reference {data})" if accepted else f"reference {data} ≡ none"
             proof.write_text(imports + f"""
@@ -88,7 +93,8 @@ def reject_change(theory, module, before, after, lemma, *, diagnostic="TypeMisma
 
 
 def main():
-    required = REFINEMENT | SCALAR | {"RattleWasm.Checks", "RattleWasm.ByteAccess", "RattleWasm.Word"}
+    required = REFINEMENT | SCALAR | {"RattleWasm.Checks", "RattleWasm.ByteAccess", "RattleWasm.Word",
+                                      "RattleWasm.Slot", "RattleWasm.SlotMir"}
     report = check(THEORY / "src", required, ROOT / "build/wasm/proofs/refinement.json")
     print(f"AnTT accepted {report['sums']['admitted']} declarations without holes or axioms.")
     check_reference()
@@ -108,6 +114,10 @@ def main():
                   "payload = from_list [ byte 8", "byte_path")
     reject_change("machine", "Checks", "word_bytes = number_bytes little_endian 4 sample_word",
                   "word_bytes = number_bytes little_endian 4 0x88ab_cdef", "word_path")
+    reject_change("machine", "SlotMir", "store x (constant t a)", "store x (constant t b)",
+                  "writes", diagnostic="NoProofFound")
+    reject_change("machine", "Slot", "prepend_access init 2", "prepend_access init 1",
+                  "accesses", diagnostic="RewriteNoOccurrence")
     reject_change("machine", "Invariant", "MemoryStateImage world.memory store.memory",
                   "MemoryStateImage world.memory (record store.memory { pages = 65537 })", "prove")
     reject_change("machine", "Machine", "{ locals = set f.locals i x }", "{ locals = f.locals }",

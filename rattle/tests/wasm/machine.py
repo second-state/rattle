@@ -349,25 +349,37 @@ guard_trap = short program {entry} {count} {stack} test linked 8 8 (at program {
     return text
 
 
-def build(folder, text, stack):
-    source, module = folder / "loops.rt", folder / "loops.wasm"
+def build(folder, text, stack, *, name="loops", functions=5):
+    source, module = folder / f"{name}.rt", folder / f"{name}.wasm"
     source.write_text(text)
     options = ["--stack-size", str(stack)]
     output = subprocess.check_output(["./wasm.sh", source, module, *options, "--project-mir", "main"],
                                      cwd=ROOT, text=True)
     table = projection(output)
-    if len(table) != 5:
-        raise ValueError("expected main, count and its three callees")
+    if len(table) != functions:
+        raise ValueError(f"expected {functions} reachable functions for {name}")
     return module, table
+
+
+def check_ordinary(module, stack):
+    ordinary = module.with_name("ordinary.wasm")
+    output = subprocess.check_output(["./wasm.sh", module.with_suffix(".rt"), ordinary,
+                                      "--stack-size", str(stack)], cwd=ROOT)
+    if output or ordinary.read_bytes() != module.read_bytes():
+        raise SystemExit("projecting MIR changed ordinary codegen")
+
+
+def check_modes(module, expected, *, trap):
+    for mode, result in run_modes(module):
+        log = result.stdout + result.stderr
+        diagnostic = b"execution failed: unreachable" in log if trap else not log
+        if result.returncode != expected or not diagnostic:
+            raise SystemExit(f"unexpected {mode} outcome: {result}")
 
 
 def exercise(theory, folder, x, stack, expected, caller=Caller(), *, exact_steps=None):
     module, table = build(folder, caller.source(x), stack)
-    ordinary = folder / "ordinary.wasm"
-    output = subprocess.check_output(["./wasm.sh", folder / "loops.rt", ordinary,
-                                      "--stack-size", str(stack)], cwd=ROOT)
-    if output or ordinary.read_bytes() != module.read_bytes():
-        raise SystemExit("projecting MIR changed ordinary codegen")
+    check_ordinary(module, stack)
     (theory / "Lib.antt").write_text(model(module, table, x, stack, expected, caller, exact_steps))
     report = check(theory, SCALAR | reference.REFERENCE | {"WasmCertificate"}, declared=True)
     required = {"aligned", "encoded", "linked", "mir_main", "count_call", "executed"}
@@ -377,11 +389,7 @@ def exercise(theory, folder, x, stack, expected, caller=Caller(), *, exact_steps
     missing = required - set(report["declared"]["WasmCertificate"])
     if missing:
         raise SystemExit(f"missing checks for {caller.expression(x)}: {sorted(missing)}")
-    for mode, result in run_modes(module):
-        log = result.stdout + result.stderr
-        diagnostic = b"execution failed: unreachable" in log if stack < 32 else not log
-        if result.returncode != expected or not diagnostic:
-            raise SystemExit(f"unexpected {mode} outcome: {result}")
+    check_modes(module, expected, trap=stack < 32)
     print(f"Codegen, AnTT and WasmEdge agree for {caller.expression(x)}, stack {stack}, exit {expected}.")
     return module, table
 
@@ -567,8 +575,92 @@ def check_accesses(theory):
                      "i32.const 0x89abcdef i32.eq", 1)
 
 
+def slot_claim(module, table, a, b, stack):
+    main, = table
+    text = reference.IMPORTS + """from RattleWasm.Command use initial
+from RattleWasm.Execution use outcome, trap
+from RattleWasm.Machine use run
+from RattleWasm.Module use Bytes, command_binary
+from RattleWasm.Packed use lookup
+from RattleWasm.Slot use Certificate, image, prove, short
+from RattleWasm.SlotMir use entry
+from RattleWasmReference use same_source, source
+from std.List use [], ◌∷◌
+from std.Option use some
+from std.Path use refl, subst, ◌≡◌
+""" + reference.alignment(table) + f"""
+abbrev file : Bytes
+file = {reference.literal(module.read_bytes())}
+
+abbrev crate : Bytes
+crate = {reference.literal(module.stem.encode())}
+
+mir_main : lookup entries {main} ≡ some (entry {a} {b})
+mir_main = refl
+
+encoded : file ≡ command_binary crate {1024 + stack} (image {a} {b})
+encoded = refl
+
+"""
+    if stack < 16:
+        return text + f"""
+guard_trap : outcome (run (image {a} {b}) 8 (initial (image {a} {b}) 3 {stack})) ≡ some trap
+guard_trap = short {stack} {a} {b} omega
+"""
+    return text + f"""
+certificate : Certificate file crate (source entries {main} {stack}) {stack} {a} {b}
+certificate =
+    subst (λ src. Certificate file crate src {stack} {a} {b}) (same_source entries {main} {stack} aligned)
+      (prove {stack} omega omega {a} {b} omega omega file crate entries {main} mir_main encoded)
+"""
+
+
+def exercise_slot(theory, folder, a, b, stack):
+    folder.mkdir()
+    text = f"""fn main() -> u8 {{
+    let mut slot = {a}u8;
+    let ptr = &mut slot;
+    *ptr = {b};
+    *ptr
+}}
+"""
+    module, table = build(folder, text, stack, name="slot", functions=1)
+    check_ordinary(module, stack)
+    (theory / "Lib.antt").write_text(slot_claim(module, table, a, b, stack))
+    report = check(theory, reference.REFERENCE | {
+        "WasmCertificate", "RattleWasm.Slot", "RattleWasm.SlotMir",
+        "RattleWasm.ByteAccess", "RattleWasm.Simulation",
+    }, declared=True)
+    trap = stack < 16
+    required = {"aligned", "mir_main", "encoded", "guard_trap" if trap else "certificate"}
+    missing = required - set(report["declared"]["WasmCertificate"])
+    if missing:
+        raise SystemExit(f"missing stack slot proofs: {sorted(missing)}")
+    check_modes(module, 134 if trap else b, trap=trap)
+    print(f"AnTT and all three WasmEdge modes agree on the compiled slot {a} -> {b}, stack {stack}.")
+    return module, table
+
+
+def check_slot(theory):
+    with tempfile.TemporaryDirectory() as work:
+        folder = Path(work)
+        module, table = exercise_slot(theory, folder / "first", 7, 42, 32)
+        other, changed = exercise_slot(theory, folder / "second", 8, 42, 32)
+        # Cross two builds whose overwritten initializers cannot affect the exit.
+        proof = theory / "Lib.antt"
+        proof.write_text(slot_claim(module, changed, 7, 42, 32))
+        reference.expect_failure(theory, "mir_main", "certificate")
+        proof.write_text(slot_claim(other, table, 7, 42, 32))
+        reference.expect_failure(theory, "encoded", "certificate")
+        print("AnTT rejected both mismatches of the overwritten initializer.")
+        exercise_slot(theory, folder / "minimum", 255, 0, 16)
+        exercise_slot(theory, folder / "two-pages", 0, 255, 65536)
+        exercise_slot(theory, folder / "short", 7, 134, 0)
+
+
 def main(theory):
     check_accesses(theory)
+    check_slot(theory)
     check_chains(theory)
     for case in [(7, 32, 42), (0, 32, 0), (24, 65536, 0), (7, 0, 134), (7, 16, 134)]:
         with tempfile.TemporaryDirectory() as work:

@@ -20,7 +20,7 @@ from RattleWasm.Invariant use MemoryRelation
 from RattleWasm.LinearMemory use
     ByteImage, MemoryStateImage, PointerImage, StoreEffect, after_store, load8_matches,
     load_bytes_matches, loaded_bytes, put_effect, store_matches
-from RattleWasm.Machine use Frame, Image, State as Wasm, Store, active, step
+from RattleWasm.Machine use Frame, Image, State as Wasm, Store, active, run, step
 from RattleWasm.Memory use Memory, byte, fits, put, put_word, word
 from RattleWasm.Module use Instruction, WordAlignment, load32_with, load8, store32_with, store8
 from RattleWasm.Simulation use Move, Path, schedule, segment
@@ -124,15 +124,17 @@ pub record Transition (p : Program) (image : Image) (m : State) (s : Wasm) (afte
   pub executes : step image s ≡ next
   pub memory : MemoryRelation after next
 
+-- The next synchronization can follow local and stack instructions.
+-- Its path must still witness the state relation after the delay.
 pub prepend_access :
     {p : Program} {image : Image} {m after : State} {s : Store} {f : Frame} {back : List Frame}
     {next : Wasm}
     → Transition p image m (active s f back) after next
-    → (MemoryRelation after next → Path p image after next)
+    → (delay : ℕ) → (MemoryRelation after next → Path p image after (run image delay next))
     → Path p image m (active s f back)
-prepend_access {p} {image} {after = after} proof tail =
-    segment {after = after} proof.before proof.move 0
-      (subst (Path p image after) (sym proof.executes) (tail proof.memory))
+prepend_access {p} {image} {after = after} proof delay tail =
+    segment {after = after} proof.before proof.move delay
+      (subst (λ s. Path p image after (run image delay s)) (sym proof.executes) (tail proof.memory))
 
 mod _ (width : Width) (p : Program) (image : Image) (world : World) (s : Store) (pointer : Pointer)
     (align base offset : ℕ) (state : MemoryStateImage world.memory s.memory)

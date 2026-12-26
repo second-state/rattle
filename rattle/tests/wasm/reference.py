@@ -60,8 +60,10 @@ UNFOLDING = """unfolding File.read_all Format.◌>>=◌ Format.return Format.fai
     Parser.one_of Parser.counted_bytes Parser.list Parser.raw Parser.items Nesting.nested Bodies.body_of
     Shapes.function Shapes.entry Shapes.generics Shapes.term Shapes.ty Shapes.int_ty Shapes.statement
     Shapes.rvalue Shapes.operand Shapes.binary_op Shapes.mode Shapes.function_ref
+    Shapes.place Shapes.projection
     Grammar.function Grammar.entry Grammar.generics Grammar.term Grammar.ty Grammar.int_ty Grammar.statement
-    Grammar.rvalue Grammar.operand Grammar.binary_op Grammar.mode Grammar.function_ref"""
+    Grammar.rvalue Grammar.operand Grammar.binary_op Grammar.mode Grammar.function_ref
+    Grammar.place Grammar.projection"""
 
 
 def literal(data):

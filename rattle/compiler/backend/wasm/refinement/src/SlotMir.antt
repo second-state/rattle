@@ -1,0 +1,155 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Follow the denotation of a local initialized and then overwritten
+-- through a mutable reference. Extract continuations from the actual tree.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌*◌, ◌<◌
+from RattleDenotation.Denotation use run_function
+from RattleDenotation.Operations use Call, Op, for_frame, on_memory, on_world, plain, reserve
+from RattleDenotation.Program use enter
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes, number_bytes, overwrite as replace, range
+from RattleLanguage.MemoryOp use allocate_stack, free_stack, load as read, store as write
+from RattleLanguage.Syntax use
+    Function, Ty, address_of, assign, constant, copy, deref, load, non_null, raw_pointer, return,
+    skip, store, u32, u8, unit, usize, with_storage, ◌⨾◌
+from RattleLanguage.Target use address_space, little_endian, x86_64
+from RattleLanguage.Value use Pointer, Value, fits, int, no_provenance, to_bits, uninit
+from RattleMachine.Thread use Computation
+from RattleMemory.Memory use pointer_into
+from RattleTrees.Node use Node, fault, op, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use pure-bind, root-bind, root-node
+from RattleTrees.Tree use node, root
+from RattleWasm.CallSite use context
+from RattleWasm.Command use source
+from RattleWasm.Mir use entry_call
+from RattleWasm.Packed use Table, lookup
+from native.Bool use leb, ltb
+from std.Bool use true
+from std.List use [], ◌∷◌
+from std.Logic use inl
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub entry : ℕ → ℕ → Function
+entry a b =
+    let t = Ty.int u8 in
+    let x = deref (copy 1) t in
+    let y = deref (copy 2) t in
+    record {
+      generics = record { parameter_count = 0; terms = [] };
+      parameters = [];
+      result = t;
+      variables = [ t, non_null, non_null, non_null, non_null, usize, Ty.int u32, unit, raw_pointer,
+          non_null, non_null ];
+      body =
+          with_storage 1 t (
+            store x (constant t a)
+            ⨾ assign 2 (address_of x)
+            ⨾ store y (constant t b)
+            ⨾ assign 0 (load y)
+            ⨾ skip)
+          ⨾ return (copy 0)
+          ⨾ skip;
+    }
+
+abbrev Top : Type 0
+Top = Node (Op ⊕ Call) Value Computation
+
+abbrev after_alloc : Top → Pointer → Computation
+after_alloc (op (inl (on_world (plain (allocate_stack _ _)))) k) = k
+after_alloc _ = λ _. node fault
+
+abbrev after_store : Top → Unit {0} → Computation
+after_store (op (inl (on_world (plain (write _ _ _ _)))) k) = k
+after_store _ = λ _. node fault
+
+abbrev after_load : Top → Bytes → Computation
+after_load (op (inl (on_world (plain (read _ _ _)))) k) = k
+after_load _ = λ _. node fault
+
+abbrev after_free : Top → Unit {0} → Computation
+after_free (op (inl (on_world (plain (free_stack _ _)))) k) = k
+after_free _ = λ _. node fault
+
+abbrev pub Valid : ℕ → Type 0
+Valid base = (leb 1 base ≡ true) × (ltb base (address_space x86_64) ≡ true)
+
+abbrev pub bytes : ℕ → Bytes
+bytes n = number_bytes little_endian 1 n no_provenance
+
+abbrev pub received : ℕ → Bytes
+received n = replace (range 0 1) (bytes n) λ _. uninit
+
+small : (n : ℕ) → n < 256 → ltb n 256 ≡ true
+small n ok = grind_qf
+
+typed : (n : ℕ) → n < 256 → fits u8 (pos n) ≡ true
+typed n ok = grind_qf
+
+exact : (n : ℕ) → n < 256 → to_bits u8 (pos n) ≡ n
+exact n ok = omega
+
+mod _ (a b base : ℕ) where
+  abbrev pointer : Pointer
+  pointer = pointer_into 0 base
+
+  -- The closed context has the same declarations for every table, entry ID and stack size.
+  abbrev pub body : Computation
+  body = run_function (context (source [] 0 0).program []) (entry a b) []
+
+  abbrev pub initialize : Pointer → Computation
+  initialize = after_alloc (root body)
+
+  abbrev pub overwrite : Unit {0} → Computation
+  overwrite = after_store (root (initialize pointer))
+
+  abbrev pub fetch : Unit {0} → Computation
+  fetch = after_store (root (overwrite tt))
+
+  abbrev pub release : Bytes → Computation
+  release = after_load (root (fetch tt))
+
+  abbrev pub finish : Unit {0} → Computation
+  finish = after_free (root (release (received b)))
+
+  pub enters : (entries : Table) (main size : ℕ)
+      → lookup entries main ≡ some (entry a b)
+      → enter (source entries main size).program (entry_call main)
+        ≡ node (op (inl (reserve for_frame)) λ _. body)
+  enters entries main size found = rw found (simp pure-bind)
+
+  pub allocates : root body ≡ op (inl (on_memory (allocate_stack 1 1))) initialize
+  allocates = simp (pure-bind, root-bind, root-node)
+
+  pub writes : (valid : Valid base) (ha : a < 256)
+      → root (initialize pointer) ≡ op (inl (on_memory (write pointer 1 1 (bytes a)))) overwrite
+  writes valid ha =
+      simp (pure-bind, root-bind, root-node, valid.0, valid.1, small a ha, typed a ha, exact a ha)
+
+  pub updates : (valid : Valid base) (ha : a < 256) (hb : b < 256)
+      → root (overwrite tt) ≡ op (inl (on_memory (write pointer 1 1 (bytes b)))) fetch
+  updates valid ha hb = simp (pure-bind, root-bind, root-node, valid.0, valid.1, small a ha,
+      typed a ha, exact a ha, small b hb, typed b hb, exact b hb)
+
+  pub reads : (valid : Valid base) (ha : a < 256) (hb : b < 256)
+      → root (fetch tt) ≡ op (inl (on_memory (read pointer 1 1))) release
+  reads valid ha hb = simp (pure-bind, root-bind, root-node, valid.0, valid.1, small a ha,
+      typed a ha, exact a ha, small b hb, typed b hb, exact b hb)
+
+  pub frees : (valid : Valid base) (ha : a < 256) (hb : b < 256)
+      → root (release (received b)) ≡ op (inl (on_memory (free_stack pointer 1))) finish
+  frees valid ha hb =
+      let reduced : b % 256 + 256 * 0 ≡ b = omega in
+      let plus : b + 256 * 0 ≡ b = omega in
+      simp (pure-bind, root-bind, root-node, valid.0, valid.1, small a ha, typed a ha, exact a ha,
+          small b hb, typed b hb, exact b hb)
+        (rw (reduced, plus, typed b hb) (simp (pure-bind, root-node, typed b hb)))
+
+  pub returns :
+      (valid : Valid base) (ha : a < 256) (hb : b < 256) → root (finish tt) ≡ ret (int u8 (pos b))
+  returns valid ha hb =
+      let reduced : b % 256 + 256 * 0 ≡ b = omega in
+      let plus : b + 256 * 0 ≡ b = omega in
+      simp (pure-bind, root-bind, root-node, valid.0, valid.1, small a ha, typed a ha, exact a ha,
+          small b hb, typed b hb, exact b hb)
+        (rw (reduced, plus, typed b hb) (simp (pure-bind, root-node, typed b hb)))

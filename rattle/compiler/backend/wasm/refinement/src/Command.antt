@@ -64,7 +64,7 @@ pub record ExecutionOf (src : Source) (stack : ℕ) (image : Image) (root fuel :
 abbrev pub Refines : Table → ℕ → ℕ → Image → ℕ → ℕ → Type 1
 Refines entries main stack = ExecutionOf (source entries main stack) stack
 
-starts :
+pub starts :
     (entries : Table) (main stack : ℕ) → StartsIn (source entries main stack) (Entry.initial main)
 starts entries main stack =
     (record {
@@ -148,7 +148,7 @@ prove entries main id stack image root index t cost room fits lookup_main linked
     let extra = ticks t.stages result.0 in
     let code = result.1 in
     let byte_ok = result.2 in
-    let end = Status.close linked top mem omega fits code in
+    let end = Status.close image top mem linked.exit linked.finish omega fits code in
     let call_and_return =
       chain image total (extra + release t) (Status.calling t index base mem) in_call.3 result.4 in
     let first = Entry.begin p t main id lookup_main in

@@ -376,7 +376,7 @@ byte_path p =
     let first =
       write one p byte_program two_world byte_store pointer 1 3 1 two_images second_pointer refl
         refl refl [] pending [] payload 263 read_back written.0 refl refl written.1 in
-    prepend_access first λ memory.
+    prepend_access first 0 λ memory.
       let world = record two_world {
         memory = after_store two_blocks linear_memory pointer second_pointer payload;
         history = written.0;
@@ -389,7 +389,7 @@ byte_path p =
         read one p byte_program world s pointer 1 2 2 memory current refl refl refl []
           (frame [ call 0 ] [] false) [] exit_byte _ refl in
       rw (root-node (op (inl (on_world (plain (mir_load pointer 1 1)))) exit_byte)) (
-        prepend_access second.1 λ final.
+        prepend_access second.1 0 λ final.
           let result = int u8 (pos 7) in
           rw (root-node (ret result)) (
             segment {after = last 7} final
@@ -451,7 +451,7 @@ word_path p =
       write (four align1) p word_program two_world byte_store pointer 1 3 2 two_images word_pointer
         refl refl refl [] pending [] word_bytes sample_word read_word written.0 refl
         (encoded_word sample_word no_provenance) written.1 in
-    prepend_access first λ memory.
+    prepend_access first 0 λ memory.
       let world = record two_world {
         memory = after_store two_blocks linear_memory pointer word_pointer word_bytes;
         history = written.0;
@@ -464,7 +464,7 @@ word_path p =
         read (four align1) p word_program world s pointer 1 2 3 memory current refl refl refl []
           (frame tail [] false) [] compare_word _ refl in
       rw (root-node (op (inl (on_world (plain (mir_load pointer 4 1)))) compare_word)) (
-        prepend_access second.1 λ final.
+        prepend_access second.1 0 λ final.
           let result = int u8 (pos 1) in
           rw (root-node (ret result)) (
             segment {after = last 1} final

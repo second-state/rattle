@@ -180,7 +180,9 @@ envelope types declarations symbols top root functions =
     ++ code_section functions
     ++ symbols
 
-abbrev pub binary : (crate : Bytes) (top code : ℕ) → Bytes
-binary crate top code =
+abbrev pub command_binary : Bytes → ℕ → Image → Bytes
+command_binary crate top =
     envelope [ 3, 96, 0, 1, 127, 96, 1, 127, 0, 96, 0, 0 ] [ 3, 0, 1, 2 ] (names crate) top 3
-      (image code)
+
+abbrev pub binary : (crate : Bytes) (top code : ℕ) → Bytes
+binary crate top code = command_binary crate top (image code)

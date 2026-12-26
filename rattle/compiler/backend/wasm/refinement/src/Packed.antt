@@ -6,9 +6,9 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
 from RattleDenotation.Program use Program
 from RattleLanguage.Syntax use
-    BinaryOp, Body, Function, Operand, Rvalue, Statement, Term, Ty, add, assign, binary, block,
-    call, constant, copy, eq, exit, function, loop, lt, mul, ne, operand, return, skip, sub,
-    type_term, u32, u8, wrapping, ◌⨾◌
+    BinaryOp, Body, Function, Operand, Place, Rvalue, Statement, Term, Ty, add, address_of, assign,
+    binary, block, call, constant, copy, deref, eq, exit, function, load, loop, lt, mul, ne,
+    operand, return, skip, store, sub, type_term, u32, u8, with_storage, wrapping, ◌⨾◌
 from RattleWasm.Module use Bytes
 from native.Bool use eqb, ltb
 from native.List use length
@@ -103,11 +103,26 @@ operator = tagged [
 abbrev expression : Read Rvalue
 expression = do op ← operator; t ← ty; a ← arg; b ← arg; pure (binary op t a b)
 
+-- A direct dereference has an empty list of projections.
+abbrev place : Read Place
+place = do pointer ← arg; t ← ty; _ ← expect 0; pure (deref pointer t)
+
 abbrev assignment : Read Statement
 assignment = do
   i ← number
-  r ← tagged [ (0, arg >>= λ a. pure (operand a)), (2, expression) ]
+  r ← tagged [
+    (0, arg >>= λ a. pure (operand a)),
+    (2, expression),
+    (13, place >>= λ p. pure (load p)),
+    (14, place >>= λ p. pure (address_of p)),
+  ]
   pure (assign i r)
+
+abbrev write : Read Statement
+write = do p ← place; a ← arg; pure (store p a)
+
+abbrev storage : Read Body → Read Statement
+storage nested = do i ← number; t ← ty; b ← nested; pure (with_storage i t b)
 
 abbrev direct : Read Statement
 direct = do
@@ -124,7 +139,9 @@ branch nested = do test ← arg; left ← nested; right ← nested; pure (Statem
 abbrev statement : Read Body → Read Statement
 statement nested = tagged [
   (0, assignment),
+  (1, write),
   (4, direct),
+  (6, storage nested),
   (8, branch nested),
   (10, nested >>= λ b. pure (block b)),
   (11, nested >>= λ b. pure (loop b)),
