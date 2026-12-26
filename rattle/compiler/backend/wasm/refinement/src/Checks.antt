@@ -4,14 +4,16 @@
 from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌<◌
 from RattleDenotation.Context use Context
 from RattleDenotation.Expressions use update
-from RattleLanguage.Bytes use range
+from RattleLanguage.Bytes use from_offset, overwrite, range
 from RattleLanguage.Syntax use
     Statement, Ty, assign, binary, constant, copy, eq as equal, operand, skip, u32, ◌⨾◌
-from RattleLanguage.Value use Pointer, bool, byte, no_provenance
-from RattleMemory.Memory use Block, Memory as MirMemory, new_block, pages, pointer_into
+from RattleLanguage.Value use Pointer, bool, byte, no_provenance, uninit
+from RattleMemory.Memory use
+    Block, Memory as MirMemory, load_bytes, new_block, pages, pointer_into, store_bytes
+from RattleMemory.Result use done
 from RattleWasm.LinearMemory use
     BlockImage, ByteImage, MemoryImage, PointerImage, byte_after_put, load8_matches,
-    word_after_put_word, word_matches
+    load_bytes_matches, store_bytes_matches, word_after_put_word, word_matches
 from RattleWasm.Locals use
     Agrees, Layout, Prefix, assign_local, bit, combine, equality, is_word, literal, load, local,
     sequence, single
@@ -26,6 +28,7 @@ from RattleWasm.Module use
 from RattleWasm.Packed use decode
 from RattleWasm.Scalar use value
 from native.Bool use eqb
+from native.List use set
 from std.Bool use false, true
 from std.List use [], ◌++◌, ◌∷◌
 from std.Option use none, none-ne-some, some
@@ -176,6 +179,19 @@ pointer_image = record {
   bytes = λ offset small. refl;
 }
 
+pointer_image_one : PointerImage mir_memory linear_memory wasm_pointer 1
+pointer_image_one = record {
+  id = 0;
+  block = memory_block;
+  provenance = refl;
+  found = refl;
+  live = refl;
+  inside = refl;
+  fits = grind_qf;
+  image = block_image;
+  bytes = λ offset small. refl;
+}
+
 empty_memory_image : MemoryImage [] linear_memory
 empty_memory_image = record {
   page_limit = omega;
@@ -189,6 +205,15 @@ loaded_byte :
 unfolding pointer_image
 loaded_byte = load8_matches mir_memory linear_memory wasm_pointer 4 pointer_image omega
 
+loaded_bytes :
+    load_bytes mir_memory wasm_pointer 4 1
+    ≡ done
+        (overwrite (range 0 4) (from_offset wasm_pointer.address memory_block.contents) λ _. uninit)
+unfolding pointer_image
+loaded_bytes =
+    let aligned : eqb (wasm_pointer.address % 1) 0 ≡ true = grind_qf in
+    load_bytes_matches mir_memory linear_memory wasm_pointer 4 1 pointer_image omega aligned
+
 loaded_word : wasm_word linear_memory 0 ≡ 0
 loaded_word = word_matches linear_memory 0 0 0 0 0 refl refl refl refl
 
@@ -197,6 +222,17 @@ stored_byte = byte_after_put linear_memory 0 0 refl
 
 stored_word : wasm_word (put_word linear_memory 0 0) 0 ≡ 0 % 4294967296
 stored_word = word_after_put_word linear_memory 0 0
+
+stored_mir :
+    store_bytes mir_memory wasm_pointer 1 1 (λ _. byte 7 no_provenance)
+    ≡ done (
+        set mir_memory 0 (record memory_block {
+          contents = overwrite (range 0 1) (λ _. byte 7 no_provenance) memory_block.contents;
+        }))
+unfolding pointer_image_one
+stored_mir =
+    store_bytes_matches mir_memory linear_memory wasm_pointer 1 1 (λ _. byte 7 no_provenance)
+      pointer_image_one omega grind_qf grind_qf
 
 two_assignments : (c : Context) (scratch a b : ℕ)
     → a < 4294967296

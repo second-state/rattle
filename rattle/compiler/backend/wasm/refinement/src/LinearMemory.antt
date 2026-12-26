@@ -4,14 +4,15 @@
 -- byte-addressed linear memory.  The relation is intentionally explicit
 -- about the assumptions that a code-generation proof must discharge.
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
-from RattleLanguage.Bytes use is_inside, range
+from RattleLanguage.Bytes use Bytes, from_offset, is_inside, overwrite, range
 from RattleLanguage.Value use BlockId, Byte, Pointer, byte, uninit
-from RattleMemory.Memory use Block, Memory as MirMemory, block_id
+from RattleMemory.Memory use Block, Memory as MirMemory, block_id, load_bytes, store_bytes
+from RattleMemory.Result use done
 from RattleWasm.Memory use
     Memory as WasmMemory, byte as wasm_byte, fits, put, put_word, read_back, word
 from native.Bool use eqb
-from native.List use get_elem?
-from std.Bool use true
+from native.List use get_elem?, set
+from std.Bool use false, true
 from std.List use []
 from std.Option use some
 from std.Path use refl, subst, ◌≡◌
@@ -97,3 +98,38 @@ word_matches linear address a b c d first second third fourth = omega
 pub word_after_put_word : (linear : WasmMemory) (address value : ℕ)
     → word (put_word linear address value) address ≡ value % 4294967296
 word_after_put_word = read_back
+
+-- A successful MIR load is the block's byte function at the pointer. The
+-- alignment, liveness and hole-free obligations remain visible as inputs.
+pub load_bytes_matches :
+    (mir : MirMemory) (linear : WasmMemory) (pointer : Pointer) (size align : ℕ)
+    (witness : PointerImage mir linear pointer size)
+    → 0 < size
+    → eqb (pointer.address % align) 0 ≡ true
+    → load_bytes mir pointer size align
+      ≡ done (
+          overwrite (range 0 size) (from_offset pointer.address witness.block.contents) λ _. uninit)
+load_bytes_matches mir linear pointer size align witness nonzero aligned =
+    let not_empty : eqb size 0 ≡ false = grind_qf in
+    rw (aligned, not_empty, witness.provenance, witness.found, witness.live, witness.inside,
+        witness.image.no_holes)
+      refl
+
+-- The successful MIR store exposes its exact block update.  A later
+-- refinement can pair `after` with `put` or `put_word` on the Wasm side.
+pub store_bytes_matches :
+    (mir : MirMemory) (linear : WasmMemory) (pointer : Pointer) (size align : ℕ) (bytes : Bytes)
+    (witness : PointerImage mir linear pointer size)
+    → 0 < size
+    → eqb (pointer.address % align) 0 ≡ true
+    → witness.block.writable ≡ true
+    → store_bytes mir pointer size align bytes
+      ≡ done (
+          set mir witness.id (record witness.block {
+            contents = overwrite (range pointer.address size) bytes witness.block.contents;
+          }))
+store_bytes_matches mir linear pointer size align bytes witness nonzero aligned writable =
+    let not_empty : eqb size 0 ≡ false = grind_qf in
+    rw (aligned, not_empty, witness.provenance, witness.found, witness.live, witness.inside,
+        witness.image.no_holes, writable)
+      refl
