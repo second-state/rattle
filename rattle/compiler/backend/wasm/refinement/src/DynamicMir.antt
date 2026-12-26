@@ -7,21 +7,27 @@
 from RattleDenotation.Denotation use run_function
 from RattleDenotation.Context use Context
 from RattleDenotation.Operations use Call, Op, on_memory, on_world, plain
-from RattleLanguage.Bytes use Bytes
-from RattleLanguage.MemoryOp use allocate_stack, load as read, store as write
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes, number_bytes
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.MemoryOp use allocate_stack, free_stack, load as read, store as write
+from RattleLanguage.Options use repeat
 from RattleLanguage.Syntax use Ty, u8
 from RattleLanguage.Types use a_const, array_of, scalar
-from RattleLanguage.Value use Pointer, Value
+from RattleLanguage.Target use little_endian
+from RattleLanguage.Value use Pointer, Value, aggregate, int, no_provenance, to_values, uninit
 from RattleMachine.Thread use Computation
-from RattleTrees.Node use Node, fault, op, ◌⊕◌
+from RattleMemory.Memory use pointer_into
+from RattleTrees.Node use Node, fault, op, ret, ◌⊕◌
 from RattleTrees.Proofs.Tree use pure-bind, root-bind, root-node
 from RattleTrees.Tree use node, root
 from RattleWasm.CallSite use context
 from RattleWasm.Checks use dynamic_function
 from RattleWasm.Command use source
+from RattleWasm.PointerOffset use pointer_offset
 from std.List use [], ◌∷◌
 from std.Logic use inl
-from std.Option use some
+from std.Option use none, some
 from std.Path use ◌≡◌
 
 abbrev pub Top : Type 0
@@ -52,8 +58,69 @@ abbrev pub after_load : Top → Bytes → Computation
 after_load (op (inl (on_world (plain (read _ _ _)))) k) = k
 after_load _ = λ _. node fault
 
+abbrev pub after_free : Top → Unit {0} → Computation
+after_free (op (inl (on_world (plain (free_stack _ _)))) k) = k
+after_free _ = λ _. node fault
+
 abbrev pub reserve_array : Pointer → Computation
 reserve_array = after_alloc (root body)
 
 pub allocates : root body ≡ op (inl (on_memory (allocate_stack 8 1))) reserve_array
 allocates = simp (pure-bind, root-bind, root-node)
+
+abbrev dynamic_pointer : Pointer
+dynamic_pointer = pointer_into 0 1072
+
+abbrev array_zero_value : Value
+array_zero_value = aggregate (array_of (scalar (Ty.int u8)) 8) 0
+  (to_values (repeat 8 (int u8 (pos 0))))
+
+abbrev array_zero : Bytes
+array_zero = elim (layout_of dynamic_context.declarations (array_of (scalar (Ty.int u8)) 8)) [
+  | some layout ↦ elim (layout.encode 0 array_zero_value) [
+      | some bytes ↦ bytes
+      | none ↦ λ _. uninit
+    ]
+  | none ↦ λ _. uninit
+]
+
+abbrev after_array_store : Unit {0} → Computation
+after_array_store = after_store (root (reserve_array dynamic_pointer))
+
+pub stores_array :
+    root (reserve_array dynamic_pointer)
+    ≡ op (inl (on_memory (write dynamic_pointer 8 1 array_zero))) after_array_store
+stores_array = simp (pure-bind, root-bind, root-node)
+
+abbrev dynamic_byte_pointer : Pointer
+dynamic_byte_pointer = pointer_offset dynamic_pointer 2
+
+abbrev byte_42 : Bytes
+byte_42 = number_bytes little_endian 1 42 no_provenance
+
+abbrev after_byte_store : Unit {0} → Computation
+after_byte_store = after_store (root (after_array_store tt))
+
+pub stores_byte :
+    root (after_array_store tt)
+    ≡ op (inl (on_memory (write dynamic_byte_pointer 1 1 byte_42))) after_byte_store
+stores_byte = simp (pure-bind, root-bind, root-node)
+
+abbrev after_byte_load : Bytes → Computation
+after_byte_load = after_load (root (after_byte_store tt))
+
+pub loads_byte :
+    root (after_byte_store tt)
+    ≡ op (inl (on_memory (read dynamic_byte_pointer 1 1))) after_byte_load
+loads_byte = simp (pure-bind, root-bind, root-node)
+
+abbrev after_byte_free : Unit {0} → Computation
+after_byte_free = after_free (root (after_byte_load byte_42))
+
+pub frees_array :
+    root (after_byte_load byte_42)
+    ≡ op (inl (on_memory (free_stack dynamic_pointer 8))) after_byte_free
+frees_array = simp (pure-bind, root-bind, root-node)
+
+pub returns_byte : root (after_byte_free tt) ≡ ret (int u8 (pos 42))
+returns_byte = simp (pure-bind, root-bind, root-node)
