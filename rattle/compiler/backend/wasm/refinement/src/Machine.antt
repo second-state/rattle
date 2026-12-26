@@ -1,0 +1,221 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Small steps of an instantiated i32 module. Arguments are in source
+-- order in locals. Operand and control stacks have the top at the head.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌
+from RattleWasm.Memory use Memory, byte, fits, put, put_word, word
+from RattleWasm.Module use
+    Instruction, add, block, br, br_if, call, const, discard, end_block, eq, eqz, global_get,
+    global_set, if_then, load32, load8, local_get, local_set, local_tee, loop, lt_u, mul, ne, nop,
+    otherwise, return, store32, store8, sub, unreachable
+pub from RattleWasm.Module use Code, Function, Image, defined, exit_host
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?, length, set, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], reverse, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev pub Stack : Type 0
+Stack = List ℕ
+
+pub record Store : Type 0 where
+  pub globals : Stack
+  pub memory : Memory
+
+-- Each empty-signature block isolates its enclosing operand stack.
+-- The target of a loop starts at its opener. All other targets follow end.
+pub record Label : Type 0 where
+  pub saved : Stack
+  pub target : Code
+
+pub record Frame : Type 0 where
+  pub code : Code
+  pub stack : Stack
+  pub locals : Stack
+  pub result : Bool
+  pub labels : List Label
+
+pub data Outcome : Type 0 where
+  returned : Stack → Outcome
+  exited : ℕ → Outcome
+  trapped : Outcome
+
+pub data State : Type 0 where
+  active : Store → Frame → List Frame → State
+  stopped : Store → Outcome → State
+  invalid : State
+
+abbrev pub frame : Code → Stack → Bool → Frame
+frame code locals result = record {
+  code = code;
+  stack = [];
+  locals = locals;
+  result = result;
+  labels = [];
+}
+
+abbrev pub sub32 : ℕ → ℕ → ℕ
+sub32 a b = (a + 4294967296 - b) % 4294967296
+
+-- Scan to the matching end, or to an else at the same depth when
+-- entering the false arm. A missing delimiter cannot act as a return.
+pub data Boundary : Type 0 where
+  after alternative : Code → Boundary
+  missing : Boundary
+
+abbrev pub seek : Bool → ℕ → Code → Boundary
+seek _ _ [] = missing
+seek b n (block ∷ rest) = seek b (suc n) rest
+seek b n (loop ∷ rest) = seek b (suc n) rest
+seek b n (if_then ∷ rest) = seek b (suc n) rest
+seek _ zero (end_block ∷ rest) = after rest
+seek b (suc n) (end_block ∷ rest) = seek b n rest
+seek true zero (otherwise ∷ rest) = alternative rest
+seek b n (_ ∷ rest) = seek b n rest
+
+abbrev deliver : Store → List Frame → Stack → State
+deliver store [] values = stopped store (returned values)
+deliver store (outer ∷ callers) values =
+    active store (record outer { stack = values ++ outer.stack }) callers
+
+-- A branch to the implicit function label and an explicit return
+-- discard unused operands. Fallthrough has to leave exactly the results.
+abbrev leave : Store → List Frame → Bool → Stack → State
+leave store callers false _ = deliver store callers []
+leave store callers true (x ∷ _) = deliver store callers [ x ]
+leave _ _ _ _ = invalid
+
+abbrev finish : Store → List Frame → Frame → State
+finish store callers f =
+    cond (eqb (length f.stack) (cond f.result 1 0)) (leave store callers f.result f.stack) invalid
+
+abbrev jump : Store → Frame → List Frame → ℕ → State
+jump store f callers depth = elim (drop depth f.labels) [
+  | [] ↦ cond (eqb depth (length f.labels)) (leave store callers f.result f.stack) invalid
+  | label ∷ outer ↦
+      active store (record f { code = label.target; stack = label.saved; labels = outer }) callers
+]
+
+abbrev open_label : Store → Frame → List Frame → Code → Boundary → State
+open_label store f callers body (after rest) =
+    active store
+      (record f {
+        code = body;
+        stack = [];
+        labels = record { saved = f.stack; target = rest } ∷ f.labels;
+      })
+      callers
+open_label _ _ _ _ _ = invalid
+
+abbrev skip_true : Store → Frame → List Frame → Boundary → State
+skip_true store f callers (after rest) = active store (record f { code = rest }) callers
+skip_true store f callers (alternative body) = open_label store f callers body (seek false 0 body)
+skip_true _ _ _ _ = invalid
+
+abbrev zeroes : ℕ → Stack
+zeroes zero = []
+zeroes (suc n) = 0 ∷ zeroes n
+
+abbrev invoke : Store → Frame → List Frame → Option Function → State
+invoke store f callers (some (defined params zeros result code)) =
+    let locals = reverse (take params f.stack) ++ zeroes zeros in
+    let outer = record f { stack = drop params f.stack } in
+    cond (leb params (length f.stack)) (active store (frame code locals result) (outer ∷ callers))
+      invalid
+invoke store f _ (some exit_host) = elim f.stack [ [] ↦ invalid | x ∷ _ ↦ stopped store (exited x) ]
+invoke _ _ _ none = invalid
+
+abbrev lookup : Stack → ℕ → (ℕ → State) → State
+lookup xs i next = elim (get_elem? xs i) [ none ↦ invalid | some x ↦ next x ]
+
+mod _ (image : Image) (store : Store) (f : Frame) (callers : List Frame) where
+  abbrev push : Stack → State
+  push xs = active store (record f { stack = xs }) callers
+
+  abbrev read : ℕ → (Memory → ℕ → ℕ) → ℕ → Stack → State
+  read width load addr xs =
+      cond (fits store.memory addr width) (push (load store.memory addr ∷ xs))
+        (stopped store trapped)
+
+  abbrev write : ℕ → (Memory → ℕ → ℕ → Memory) → ℕ → ℕ → Stack → State
+  write width save addr x xs =
+      cond (fits store.memory addr width)
+        (active (record store { memory = save store.memory addr x }) (record f { stack = xs })
+          callers)
+        (stopped store trapped)
+
+  -- f.code is already advanced past the instruction being executed.
+  abbrev dispatch : Instruction → Stack → State
+  dispatch unreachable _ = stopped store trapped
+  dispatch nop xs = push xs
+  dispatch (const n) xs = cond (ltb n 4294967296) (push (n ∷ xs)) invalid
+  dispatch discard (_ ∷ xs) = push xs
+  dispatch (local_get i) xs = lookup f.locals i λ x. push (x ∷ xs)
+  dispatch (local_set i) (x ∷ xs) =
+      lookup f.locals i
+        λ _. active store (record f { locals = set f.locals i x; stack = xs }) callers
+  dispatch (local_tee i) (x ∷ _) =
+      lookup f.locals i λ _. active store (record f { locals = set f.locals i x }) callers
+  dispatch (global_get i) xs = lookup store.globals i λ x. push (x ∷ xs)
+  dispatch (global_set i) (x ∷ xs) = lookup store.globals i λ _.
+      active (record store { globals = set store.globals i x }) (record f { stack = xs }) callers
+  dispatch add (b ∷ a ∷ xs) = push (((a + b) % 4294967296) ∷ xs)
+  dispatch sub (b ∷ a ∷ xs) = push (sub32 a b ∷ xs)
+  dispatch mul (b ∷ a ∷ xs) = push (((a * b) % 4294967296) ∷ xs)
+  dispatch lt_u (b ∷ a ∷ xs) = push (cond (ltb a b) 1 0 ∷ xs)
+  dispatch ne (b ∷ a ∷ xs) = push (cond (eqb a b) 0 1 ∷ xs)
+  dispatch eq (b ∷ a ∷ xs) = push (cond (eqb a b) 1 0 ∷ xs)
+  dispatch eqz (a ∷ xs) = push (cond (eqb a 0) 1 0 ∷ xs)
+  dispatch (load8 offset) (a ∷ xs) = read 1 byte (a + offset) xs
+  dispatch (load32 offset) (a ∷ xs) = read 4 word (a + offset) xs
+  dispatch (store8 offset) (x ∷ a ∷ xs) = write 1 put (a + offset) x xs
+  dispatch (store32 offset) (x ∷ a ∷ xs) = write 4 put_word (a + offset) x xs
+  dispatch block _ = open_label store f callers f.code (seek false 0 f.code)
+  dispatch loop _ = open_label store f callers f.code (after (loop ∷ f.code))
+  dispatch if_then (x ∷ xs) =
+      let base = record f { stack = xs } in
+      cond (eqb x 0) (skip_true store base callers (seek true 0 f.code))
+        (open_label store base callers f.code (seek false 0 f.code))
+  dispatch otherwise [] = elim f.labels [ [] ↦ invalid | _ ∷ _ ↦ jump store f callers 0 ]
+  dispatch end_block [] = elim f.labels [
+    | [] ↦ invalid
+    | l ∷ rest ↦ active store (record f { stack = l.saved; labels = rest }) callers
+  ]
+  dispatch (br depth) _ = jump store f callers depth
+  dispatch (br_if depth) (x ∷ xs) =
+      cond (eqb x 0) (push xs) (jump store (record f { stack = xs }) callers depth)
+  dispatch (call id) _ = invoke store f callers (get_elem? image id)
+  dispatch return xs = leave store callers f.result xs
+  dispatch _ _ = invalid
+
+abbrev next : Image → Store → Frame → List Frame → Code → State
+next _ store f callers [] = elim f.labels [ [] ↦ finish store callers f | _ ∷ _ ↦ invalid ]
+next image store f callers (op ∷ rest) =
+    dispatch image store (record f { code = rest }) callers op f.stack
+
+-- A command starts by invoking the exported [] → [] function.
+abbrev pub launch : Image → Store → ℕ → State
+launch image store index = elim (get_elem? image index) [
+  | some (defined zero n false body) ↦ active store (frame body (zeroes n) false) []
+  | _ ↦ invalid
+]
+
+-- Terminal states are absorbing for bounded evaluation. Only an active
+-- state can start an instruction step in a simulation.
+abbrev pub step : Image → State → State
+step image (active store f callers) = next image store f callers f.code
+step _ (stopped store how) = stopped store how
+step _ invalid = invalid
+
+abbrev pub run : Image → ℕ → State → State
+run _ zero s = s
+run image (suc n) s = run image n (step image s)
+
+-- Compose a proved instruction sequence with any remaining execution.
+pub run_after : (image : Image) (first more : ℕ) (s : State)
+    → run image (first + more) s ≡ run image more (run image first s)
+run_after image zero more s = let same : 0 + more ≡ more = omega in rw same refl
+run_after image (suc n) more s =
+    let same : suc n + more ≡ suc (n + more) = omega in
+    rw same (run_after image n more (step image s))

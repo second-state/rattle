@@ -1,0 +1,148 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Synchronization points between the actual MIR machine and the Wasm
+-- machine. The first instance deals with pure, single-threaded programs.
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from RattleBehavior.Behavior use Allows, Source, StartsIn
+from RattleDenotation.Program use Program
+from RattleIntegers.Integer use pos
+from RattleLanguage.Syntax use u8
+from RattleLanguage.Value use int
+from RattleMachine.Machine use
+    State, StepBy, Steps, first_step, halted, is_asleep, no_steps, returned, running, schedules
+from RattleMachine.Thread use Thread
+from RattleMachine.World use World
+from RattleWasm.Machine use
+    Frame, Image, Outcome, State as Wasm, Store, active, exited, invalid, returned as normal, run,
+    step, stopped
+from RattleWasm.Termination use finished, terminal
+from std.Bool use false
+from std.List use List, [], ◌∷◌
+from std.Path use refl, subst, ◌≡◌
+
+-- A synchronization point must spend a real MIR scheduling step.
+-- The machine's arbitrary pauses are deliberately unavailable here.
+pub data Move (program : Program) : State → State → Type 0 where
+  schedule : {thread : Thread} {world : World} {after : State}
+      → is_asleep world 0 ≡ false
+      → StepBy program [ thread ] world 0 thread after
+      → Move program (running [ thread ] world) after
+  compose : {a b c : State} → Move program a b → Move program b c → Move program a c
+
+pub prepend : {p : Program} {a b c : State} → Move p a b → Steps p b c → Steps p a c
+prepend (schedule awake action) rest = first_step (schedules _ _ 0 _ refl awake action) rest
+prepend (compose first more) rest = prepend first (prepend more rest)
+
+abbrev pub last : ℕ → State
+last n = halted (returned (int u8 (pos n))) []
+
+-- The only successful endings of a pure command. Traps, malformed
+-- instructions and leftover results at _start have no explanation.
+abbrev pub Matches : State → Outcome → Type 0
+Matches m (normal []) = m ≡ last 0
+Matches m (exited n) = (n < 256) × (m ≡ last n)
+Matches _ _ = ⊥
+
+abbrev pub Relation : Type 1
+Relation = State → Wasm → Type 0
+
+-- Both machines advance between synchronization points. The finite
+-- remainder can skip administrative instructions, never an infinite loop.
+abbrev pub Next : Program → Image → Relation → Relation
+Next p image inv m (active store f callers) =
+    (after : State) × Move p m after
+    × (delay : ℕ) × inv after (run image delay (step image (active store f callers)))
+Next _ _ _ m (stopped _ result) = Matches m result
+Next _ _ _ _ invalid = ⊥
+
+pub record Simulation (source : Source) (image : Image) (entry : Wasm) : Type 1 where
+  pub initial : State
+  pub starts : StartsIn source initial
+  pub Invariant : Relation
+  pub at_start : Invariant initial entry
+  pub advance : (m : State) (s : Wasm) → Invariant m s → Next source.program image Invariant m s
+
+-- Finite certificates can also be assembled from individual segments.
+pub data Path (p : Program) (image : Image) : State → Wasm → Type 0 where
+  finish : {m : State} {store : Store} {result : Outcome}
+      → Matches m result
+      → Path p image m (stopped store result)
+  segment : {m after : State} {store : Store} {f : Frame} {callers : List Frame}
+      → Move p m after
+      → (delay : ℕ) → Path p image after (run image delay (step image (active store f callers)))
+      → Path p image m (active store f callers)
+
+pub from_path : {p : Program} {image : Image} (m : State) (s : Wasm)
+    → Path p image m s
+    → Next p image (Path p image) m s
+from_path _ _ (finish end) = end
+from_path _ _ (segment move delay next) = (_, move, delay, next)
+
+abbrev steady : (image : Image) (n : ℕ) (s : Wasm) → step image s ≡ s → run image n s ≡ s
+steady _ zero _ _ = refl
+steady image (suc n) s same = rw same (steady image n s same)
+
+mod _ {source : Source} {image : Image} {entry : Wasm} (sim : Simulation source image entry) where
+  abbrev pub Pending : Relation
+  Pending m s = (delay : ℕ) × sim.Invariant m (run image delay s)
+
+  -- The remaining delay is a decreasing rank for silent Wasm steps.
+  pub follow : (fuel : ℕ) (m : State) (s : Wasm)
+      → Pending m s
+      → (after : State) × Steps source.program m after × Pending after (run image fuel s)
+  follow zero m s inv = (m, no_steps m, inv)
+  follow (suc n) m s (suc d, later) = follow n m (step image s) (d, later)
+  follow (suc n) m (active store f callers) (zero, here) =
+      let s = active store f callers in
+      let more = sim.advance m s here in
+      let rest = follow n more.0 (step image s) (more.2, more.3) in
+      (rest.0, prepend more.1 rest.1, rest.2)
+  follow (suc n) m (stopped store result) (zero, here) = follow n m (stopped store result) (0, here)
+  follow (suc n) m invalid (zero, here) = absurd (sim.advance m invalid here)
+
+  abbrev pub Explained : Wasm → Type 0
+  Explained (active store f callers) =
+      (after : State) × Steps source.program sim.initial after
+      × Pending after (active store f callers)
+  Explained invalid = ⊥
+  Explained (stopped _ result) =
+      (after : State) × Steps source.program sim.initial after × Matches after result
+
+  finish_at :
+      (s : Wasm) (m : State) → Steps source.program sim.initial m → Pending m s → Explained s
+  finish_at (active _ _ _) m steps pending = (m, steps, pending)
+  finish_at invalid m _ (d, later) =
+      absurd (sim.advance m invalid (subst (sim.Invariant m) (steady image d invalid refl) later))
+  finish_at (stopped store result) m path (d, later) =
+      let s = stopped store result in
+      (m, path, sim.advance m s (subst (sim.Invariant m) (steady image d s refl) later))
+
+  pub explains : (fuel : ℕ) → Explained (run image fuel entry)
+  explains fuel =
+      let path = follow fuel sim.initial entry (0, sim.at_start) in
+      finish_at (run image fuel entry) path.0 path.1 path.2
+
+pub data Exits : Wasm → ℕ → Type 0 where
+  success : {store : Store} → Exits (stopped store (normal [])) 0
+  host : {store : Store} {n : ℕ} → Exits (stopped store (exited n)) n
+
+pub completed : {p : Program} {image : Image} {s : Wasm} {code : ℕ}
+    → code < 256
+    → Exits s code
+    → Path p image (last code) s
+completed _ success = finish refl
+completed bound host = finish (bound, refl)
+
+mod _ {source : Source} {image : Image} {entry : Wasm} (sim : Simulation source image entry) where
+  ended : {s : Wasm} {code : ℕ}
+      → Exits s code
+      → Explained sim s
+      → Steps source.program sim.initial (last code)
+  ended success (m, steps, equal) = subst (Steps source.program sim.initial) equal steps
+  ended host (m, steps, matched) = subst (Steps source.program sim.initial) matched.1 steps
+
+  pub allowed : (fuel code : ℕ)
+      → Exits (run image fuel entry) code
+      → Allows source (λ _ _. false) (terminal code [])
+  allowed fuel code end =
+      finished source sim.initial sim.starts code [] (λ _ _. refl) (ended end (explains sim fuel))

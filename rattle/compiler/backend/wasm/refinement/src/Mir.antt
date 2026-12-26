@@ -1,30 +1,30 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 -- The closed slice of the MIR program reachable from a constant entry.
-from Prim.Native.Nat use suc, zero, ℕ
-from RattleBehavior.Behavior use Allows, Behavior, Source, Status, exited, has_returned
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from RattleBehavior.Behavior use Source
 from RattleDenotation.Operations use Call, Invocation, Op, call, for_frame, reserve
 from RattleDenotation.Program use enter, no_foreign_code
 from RattleIntegers.Integer use pos
-from RattleLanguage.Options use all
 from RattleLanguage.Syntax use
     Function, Ty, assign, constant, copy, non_null, operand, raw_pointer, return, skip, u32, u8,
     unit, usize, ◌⨾◌
 from RattleLanguage.Target use x86_64
 from RattleLanguage.Types use scalar
 from RattleLanguage.Value use Value, int
-from RattleMachine.Fairness use Run, access_count, missed_writes
-from RattleMachine.History use Message, empty_history
-from RattleMachine.Machine use
-    Starts, State, Step, halted, halts, moves, pauses, returned, running, schedules
+from RattleMachine.History use empty_history
+from RattleMachine.Machine use Starts, State, halted, halts, moves, returned, running
 from RattleMachine.Thread use
     Caller, Computation, Thread, ThreadStep, at_node, calls, new_thread, reserves, returns
 from RattleTrees.Node use Node, op, ret, ◌⊕◌
 from RattleTrees.Proofs.Tree use root-node
 from RattleTrees.Tree use node, pure, root
-from native.Bool use leb
+from RattleWasm.Execution use image, initial
+from RattleWasm.Machine use run
+from RattleWasm.Simulation use Exits, Path, Simulation, completed, from_path, schedule, segment
+from native.Bool use ltb
 from native.List use get_elem?
-from std.Bool use false, false≢true
+from std.Bool use false, true
 from std.List use List, [], ◌∷◌
 from std.Logic use inl
 from std.Option use none
@@ -69,13 +69,6 @@ source code stack = record {
   };
 }
 
-abbrev pub terminal : Status → Behavior
-terminal status _ = record {
-  status = status;
-  trace = [];
-  ledger = record { asked = λ _. 0; refused_maps = λ _. 0; refused_threads = 0 };
-}
-
 abbrev value : ℕ → Value
 value code = int u8 (pos code)
 
@@ -111,29 +104,6 @@ mod _ (code stack : ℕ) (tree : Returns code stack) where
       subst (λ own. ThreadStep (source code stack).program (thread_at 0) (at_node own [ pure ]))
         (ap root tree ∙ root-node (frame code)) (calls main pure [])
 
-  abbrev step_at :
-      (time : ℕ) → Step (source code stack).program (state_at time) (state_at (suc time))
-  step_at zero = schedules _ _ 0 _ refl refl (moves enters)
-  step_at (suc zero) = schedules _ _ 0 _ refl refl (
-      moves (
-        arrives (ret (value code)) [ pure ] (reserves for_frame (λ _. pure (value code)) [ pure ])))
-  step_at (suc (suc zero)) =
-      schedules _ _ 0 _ refl refl
-        (moves (arrives (ret (value code)) [] (returns (value code) pure [])))
-  step_at (suc (suc (suc zero))) =
-      schedules _ _ 0 _ refl refl (halts (thread_at 3) (returned (value code)) refl)
-  step_at _ = pauses _
-
-  abbrev the_run : Run (source code stack).program
-  the_run = record { state = state_at; step = step_at }
-
-  abbrev after : ℕ → ℕ
-  after time = suc (suc (suc (suc time)))
-
-  nothing_missed : (time : ℕ) → missed_writes (step_at time) ≡ []
-  nothing_missed (suc (suc (suc (suc _)))) = refl
-  nothing_missed _ = refl
-
   starts : Starts (source code stack).program main (state_at 0)
   starts =
       (record {
@@ -144,19 +114,35 @@ mod _ (code stack : ℕ) (tree : Returns code stack) where
       },
         refl)
 
-  pub allowed : Allows (source code stack) (λ _ _. false) (terminal (exited code))
-  allowed = ∣ record {
-    run = the_run;
+  -- Synchronize at call, frame reservation, return and halt. The final
+  -- segment also executes the entire finish routine and its host call.
+  pub simulate : (top : ℕ)
+      → code < 256
+      → Exits (run (image code) 40 (initial top code)) code
+      → Simulation (source code stack) (image code) (initial top code)
+  simulate top byte ended = record {
+    initial = state_at 0;
     starts = starts;
-    is_fair = record {
-      to_threads = λ _ now. (after now, omega, λ never. absurd (false≢true never));
-      to_writes = λ now. (0,
-          λ time _.
-            ap (all λ (write : Message). leb (access_count (state_at now)) write.access)
-              (nothing_missed time));
-    };
-    clock = after;
-    never_goes_back = λ time. omega;
-    never_stops = λ target. (target, omega);
-    explains = λ time. (has_returned, tt, λ _. omega, λ _. omega);
-  } ∣₁
+    Invariant = Path (source code stack).program (image code);
+    at_start = path;
+    advance = from_path;
+  }
+    where
+      path : Path (source code stack).program (image code) (state_at 0) (initial top code)
+      path =
+          let valid : ltb code 4294967296 ≡ true = grind_qf in
+          segment {after = state_at 1} (schedule refl (moves enters)) 0 (
+            segment {after = state_at 2}
+              (schedule refl (
+                moves (
+                  arrives (ret (value code)) [ pure ]
+                    (reserves for_frame (λ _. pure (value code)) [ pure ]))))
+              0
+              (rw valid (
+                segment {after = state_at 3}
+                  (schedule refl
+                    (moves (arrives (ret (value code)) [] (returns (value code) pure []))))
+                  0
+                  (segment {after = state_at 4}
+                    (schedule refl (halts (thread_at 3) (returned (value code)) refl)) 36
+                    (completed byte (rw valid at ended))))))

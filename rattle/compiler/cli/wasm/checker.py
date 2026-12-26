@@ -11,16 +11,19 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
 THEORY = ROOT / "compiler/backend/wasm/refinement"
-REFINEMENT = {"RattleWasm", "RattleWasm.Mir", "RattleWasm.Module", "RattleWasm.Execution"}
+MACHINE = {"RattleWasm.Module", "RattleWasm.Memory", "RattleWasm.Machine"}
+REFINEMENT = MACHINE | {"RattleWasm", "RattleWasm.Mir", "RattleWasm.Execution",
+                        "RattleWasm.Simulation", "RattleWasm.Termination"}
 WRITE = {"RattleWasmWrite", "RattleLinux.SystemCalls"}
-HELLO = WRITE | {"RattleWasm.Module", "RattleWasmHello", "RattleWasmHello.Input",
+HELLO = WRITE | {"RattleWasm.Module", "RattleWasm.Termination", "RattleWasmHello",
+                 "RattleWasmHello.Input",
                  "RattleWasmHello.Program", "RattleWasmHello.Calls", "RattleWasmHello.Machine",
                  "RattleWasmHello.Behavior", "RattleWasmHello.Host", "RattleWasmHello.Wasm",
                  "RattleWasmHello.Verify"}
-WHOLE = WRITE | {"RattleWasm.Module", "RattleWasm.Execution", "RattleWasmHello.Host",
-                 "RattleWasmWhole", "RattleWasmWhole.Input", "RattleWasmWhole.Contract",
-                 "RattleWasmWhole.Module", "RattleWasmWhole.Machine", "RattleWasmWhole.Trace",
-                 "RattleWasmWhole.Verify"}
+WHOLE = WRITE | MACHINE | {"RattleWasmHello.Host",
+                           "RattleWasmWhole", "RattleWasmWhole.Input", "RattleWasmWhole.Contract",
+                           "RattleWasmWhole.Module", "RattleWasmWhole.Machine", "RattleWasmWhole.Trace",
+                           "RattleWasmWhole.Verify"}
 ANTT = os.environ.get("ANTT") or str(ROOT / "build/cargo/release/antt")
 
 

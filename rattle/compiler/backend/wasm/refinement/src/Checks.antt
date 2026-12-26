@@ -1,0 +1,87 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Regression cases for the i32 machine at the edges of its fragment.
+from Prim.Native.Nat use ◌+◌
+from RattleWasm.Machine use
+    State, Store, active, frame, invalid, launch, returned, run, stopped, trapped
+from RattleWasm.Memory use empty, put, put_word
+from RattleWasm.Module use
+    Code, add, block, br, br_if, call, const, defined, discard, encode, end_block, global_set,
+    if_then, load32, load8, local_set, loop, otherwise, return, store32, store8, unreachable
+from std.Bool use false, true
+from std.List use [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+abbrev store : Store
+store = record { globals = []; memory = empty 1 }
+
+abbrev eval : Code → State
+eval body = run [] 24 (active store (frame body [] true) [])
+
+-- The outer operand survives a taken branch, the inner operand is discarded.
+nested :
+    eval [ const 4, block, const 9, loop, const 1, br_if 1, unreachable, end_block, end_block,
+      const 3, add ]
+    ≡ stopped store (returned [ 7 ])
+nested = refl
+
+untaken : eval [ block, const 0, br_if 0, unreachable, end_block ] ≡ stopped store trapped
+untaken = refl
+
+skip_nested :
+    eval [ const 0, if_then, const 1, if_then, unreachable, otherwise, unreachable, end_block,
+      otherwise, const 8, return, end_block ]
+    ≡ stopped store (returned [ 8 ])
+skip_nested = refl
+
+-- Exhaustion leaves a live state. The loop can never look like success.
+spin : eval [ loop, br 0, end_block ] ≡ active store (frame [ loop, br 0, end_block ] [] true) []
+spin = refl
+
+bad_call : eval [ call 1 ] ≡ invalid
+bad_call = refl
+
+missing_arg : run [ defined 1 0 false [] ] 1 (active store (frame [ call 0 ] [] false) []) ≡ invalid
+missing_arg = refl
+
+bad_start : launch [ defined 0 0 true [ const 0 ] ] store 0 ≡ invalid
+bad_start = refl
+
+bad_local : eval [ const 1, local_set 0 ] ≡ invalid
+bad_local = refl
+
+bad_global : eval [ const 1, global_set 0 ] ≡ invalid
+bad_global = refl
+
+bad_label : eval [ br 1 ] ≡ invalid
+bad_label = refl
+
+underflow : eval [ discard ] ≡ invalid
+underflow = refl
+
+no_end : eval [ block, const 0 ] ≡ invalid
+no_end = refl
+
+-- An unaligned store at offset 1, a byte overwrite, and two overlapping loads.
+abbrev updated : Store
+updated = record store { memory = put (put_word store.memory 1 0x0102_0304) 2 511 }
+
+unaligned :
+    eval [ const 0, const 0x0102_0304, store32 1, const 2, const 511, store8 0, const 1, load32 0,
+      const 1, load8 1, add ]
+    ≡ stopped updated (returned [ 0x0102_ff04 + 255 ])
+unaligned = refl
+
+last_word : eval [ const 65532, load32 0 ] ≡ stopped store (returned [ 0 ])
+last_word = refl
+
+cross_page : eval [ const 65533, const 123, store32 0 ] ≡ stopped store trapped
+cross_page = refl
+
+no_wrap : eval [ const 4294967295, load8 1 ] ≡ stopped store trapped
+no_wrap = refl
+
+immediates :
+    encode [ const 4294967295, const 2147483648, call 128 ]
+    ≡ [ 65, 127, 65, 128, 128, 128, 128, 120, 16, 128, 1, 11 ]
+immediates = refl

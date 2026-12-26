@@ -2,6 +2,35 @@
 
 **Goal.** Given a verified MIR program and the exact module bytes produced from it, show that every execution allowed by the Wasm and host models has an observable behavior allowed by MIR. State the resource and progress assumptions explicitly. The native backend's [`IsBuiltFrom`](../../codegen/specs/Program.antt) and [behavior relation](../../refinement/behavior/src/Behavior.antt) are the starting points.
 
+## Wasm machine and MIR simulation
+
+The general path targets the output of [ordinary codegen](../src/lib.rt). The constant-return certificate already uses it. The two output examples below retain their specialized instruction models.
+
+### P0.1 · Machine
+
+[Module.antt](src/Module.antt) defines i32 instructions and encodes the code section from a function list. [Machine.antt](src/Machine.antt) runs that same list. A frame carries the remaining code, locals, operands and labels. A direct call saves the caller's continuation and stack tail, reverses the popped arguments into parameter order and zeroes the extra locals. A label saves the enclosing operands. Branching to a loop re-enters its opener, while branching to a block continues after its matching end.
+
+[Memory.antt](src/Memory.antt) models a single unshared memory32. An effective address includes the offset before the bounds check. A failing store traps without changing a byte. The model proves a bound on accepted addresses and the little-endian word round trip. [Checks.antt](src/Checks.antt) exercises nested control, malformed accesses, unaligned stores, arithmetic at the page boundary and fuel exhaustion.
+
+The machine assumes a validated, instantiated module with i32 parameters and mutable i32 globals, zero or one i32 function result, and empty block signatures. The only modeled host call here is a terminating `proc_exit`. It distinguishes a live state, an invalid step, a trap, a normal return and a host exit. A finite evaluation budget can leave a live state. The model does not validate arbitrary binary input or model engine resource limits.
+
+### P0.2 · Simulation
+
+[Simulation.antt](src/Simulation.antt) follows the native [function simulation](../../refinement/function/src/Function.antt) design. The native [Processor](../../refinement/function/src/Processor.antt) interface expects a byte-addressed executable image, per-instruction memory rights and a witness table cache. Wasm has indexed functions, structured labels and separate linear memory. We relate its states directly to [RattleMachine](../../../../logic/semantics/machine/src/Machine.antt) and reuse [RattleBehavior.Allows](../../refinement/behavior/src/Behavior.antt).
+
+1. Supply an initial MIR state satisfying `StartsIn` and an invariant relating it to the launched Wasm state.
+2. At every live synchronization point, advance both sides. A `Move` consists of one or more genuine single-thread MIR scheduling steps. Wasm takes one step plus a finite delay. Every intervening step decreases the remaining delay.
+3. For any fuel, `explains` gives a reachable MIR state and a pending synchronization or a matching terminal state. Invalid states, traps and stray results at command exit are excluded by this pure relation.
+4. For a normal return or host exit, `allowed` constructs a fair MIR run explaining the same status and empty observable trace. [Termination.antt](src/Termination.antt) also handles the finite trace of the single-write example. It requires evidence that memory and thread requests were never refused.
+
+The [constant entry](src/Mir.antt) instantiates this relation at call, frame reservation, return and halt. Its [certificate](src/Lib.antt) also proves that the model reaches its expected outcome within 40 steps. A conditional result about exits alone would allow an infinite loop.
+
+### Reusable instruction rules
+
+[Scalar.antt](src/Scalar.antt) relates wrapping `u32` addition, subtraction and multiplication to MIR's `binary_value` for all input pairs. The instruction rule preserves the rest of the operand stack, locals, labels, callers and store. A second rule composes it with the compiler's two-argument helper body and the calling convention at any matching function index.
+
+[Machine tests](../../../../tests/wasm/machine.py) compile an ordinary program with nested conditionals, a loop and helper calls. WABT supplies the function signatures, names, globals, memory size, entry index and disassembly for this test. AnTT checks the complete code section against the file, applies the three universal helper rules and evaluates the program. WasmEdge interpreter, JIT and AOT executions must agree on two returns and the stack guard trap. This test leaves whole-file linkage and a MIR simulation of the loop open. It cannot issue a program certificate.
+
 ## Check Hello World
 
 Use a source checkout with an [initialized WebAssembly compiler](../README.md) and AnTT. Run the following from `rattle/`. Set `ANTT` to an alternate checker path if needed. The default is `build/cargo/release/antt`.
@@ -66,7 +95,7 @@ All three fragments use a single thread with no foreign code, input or heap. The
 ## First milestone
 
 - [x] **Model the exit path.** [`finish_shows_return`](src/Lib.antt) relates the effect of [`finish`](../../../../library/wasi/src/start.rt) to MIR's `Shows`. Zero restores the stack pointer and returns normally. Every nonzero byte reaches `proc_exit` unchanged. The separate `traps_without_room` lemma covers insufficient space.
-- [x] **Relate emitted bytes to the model for each accepted module.** [Module.antt](src/Module.antt) encodes a closed instruction sequence and all sections, including type and function indices, globals, exports and names. [Execution.antt](src/Execution.antt) evaluates the same instructions starting at `_start`. The kernel checks equality of the complete file with this encoding and computes the result. A trap or exhausted evaluator cannot establish the required exit status.
+- [x] **Relate emitted bytes to the model for each accepted module.** [Module.antt](src/Module.antt) encodes a closed instruction sequence and all sections, including type and function indices, globals, exports and names. [Execution.antt](src/Execution.antt) launches the shared machine at `_start`. The kernel checks equality of the complete file with this encoding and computes the result. A trap or exhausted evaluator cannot establish the required exit status.
 - [x] **Exhibit a matching MIR run.** [Mir.antt](src/Mir.antt) uses Rattle's denotation of the reified entry, calls it from the initial state, reserves its frame, returns and halts. [`Refines`](src/Lib.antt) includes the encoding equality, successful execution and a fair MIR run explaining the terminal observation under `RattleBehavior.Allows`. The observable trace is empty and the status is the returned byte.
 - [x] **Check the claim in CI.** [proofs.py](../../../../tests/wasm/proofs.py) checks the library and a false exit claim. [certificates.py](../../../../tests/wasm/certificates.py) builds and rechecks real modules for 0, 3 and 255, then changes the constant, guard, calls, import, trailing bytes and report. [finish.py](../../../../tests/wasm/finish.py) separately exercises the 0 and 16 byte stack boundaries in WasmEdge interpreter, JIT and AOT modes.
 - [ ] **Link source contracts and whole-program proofs.** The current claim concerns the reified MIR entry and terminal observation only. The driver does not prove arbitrary source contracts or consume a native verdict. Link the original verified program to the entry projection and cover the full observable behavior before making a claim comparable to the native theorem.
@@ -83,7 +112,10 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] Connect the specialized `fd_write` module to the MIR trace for [Hello World](#check-hello-world). [hello.py](../../../../tests/wasm/hello.py) checks real modules, compares the ordinary build in all three modes, exercises the two length limits and rejects altered inputs, files and reports.
 - [x] Prove the [descriptor write_all contract](#check-write_all) for the specialized loop. [write_all_host.c](../../../../tests/wasm/write_all_host.c) feeds the same scripted replies to this module and an ordinary build of the example under WasmEdge.
 - [ ] Relate all iterations to the MIR machine and prove the general [WASI write implementation](../../../../library/wasi/src/files.rt). Cover the buffered path with its locking and flush behavior.
-- [ ] Prove scalar operations, calls, control flow, memory bounds and the representation of MIR's 64-bit pointers in Wasm32 linear memory.
+- [x] Run the ordinary constant-return build through the shared i32 machine and require its simulation in every constant certificate.
+- [x] Prove wrapping arithmetic and instantiate the rules on ordinary compiled helpers.
+- [ ] Relate MIR local assignments and comparisons to Wasm stack and local operations. Compose the rules through control flow and direct calls.
+- [ ] Relate MIR allocations, provenance and 64-bit pointers to Wasm32 linear memory. Prove the loader and link the general function list to the full binary.
 - [ ] Define how traps, resource refusals, divergence and scheduling relate to MIR. Restrict claims to supported programs until the serial scheduler can justify the required progress properties.
 
 ## Reproduce the checks
@@ -91,6 +123,7 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 ```sh
 python3 -B tests/wasm/proofs.py
 python3 -B tests/wasm/certificates.py
+python3 -B tests/wasm/machine.py
 python3 -B tests/wasm/hello.py
 python3 -B tests/wasm/write_all.py
 python3 -B tests/wasm/finish.py

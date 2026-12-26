@@ -59,6 +59,8 @@ WasmEdge has no per-call `MSG_DONTWAIT`. On a blocking socket the runtime sets t
 2. **Close compatibility gaps.** Track stack limits, scheduling, descriptors and sockets against the [known failures](../../../tests/wasm/unsupported.txt). Keep unsupported behavior and skipped cases visible in regression reports.
 3. **Keep the SDK reproducible.** Rebuild the compiler, run the five demos in all three modes and reproduce their modules from the unpacked SDK before publishing a release.
 
+The [Wasm machine and MIR simulation](refinement/README.md#wasm-machine-and-mir-simulation) cover the ordinary constant-return build. A separate [integration test](../../../tests/wasm/machine.py) checks the i32 machine on ordinary code containing direct calls, branches and a loop. The set of MIR programs accepted by the public verification commands is unchanged.
+
 ## What is missing
 
 - **Threads that take turns.** A thread that waits for one that waits for it, such as over a full channel, ends the program with a message. If it waits in a loop of its own, it never ends.

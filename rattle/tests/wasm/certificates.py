@@ -33,6 +33,10 @@ def exercise(folder):
         build("verify-mir", source, module, *options)
         build("recheck-mir", source, module, *options)
         body = module.read_bytes()
+        ordinary = folder / "ordinary.wasm"
+        subprocess.run(["./wasm.sh", source, ordinary, *options], cwd=ROOT, check=True, timeout=120)
+        if body != ordinary.read_bytes():
+            raise SystemExit("constant certificate does not cover ordinary codegen")
         report = json.loads(evidence.read_bytes())
         if (report["wasm_sha256"] != hashlib.sha256(body).hexdigest()
                 or report["exit_status"] != code or report["antt"] != "accepted"

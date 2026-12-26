@@ -4,9 +4,15 @@
 -- together. The WASI host terminates on proc_exit and treats _start's
 -- normal return as success.
 
-pub mod Mir
 pub mod Module
+pub mod Memory
+pub mod Machine
+pub mod Scalar
+pub mod Termination
+pub mod Simulation
 pub mod Execution
+pub mod Mir
+pub mod Checks
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
 from RattleBehavior.Behavior use Allows, Shows, Status, crashed, exited, has_returned
 from RattleDenotation.Platform use Event, calls_in
@@ -14,15 +20,18 @@ from RattleIntegers.Integer use pos
 from RattleLanguage.Syntax use u8
 from RattleLanguage.Value use int, to_bits
 from RattleMachine.Machine use halted, returned
-from RattleWasm.Execution use execute
+from RattleWasm.Execution use Gives, execute, exit_of, image, initial
 pub from RattleWasm.Execution use End, normal, proc_exit, sub32, trap
-from RattleWasm.Mir use Returns, allowed, source, terminal
+from RattleWasm.Machine use run
+from RattleWasm.Mir use Returns, simulate, source
 from RattleWasm.Module use Bytes, binary
+from RattleWasm.Simulation use Exits, Simulation as Simulates, allowed
+from RattleWasm.Termination use terminal
 from native.Bool use eqb, ltb
 from std.Bool use cond, false, true
-from std.List use List
+from std.List use List, []
 from std.Option use some
-from std.Path use ap, refl, subst, sym, ◌≡◌
+from std.Path use ap, refl, ◌≡◌
 
 abbrev pub observe : End → Status
 observe (normal _) = exited 0
@@ -84,7 +93,7 @@ trap_test = refl
 -- The conclusion records both progress and the observable behavior. In
 -- particular, exhausting the evaluator, trapping or returning a different
 -- status cannot witness this certificate.
-pub record Refines (bytes crate : Bytes) (stack code : ℕ) : Type 0 where
+pub record Refines (bytes crate : Bytes) (stack code : ℕ) : Type 1 where
   pub byte : code < 256
   pub room : 16 ≤ stack
   pub fits : 1024 + stack ≤ 1073741824
@@ -93,19 +102,24 @@ pub record Refines (bytes crate : Bytes) (stack code : ℕ) : Type 0 where
   pub outcome : End
   pub reaches : execute (1024 + stack) code ≡ some outcome
   pub status : observe outcome ≡ exited code
-  pub explains : Allows (source code stack) (λ _ _. false) (terminal (observe outcome))
+  pub simulation : Simulates (source code stack) (image code) (initial (1024 + stack) code)
+  pub all_exits : (fuel n : ℕ)
+      → Exits (run (image code) fuel (initial (1024 + stack) code)) n
+      → Allows (source code stack) (λ _ _. false) (terminal n [])
+  pub explains : Allows (source code stack) (λ _ _. false) (terminal code [])
 
 abbrev pub expected : (stack code : ℕ) → End
 expected stack code = finish (1024 + stack) 1024 (to_bits u8 (pos code))
 
-matches : (stack code : ℕ)
+gives : (stack code : ℕ)
     → code < 256
     → 16 ≤ stack
     → 1024 + stack ≤ 1073741824
-    → observe (expected stack code) ≡ exited code
-matches stack zero byte room fits = rw (restores_on_success (1024 + stack) 1024 omega omega) refl
-matches stack (suc n) byte room fits =
-    rw (exits_on_failure (1024 + stack) 1024 (suc n) omega omega omega byte) refl
+    → Gives (some (expected stack code)) code × (observe (expected stack code) ≡ exited code)
+gives stack zero byte room fits =
+    rw (restores_on_success (1024 + stack) 1024 omega omega) (refl, refl)
+gives stack (suc n) byte room fits =
+    rw (exits_on_failure (1024 + stack) 1024 (suc n) omega omega omega byte) (refl, refl)
 
 pub certify : (bytes crate : Bytes) (stack code : ℕ)
     → code < 256
@@ -116,7 +130,10 @@ pub certify : (bytes crate : Bytes) (stack code : ℕ)
     → execute (1024 + stack) code ≡ some (expected stack code)
     → Refines bytes crate stack code
 certify bytes crate stack code byte room fits emitted mir reaches =
-    let status = matches stack code byte room fits in
+    let status = gives stack code byte room fits in
+    let final = run (image code) 40 (initial (1024 + stack) code) in
+    let exit = exit_of final code (rw reaches status.0) in
+    let sim = simulate code stack mir (1024 + stack) byte exit in
     record {
       byte = byte;
       room = room;
@@ -125,8 +142,8 @@ certify bytes crate stack code byte room fits emitted mir reaches =
       mir = mir;
       outcome = expected stack code;
       reaches = reaches;
-      status = status;
-      explains =
-          subst (λ seen. Allows (source code stack) (λ _ _. false) (terminal seen)) (sym status)
-            (allowed code stack mir);
+      status = status.1;
+      simulation = sim;
+      all_exits = allowed sim;
+      explains = allowed sim 40 code exit;
     }

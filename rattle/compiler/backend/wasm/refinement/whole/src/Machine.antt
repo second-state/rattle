@@ -4,7 +4,7 @@
 -- survive until the call. Only the count slot is read after it.
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from RattleDenotation.Platform use SystemRequest
-from RattleWasm.Execution use sub32
+from RattleWasm.Machine use sub32
 from RattleWasmWhole.Input use text
 from RattleWasmWhole.Module use
     Op, add, after, base, before, count, cursor, eq, eqz, exit, fail, failure, load, lt, pages,

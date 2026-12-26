@@ -1,0 +1,46 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One unshared memory32. Addresses and offsets are added as naturals
+-- before checking the entire access. A store either fits or traps.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌≤◌
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, true, ◌&&◌
+from std.Path use ◌≡◌
+
+pub record Memory : Type 0 where
+  pub pages : ℕ
+  pub contents : ℕ → ℕ
+
+abbrev pub empty : ℕ → Memory
+empty pages = record { pages = pages; contents = λ _. 0 }
+
+abbrev pub fits : Memory → (address width : ℕ) → Bool
+fits mem address width = leb mem.pages 65536 && leb (address + width) (mem.pages * 65536)
+
+pub within : (mem : Memory) (address width : ℕ)
+    → fits mem address width ≡ true
+    → address + width ≤ 4294967296
+within mem address width ok = grind_qf
+
+abbrev pub byte : Memory → ℕ → ℕ
+byte mem p = mem.contents p % 256
+
+abbrev pub word : Memory → ℕ → ℕ
+word m p = byte m p + 256 * byte m (p + 1) + 65536 * byte m (p + 2) + 16777216 * byte m (p + 3)
+
+abbrev pub put : Memory → (address value : ℕ) → Memory
+put m p v = record m { contents = λ q. cond (eqb p q) (v % 256) (m.contents q) }
+
+abbrev pub put_word : Memory → (address value : ℕ) → Memory
+put_word m p v =
+    put (put (put (put m p v) (p + 1) (v / 256)) (p + 2) (v / 65536)) (p + 3) (v / 16777216)
+
+pub read_back : (m : Memory) (p v : ℕ) → word (put_word m p v) p ≡ v % 4294967296
+read_back m p v =
+    let just : (i j : ℕ) → eqb (p + i) (p + j) ≡ eqb i j = λ i j. grind_qf in
+    let at : (i : ℕ) → eqb (p + i) p ≡ eqb i 0 = λ i. grind_qf in
+    rw (just 3 3, just 3 2, just 3 1, just 2 2, just 2 1, just 1 1, at 3, at 2, at 1, show_same p)
+      omega
+  where
+    show_same : (i : ℕ) → eqb i i ≡ true
+    show_same i = grind_qf

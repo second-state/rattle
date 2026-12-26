@@ -1,0 +1,86 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A first reusable correspondence between MIR operators and instructions.
+-- Quantify over the entire continuation, including the caller's stack tail.
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌
+from RattleIntegers.Integer use pos, ◌-ℤ◌
+from RattleIntegers.Proofs.Modulo use modulo-sub
+from RattleLanguage.Operators use binary_value
+from RattleLanguage.Syntax use BinaryOp, add, mul, sub, u32, wrapping
+from RattleLanguage.Value use Value, fits, from_bits, int, to_bits
+from RattleWasm.Machine use Frame, Function, Image, Store, active, defined, run, step, sub32
+from RattleWasm.Module use
+    Instruction, add as plus, call, local_get, local_tee, mul as times, return, sub as minus,
+    unreachable
+from native.Bool use leb
+from native.List use get_elem?, length
+from native.Nat use mod-lt
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev pub value : ℕ → Value
+value n = int u32 (pos n)
+
+abbrev pub Implements : BinaryOp → Instruction → (ℕ → ℕ → ℕ) → Type 0
+Implements op instruction result =
+    (a b : ℕ)
+    → a < 4294967296
+    → b < 4294967296
+    → (result a b < 4294967296)
+      × (binary_value op (value a) (value b) ≡ some (value (result a b)))
+      × ((image : Image) (store : Store) (f : Frame) (back : List Frame)
+          → step image (
+              active store (record f { code = instruction ∷ f.code; stack = b ∷ a ∷ f.stack }) back)
+            ≡ active store (record f { stack = result a b ∷ f.stack }) back)
+
+unsigned : (n : ℕ) → n < 4294967296 → from_bits u32 n ≡ pos n
+unsigned n bound = let ok : fits u32 (pos n) ≡ true = grind_qf in rw ok refl
+
+pub addition : Implements (add wrapping) plus λ a b. (a + b) % 4294967296
+addition a b _ _ = (omega, ap (λ z. some (int u32 z)) (unsigned _ omega), λ _ _ _ _. refl)
+
+pub multiplication : Implements (mul wrapping) times λ a b. (a * b) % 4294967296
+multiplication a b _ _ =
+    let bound : (a * b) % 4294967296 < 4294967296 = mod-lt (a * b) omega in
+    (bound, ap (λ z. some (int u32 z)) (unsigned _ bound), λ _ _ _ _. refl)
+
+pub subtraction : Implements (sub wrapping) minus sub32
+subtraction a b small_a small_b =
+    let same = modulo-sub 4294967296 omega (pos a) (pos b) in
+    let bits : to_bits u32 (pos a -ℤ pos b) ≡ sub32 a b = omega same in
+    (omega, ap (λ z. some (int u32 z)) (ap (from_bits u32) bits ∙ unsigned (sub32 a b) omega),
+      λ _ _ _ _. refl)
+
+-- The ordinary backend's two-parameter arithmetic helpers. A caller
+-- can use this rule at any function index and with any continuation.
+abbrev pub helper : Instruction → Function
+helper i = defined 2 1 true [ local_get 0, local_get 1, i, local_tee 2, return, unreachable ]
+
+abbrev pub ImplementsCall : BinaryOp → Image → ℕ → Type 0
+ImplementsCall op image id =
+    (store : Store) (f : Frame) (back : List Frame) (a b : ℕ)
+    → a < 4294967296
+    → b < 4294967296
+    → (n : ℕ) × (n < 4294967296)
+      × (binary_value op (value a) (value b) ≡ some (value n))
+      × (run image 6
+            (active store (record f { code = call id ∷ f.code; stack = b ∷ a ∷ f.stack }) back)
+          ≡ active store (record f { stack = n ∷ f.stack }) back)
+
+pub apply_helper : {op : BinaryOp} {i : Instruction} {result : ℕ → ℕ → ℕ}
+    → Implements op i result
+    → (image : Image) (id : ℕ) → get_elem? image id ≡ some (helper i)
+    → ImplementsCall op image id
+apply_helper {op} {i} {result} rule image id lookup store f back a b small_a small_b =
+    let proof = rule a b small_a small_b in
+    let body : Frame = record {
+      code = [ local_tee 2, return, unreachable ];
+      stack = [];
+      locals = [ a, b, 0 ];
+      labels = [];
+      result = true;
+    } in
+    let enough : leb 2 (suc (suc (length f.stack))) ≡ true = grind_qf in
+    (result a b, proof.0, proof.1, rw (lookup, enough, proof.2 image store body (f ∷ back)) refl)

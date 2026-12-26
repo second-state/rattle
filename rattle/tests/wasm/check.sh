@@ -33,6 +33,7 @@ if "$quick"; then exit 0; fi
 if [ -n "${ANTT:-}" ] || [ -x build/cargo/release/antt ]; then
   python3 -B tests/wasm/proofs.py
   python3 -B tests/wasm/certificates.py
+  python3 -B tests/wasm/machine.py
   python3 -B tests/wasm/hello.py
   python3 -B tests/wasm/write_all.py
 else

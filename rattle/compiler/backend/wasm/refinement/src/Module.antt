@@ -1,11 +1,11 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- A closed fragment of the WebAssembly binary grammar. The only variable
--- fields are the name, nonnegative i32 immediates and derived lengths.
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌
+-- The i32 instruction grammar shared with Machine. Blocks have empty
+-- signatures. The module envelope below is still for constant entries.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌
 from native.Bool use ltb
 from native.List use length
-from std.Bool use cond
+from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
 
 abbrev pub Bytes : Type 0
@@ -23,42 +23,95 @@ abbrev pub section : ℕ → Bytes → Bytes
 section id bytes = id ∷ sized bytes
 
 pub data Instruction : Type 0 where
-  discard unreachable if_then end_if return sub add lt_u ne : Instruction
-  call local_get local_tee global_get global_set const : ℕ → Instruction
+  discard unreachable nop block loop if_then otherwise end_block return : Instruction
+  sub add mul lt_u ne eq eqz : Instruction
+  br br_if call local_get local_set local_tee global_get global_set const : ℕ → Instruction
+  load8 store8 load32 store32 : (offset : ℕ) → Instruction
+
+-- A negative i32 uses the shortest signed encoding of its bit pattern.
+abbrev negative : (more n : ℕ) → Bytes
+negative zero n = [ 127 - n ]
+negative (suc more) n = cond (ltb n 64) [ 127 - n ] ((255 - n % 128) ∷ negative more (n / 128))
+
+abbrev pub Code : Type 0
+Code = List Instruction
+
+pub data Function : Type 0 where
+  defined : (params zeros : ℕ) (result : Bool) → Code → Function
+  exit_host : Function
+
+abbrev pub Image : Type 0
+Image = List Function
 
 abbrev opcode : Instruction → Bytes
 opcode unreachable = [ 0 ]
+opcode nop = [ 1 ]
+opcode block = [ 2, 64 ]
+opcode loop = [ 3, 64 ]
 opcode if_then = [ 4, 64 ]
-opcode end_if = [ 11 ]
+opcode otherwise = [ 5 ]
+opcode end_block = [ 11 ]
+opcode (br n) = 12 ∷ leb 4 128 n
+opcode (br_if n) = 13 ∷ leb 4 128 n
 opcode return = [ 15 ]
 opcode discard = [ 26 ]
-opcode (call n) = [ 16, n ]
-opcode (local_get n) = [ 32, n ]
-opcode (local_tee n) = [ 34, n ]
-opcode (global_get n) = [ 35, n ]
-opcode (global_set n) = [ 36, n ]
-opcode (const n) = 65 ∷ leb 4 64 n
+opcode (call n) = 16 ∷ leb 4 128 n
+opcode (local_get n) = 32 ∷ leb 4 128 n
+opcode (local_set n) = 33 ∷ leb 4 128 n
+opcode (local_tee n) = 34 ∷ leb 4 128 n
+opcode (global_get n) = 35 ∷ leb 4 128 n
+opcode (global_set n) = 36 ∷ leb 4 128 n
+opcode (load32 n) = 40 ∷ 2 ∷ leb 4 128 n
+opcode (load8 n) = 45 ∷ 0 ∷ leb 4 128 n
+opcode (store32 n) = 54 ∷ 2 ∷ leb 4 128 n
+opcode (store8 n) = 58 ∷ 0 ∷ leb 4 128 n
+opcode (const n) = 65 ∷ cond (ltb n 2147483648) (leb 4 64 n) (negative 4 (4294967295 - n))
+opcode eqz = [ 69 ]
+opcode eq = [ 70 ]
 opcode ne = [ 71 ]
 opcode lt_u = [ 73 ]
 opcode add = [ 106 ]
 opcode sub = [ 107 ]
+opcode mul = [ 108 ]
 
 abbrev pub encode : List Instruction → Bytes
 encode [] = [ 11 ]
 encode (i ∷ rest) = opcode i ++ encode rest
+
+-- The backend groups all additional i32 locals into a single run.
+abbrev locals : ℕ → Bytes
+locals zero = [ 0 ]
+locals (suc n) = 1 ∷ (leb 4 128 (suc n) ++ [ 127 ])
+
+abbrev bodies : Image → List Bytes
+bodies [] = []
+bodies (exit_host ∷ rest) = bodies rest
+bodies (defined _ n _ body ∷ rest) = sized (locals n ++ encode body) ∷ bodies rest
+
+abbrev concatenate : List Bytes → Bytes
+concatenate [] = []
+concatenate (body ∷ rest) = body ++ concatenate rest
+
+abbrev pub code_section : Image → Bytes
+code_section functions =
+    let entries = bodies functions in section 10 (leb 4 128 (length entries) ++ concatenate entries)
 
 -- Function 0 is the host. Functions 1, 2 and 3 have no other callers.
 abbrev pub main : ℕ → List Instruction
 main code = [ const code, return, unreachable ]
 
 abbrev pub finish_body : List Instruction
-finish_body = [ global_get 0, global_get 1, sub, const 16, lt_u, if_then, unreachable, end_if,
+finish_body = [ global_get 0, global_get 1, sub, const 16, lt_u, if_then, unreachable, end_block,
     global_get 0, const 16, sub, local_tee 3, global_set 0, local_get 0, const 0, ne, local_tee 1,
-    if_then, local_get 0, local_tee 2, call 0, end_if, local_get 3, const 16, add, global_set 0,
+    if_then, local_get 0, local_tee 2, call 0, end_block, local_get 3, const 16, add, global_set 0,
     return, unreachable ]
 
 abbrev pub start : List Instruction
 start = [ call 1, call 2 ]
+
+abbrev pub image : ℕ → Image
+image code = [ exit_host, defined 0 0 true (main code), defined 1 3 false finish_body,
+    defined 0 0 false start ]
 
 abbrev proc_exit_name : Bytes
 proc_exit_name = sized [ 112, 114, 111, 99, 95, 101, 120, 105, 116 ]
@@ -96,9 +149,5 @@ binary crate top code =
     ++ section 6 ([ 2, 127, 1 ] ++ encode [ const top ] ++ [ 127, 1 ] ++ encode [ const 1024 ])
     ++ section 7
         ([ 2 ] ++ sized [ 109, 101, 109, 111, 114, 121 ] ++ [ 2, 0 ] ++ start_name ++ [ 0, 3 ])
-    ++ section 10 (
-        [ 3 ]
-        ++ sized (0 ∷ encode (main code))
-        ++ sized ([ 1, 3, 127 ] ++ encode finish_body)
-        ++ sized (0 ∷ encode start))
+    ++ code_section (image code)
     ++ names crate

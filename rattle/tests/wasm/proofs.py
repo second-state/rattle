@@ -3,13 +3,14 @@
 
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "compiler/cli/wasm"))
 from checker import (ANTT, HELLO, REFINEMENT, ROOT, THEORY, WHOLE, WRITE, check, check_contract,
-                     ensure_table, project, write_project)
+                     ensure_table, project, rebased, write_project)
 
 
 def check_write():
@@ -29,10 +30,17 @@ def check_write():
 
 def reject_change(theory, module, before, after, lemma):
     with tempfile.TemporaryDirectory() as work:
-        inputs = (THEORY / theory / "src/Input.antt").read_text()
-        source = write_project(Path(work), inputs, "", whole=theory == "whole")
+        if theory == "machine":
+            (Path(work) / "antt-project.json").write_text(json.dumps(rebased(THEORY)))
+            source = shutil.copytree(THEORY / "src", Path(work) / "src")
+        else:
+            inputs = (THEORY / theory / "src/Input.antt").read_text()
+            source = write_project(Path(work), inputs, "", whole=theory == "whole")
         wasm = source / f"{module}.antt"
-        wasm.write_text(wasm.read_text().replace(before, after))
+        body = wasm.read_text()
+        if body.count(before) != 1:
+            sys.exit(f"ambiguous mutation in {module}: {before}")
+        wasm.write_text(body.replace(before, after))
         result = subprocess.run([ANTT, "check", "--no-cache", source], capture_output=True, text=True)
         log = result.stdout + result.stderr
         if result.returncode != 1 or f"TypeMismatch: in `{lemma}`" not in log:
@@ -41,8 +49,11 @@ def reject_change(theory, module, before, after, lemma):
 
 
 def main():
-    report = check(THEORY / "src", REFINEMENT, ROOT / "build/wasm/proofs/refinement.json")
+    required = REFINEMENT | {"RattleWasm.Scalar", "RattleWasm.Checks"}
+    report = check(THEORY / "src", required, ROOT / "build/wasm/proofs/refinement.json")
     print(f"AnTT accepted {report['sums']['admitted']} declarations without holes or axioms.")
+    reject_change("machine", "Machine", "(a + b) % 4294967296", "(a * b) % 4294967296", "addition")
+    reject_change("machine", "Simulation", "m ≡ last 0", "m ≡ last 1", "completed")
     check_write()
     with tempfile.TemporaryDirectory() as work:
         source = project(Path(work), """from RattleWasm use finish, proc_exit

@@ -1,86 +1,56 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- Deterministic execution of Module.antt's instruction fragment. The two
--- ifs are flat, there are no calls between defined functions except from
--- _start, and only finish has locals. None means no execution was certified.
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌
-from RattleWasm.Module use
-    Instruction, add, call, const, end_if, finish_body, global_get, global_set, if_then, local_get,
-    local_tee, lt_u, main, ne, return, start, sub, unreachable
-from native.Bool use eqb, ltb
-from native.List use get_elem?, set
-from std.Bool use cond
-from std.List use List, [], ◌∷◌
+-- Instantiate the same instruction stream that Module.binary encodes.
+-- This envelope has two mutable i32 globals and only proc_exit as a host.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌/◌
+from RattleWasm.Machine use
+    Stack, State, active, exited, invalid, launch, returned, run, stopped, trapped
+pub from RattleWasm.Machine use sub32
+from RattleWasm.Memory use empty
+pub from RattleWasm.Module use image
+from RattleWasm.Simulation use Exits, host, success
+from std.List use [], ◌∷◌
 from std.Option use Option, none, some
+from std.Path use subst, ◌≡◌
 
 pub data End : Type 0 where
   normal : (restored_top : ℕ) → End
   proc_exit : (code : ℕ) → End
   trap : End
 
-abbrev pub sub32 : ℕ → ℕ → ℕ
-sub32 a b = (a + 4294967296 - b) % 4294967296
+abbrev pub initial : (top code : ℕ) → State
+initial top code =
+    launch (image code) (record { globals = [ top, 1024 ]; memory = empty ((top + 65535) / 65536) })
+      3
 
-abbrev after_if : List Instruction → List Instruction
-after_if [] = []
-after_if (end_if ∷ rest) = rest
-after_if (_ ∷ rest) = after_if rest
+abbrev pub outcome : State → Option End
+outcome (stopped store (returned [])) = elim store.globals [
+  | top ∷ _ ↦ some (normal top)
+  | [] ↦ none
+]
+outcome (stopped _ (exited code)) = some (proc_exit code)
+outcome (stopped _ trapped) = some trap
+outcome _ = none
 
-pub record Frame : Type 0 where
-  pub instructions : List Instruction
-  pub operands : List ℕ
-  pub locals : List ℕ
-
-abbrev frame : List Instruction → List ℕ → List ℕ → Frame
-frame body stack locals = record { instructions = body; operands = stack; locals = locals }
-
-pub data State : Type 0 where
-  active : (top : ℕ) → Frame → Option (List Instruction) → State
-  done : End → State
-  invalid : State
-
-abbrev push_local : Option ℕ → (ℕ → State) → State
-push_local none _ = invalid
-push_local (some x) next = next x
-
-abbrev step :
-    (code top : ℕ) → List Instruction → List ℕ → List ℕ → Option (List Instruction) → State
-step _ top [] [] [] none = done (normal top)
-step _ top (return ∷ _) stack _ (some next) = active top (frame next stack []) none
-step _ _ (unreachable ∷ _) _ _ _ = done trap
-step code top (call (suc zero) ∷ rest) [] [] none = active top (frame (main code) [] []) (some rest)
-step _ top (call (suc (suc zero)) ∷ rest) [ x ] [] none =
-    active top (frame finish_body [] [ x, 0, 0, 0 ]) (some rest)
-step _ _ (call zero ∷ _) [ x ] _ _ = done (proc_exit x)
-step _ top (const x ∷ rest) stack locals back = active top (frame rest (x ∷ stack) locals) back
-step _ top (global_get zero ∷ rest) stack locals back =
-    active top (frame rest (top ∷ stack) locals) back
-step _ top (global_get (suc zero) ∷ rest) stack locals back =
-    active top (frame rest (1024 ∷ stack) locals) back
-step _ _ (global_set zero ∷ rest) (x ∷ stack) locals back = active x (frame rest stack locals) back
-step _ top (local_get i ∷ rest) stack locals back =
-    push_local (get_elem? locals i) λ x. active top (frame rest (x ∷ stack) locals) back
-step _ top (local_tee i ∷ rest) (x ∷ stack) locals back =
-    active top (frame rest (x ∷ stack) (set locals i x)) back
-step _ top (sub ∷ rest) (b ∷ a ∷ stack) locals back =
-    active top (frame rest (sub32 a b ∷ stack) locals) back
-step _ top (add ∷ rest) (b ∷ a ∷ stack) locals back =
-    active top (frame rest (((a + b) % 4294967296) ∷ stack) locals) back
-step _ top (lt_u ∷ rest) (b ∷ a ∷ stack) locals back =
-    active top (frame rest (cond (ltb a b) 1 0 ∷ stack) locals) back
-step _ top (ne ∷ rest) (b ∷ a ∷ stack) locals back =
-    active top (frame rest (cond (eqb a b) 0 1 ∷ stack) locals) back
-step _ top (if_then ∷ rest) (x ∷ stack) locals back =
-    active top (frame (cond (eqb x 0) (after_if rest) rest) stack locals) back
-step _ top (end_if ∷ rest) stack locals back = active top (frame rest stack locals) back
-step _ _ _ _ _ _ = invalid
-
-abbrev run : (fuel code : ℕ) → State → Option End
-run _ _ (done outcome) = some outcome
-run (suc fuel) code (active top now back) =
-    run fuel code (step code top now.instructions now.operands now.locals back)
-run _ _ _ = none
-
--- Even the longer path has fewer than 40 instructions.
+-- Even the longer path has fewer than 40 steps.
 abbrev pub execute : (top code : ℕ) → Option End
-execute top code = run 40 code (active top (frame start [] []) none)
+execute top code = outcome (run (image code) 40 (initial top code))
+
+abbrev pub Gives : Option End → ℕ → Type 0
+Gives (some (normal _)) n = 0 ≡ n
+Gives (some (proc_exit code)) n = code ≡ n
+Gives _ _ = ⊥
+
+pub exit_of : (s : State) (code : ℕ) → Gives (outcome s) code → Exits s code
+exit_of (stopped store (returned [])) n ok = check store.globals ok
+  where
+    check : (xs : Stack)
+        → Gives (outcome (stopped (record store { globals = xs }) (returned []))) n
+        → Exits (stopped store (returned [])) n
+    check [] bad = absurd bad
+    check (_ ∷ _) same = subst (Exits (stopped store (returned []))) same success
+exit_of (stopped store (exited x)) n same = subst (Exits (stopped store (exited x))) same host
+exit_of (stopped _ (returned (_ ∷ _))) _ bad = absurd bad
+exit_of (stopped _ trapped) _ bad = absurd bad
+exit_of invalid _ bad = absurd bad
+exit_of (active _ _ _) _ bad = absurd bad
