@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "compiler/cli/wasm"))
-from checker import (ANTT, HELLO, REFINEMENT, ROOT, THEORY, WHOLE, WRITE, check, check_contract,
+from checker import (ANTT, HELLO, REFINEMENT, ROOT, SCALAR, THEORY, WHOLE, WRITE, check, check_contract,
                      ensure_table, project, rebased, write_project)
 
 
@@ -49,10 +49,16 @@ def reject_change(theory, module, before, after, lemma):
 
 
 def main():
-    required = REFINEMENT | {"RattleWasm.Scalar", "RattleWasm.Checks"}
+    required = REFINEMENT | SCALAR | {"RattleWasm.Checks"}
     report = check(THEORY / "src", required, ROOT / "build/wasm/proofs/refinement.json")
     print(f"AnTT accepted {report['sums']['admitted']} declarations without holes or axioms.")
     reject_change("machine", "Machine", "(a + b) % 4294967296", "(a * b) % 4294967296", "addition")
+    reject_change("machine", "Machine", "ltb a b", "ltb b a", "less")
+    reject_change("machine", "Machine", "{ locals = set f.locals i x }", "{ locals = f.locals }",
+                  "store_local")
+    reject_change("machine", "Call", "run image 6", "run image 5", "refine")
+    reject_change("machine", "Machine", "jump store f callers 0", "jump store f callers 1", "close")
+    reject_change("machine", "Loop", "stop ≡ br 2", "stop ≡ br 1", "control")
     reject_change("machine", "Simulation", "m ≡ last 0", "m ≡ last 1", "completed")
     check_write()
     with tempfile.TemporaryDirectory() as work:

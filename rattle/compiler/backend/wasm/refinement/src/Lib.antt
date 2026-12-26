@@ -8,6 +8,13 @@ pub mod Module
 pub mod Memory
 pub mod Machine
 pub mod Scalar
+pub mod Locals
+pub mod Guard
+pub mod Leaf
+pub mod Call
+pub mod CallSite
+pub mod Join
+pub mod Loop
 pub mod Termination
 pub mod Simulation
 pub mod Execution

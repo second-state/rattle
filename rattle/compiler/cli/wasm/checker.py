@@ -12,6 +12,9 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[3]
 THEORY = ROOT / "compiler/backend/wasm/refinement"
 MACHINE = {"RattleWasm.Module", "RattleWasm.Memory", "RattleWasm.Machine"}
+SCALAR = MACHINE | {"RattleWasm.Scalar", "RattleWasm.Locals", "RattleWasm.Guard", "RattleWasm.Join",
+                    "RattleWasm.Leaf", "RattleWasm.Call", "RattleWasm.CallSite", "RattleWasm.Loop",
+                    "RattleWasm.Simulation"}
 REFINEMENT = MACHINE | {"RattleWasm", "RattleWasm.Mir", "RattleWasm.Execution",
                         "RattleWasm.Simulation", "RattleWasm.Termination"}
 WRITE = {"RattleWasmWrite", "RattleLinux.SystemCalls"}

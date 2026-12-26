@@ -1,0 +1,159 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The backend replaces a local.set followed by a local.get with local.tee.
+-- The result both updates a MIR binding and selects a structured Wasm arm.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from RattleDenotation.Context use Context
+from RattleDenotation.Denotation use and_then, run_body, run_statement
+from RattleDenotation.Expressions use Locals, update
+from RattleLanguage.Syntax use
+    BinaryOp, Body, Operand, Rvalue, Statement, Ty, assign, binary, constant, copy, u32, ◌⨾◌
+from RattleLanguage.Value use bool
+from RattleTrees.Proofs.Tree use pure-bind
+from RattleTrees.Tree use ◌>>=◌
+from RattleWasm.Locals use
+    Agrees, Assignment, Compares, Input, Layout, assign_local, bit, combine, continues, direct,
+    literal, local
+from RattleWasm.Machine use
+    Frame, Image, Stack, Store, active, after, alternative, run, run_after, seek, step
+from RattleWasm.Module use Code, Instruction, const, defined, if_then, local_get, local_tee
+from RattleWasm.Scalar use value
+from native.Bool use eqb
+from native.List use drop, get_elem?, length, set
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- These three facts are about the actual instruction stream, including
+-- nested labels. They can be checked once independently of all inputs.
+pub record Split (left right rest : Code) : Type 0 where
+  pub end : seek false 0 left ≡ after rest
+  pub middle : seek true 0 left ≡ alternative right
+  pub finish : seek false 0 right ≡ after rest
+
+abbrev pub enter : Frame → Code → Code → Frame
+enter f arm rest = record f {
+  code = arm;
+  stack = [];
+  labels = record { saved = f.stack; target = rest } ∷ f.labels;
+}
+
+pub select : (left right rest : Code)
+    → Split left right rest
+    → (image : Image) (s : Store) (f : Frame) (back : List Frame) (b : Bool)
+    → step image (active s (record f { code = if_then ∷ left; stack = bit b ∷ f.stack }) back)
+      ≡ active s (enter f (cond b left right) rest) back
+select left right rest split image s f back true = rw split.end refl
+select left right rest split image s f back false = rw (split.middle, split.finish) refl
+
+choose : (c : Context) (types : List Ty) (m : Locals) (i : ℕ) (b : Bool) (t e : Body)
+    → run_statement c types (Statement.cond (copy i) t e) (update m i (bool b))
+      ≡ run_body c types (cond b t e) (update m i (bool b))
+choose c types m i true t e =
+    let hit : eqb i i ≡ true = grind_qf in
+    rw hit (
+      pure-bind true λ b.
+        cond b (run_body c types t (update m i (bool true)))
+          (run_body c types e (update m i (bool true))))
+choose c types m i false t e =
+    let hit : eqb i i ≡ true = grind_qf in
+    rw hit (
+      pure-bind false λ b.
+        cond b (run_body c types t (update m i (bool false)))
+          (run_body c types e (update m i (bool false))))
+
+pub record Branch (layout : Layout) (c : Context) (types : List Ty) (m : Locals) (ws : Stack)
+    (i : ℕ) (r : Rvalue) (code : Code) (b : Bool) : Type 0 where
+  pub preserved : Agrees layout (update m i (bool b)) (set ws (layout.slot i) (bit b))
+  pub source : (t e tail : Body)
+      → run_body c types (assign i r ⨾ Statement.cond (copy i) t e ⨾ tail) m
+        ≡ (run_body c types (cond b t e) (update m i (bool b)) >>= and_then (run_body c types tail))
+  pub executes : (left right rest : Code)
+      → Split left right rest
+      → (image : Image) (s : Store) (f : Frame) (back : List Frame)
+      → run image (length code + 1 + 1) (
+          active s
+            (record f { locals = ws; code = code ++ (local_tee (layout.slot i) ∷ if_then ∷ left) })
+            back)
+        ≡ active s
+            (enter (record f { locals = set ws (layout.slot i) (bit b) }) (cond b left right) rest)
+            back
+
+pub branch :
+    {layout : Layout} {c : Context} {types : List Ty} {m : Locals} {ws : Stack} {i : ℕ} {r : Rvalue}
+    {code : Code} {b : Bool}
+    → Assignment layout c types m ws i r code (bool b) (bit b)
+    → Branch layout c types m ws i r code b
+branch {layout} {c} {types} {m} {ws} {i} {r} {code} {b} proof = record {
+  preserved = proof.preserved;
+  source = λ t e tail.
+      continues proof (Statement.cond (copy i) t e ⨾ tail)
+      ∙ ap (λ tree. tree >>= and_then (run_body c types tail)) (choose c types m i b t e);
+  executes = λ left right rest split image s f back.
+      let j = layout.slot i in
+      let start =
+        active s (record f { locals = ws; code = code ++ (local_tee j ∷ if_then ∷ left) }) back in
+      run_after image (length code + 1) 1 start
+      ∙ ap (step image) (proof.executes true image s (record f { code = if_then ∷ left }) back)
+      ∙ select left right rest split image s (record f { locals = set ws j (bit b) }) back b;
+}
+
+pub compare :
+    (layout : Layout) (types : List Ty) (i : ℕ) {c : Context} {m : Locals} {ws : Stack}
+    {left right : Operand} {p q k : Instruction} {a b : ℕ} {op : BinaryOp} {test : ℕ → ℕ → Bool}
+    → Input c m ws left p a
+    → Input c m ws right q b
+    → Compares op k test
+    → Agrees layout m ws
+    → get_elem? types i ≡ some Ty.bool
+    → layout.slot i < length ws
+    → Branch layout c types m ws i (binary op (Ty.int u32) left right) [ p, q, k ] (test a b)
+compare layout types i {a = a} {b} first second rule agree at bound =
+    branch
+      (assign_local layout types i Ty.bool (combine first second (rule a b)) agree at refl bound)
+
+-- A concrete site in an instantiated image. Instruction offsets count from
+-- the beginning of a function body, after parameter and local declarations.
+abbrev pub at : Image → ℕ → ℕ → Code
+at image id pc = elim (get_elem? image id) [ some (defined _ _ _ code) ↦ drop pc code | _ ↦ [] ]
+
+-- A local compared to an immediate. Once the site and delimiters have
+-- been identified, the same result holds on every visit to the guard.
+abbrev pub AtGuard :
+    Image → (id pc src dst rhs : ℕ) → BinaryOp → (ℕ → ℕ → Bool) → (left right rest : Code) → Type 0
+AtGuard image id pc src dst rhs op test left right rest =
+    (c : Context) (types : List Ty) (m : Locals) (ws : Stack) (x : ℕ)
+    → Agrees direct m ws
+    → m src ≡ some (value x)
+    → x < 4294967296
+    → get_elem? types dst ≡ some Ty.bool
+    → dst < length ws
+    → let b = test x rhs in
+      let out = update m dst (bool b) in
+      let result = set ws dst (bit b) in
+      let r = binary op (Ty.int u32) (copy src) (constant (Ty.int u32) rhs) in
+      Agrees direct out result
+      × ((t e tail : Body)
+          → run_body c types (assign dst r ⨾ Statement.cond (copy dst) t e ⨾ tail) m
+            ≡ (run_body c types (cond b t e) out >>= and_then (run_body c types tail)))
+      × ((s : Store) (f : Frame) (back : List Frame)
+          → run image 5 (active s (record f { code = at image id pc; locals = ws }) back)
+            ≡ active s (enter (record f { locals = result }) (cond b left right) rest) back)
+
+pub at_guard :
+    (image : Image) (id pc src dst rhs : ℕ) {op : BinaryOp} {k : Instruction} {test : ℕ → ℕ → Bool}
+    → Compares op k test
+    → rhs < 4294967296
+    → (left right rest : Code)
+    → at image id pc ≡ local_get src ∷ const rhs ∷ k ∷ local_tee dst ∷ if_then ∷ left
+    → Split left right rest
+    → AtGuard image id pc src dst rhs op test left right rest
+at_guard image id pc src dst rhs {op} {k} {test} rule small left right rest code split c types m ws
+      x agree reads bound typed room =
+    let first = local direct c m ws src x agree reads bound in
+    let second = literal c m ws rhs small in
+    let proof =
+      compare direct types dst {k = k} {op = op} {test = test} first second rule agree typed room in
+    (proof.preserved, proof.source,
+      λ s f back. rw code (proof.executes left right rest split image s f back))

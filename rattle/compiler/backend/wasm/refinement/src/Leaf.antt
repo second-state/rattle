@@ -1,0 +1,112 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A function that assigns a binary expression to its return local.
+-- Its MIR denotation includes the parameter, assignment and result type checks.
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from RattleDenotation.Context use Context, has_type, have_types
+from RattleDenotation.Denotation use
+    Flow, and_then, or_fault, returned_value, returning, run_body, run_function
+from RattleDenotation.Expressions use Locals
+from RattleLanguage.Operators use binary_mode, binary_value
+from RattleLanguage.Syntax use
+    BinaryOp, Function, Ty, assign, binary, copy, local_types, return, skip, u32, wrapping, ◌⨾◌
+from RattleLanguage.Value use Value
+from RattleTrees.Proofs.Tree use pure-bind
+from RattleTrees.Tree use pure, ◌>>=◌
+from RattleWasm.Locals use
+    Agrees, Operator, arithmetic, assign_local, combine, continues, direct, is_word, local, word
+from RattleWasm.Machine use Frame, Image, Store, active, run
+from RattleWasm.Module use Instruction, call, return as ret, unreachable
+from RattleWasm.Scalar use Implements, helper, value
+from native.Bool use leb
+from native.List use get_elem?, length
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev pub function : BinaryOp → Ty → Function
+function op ty = record {
+  generics = record { parameter_count = 0; terms = [] };
+  parameters = [ Ty.int u32, Ty.int u32 ];
+  result = ty;
+  variables = [ ty ];
+  body = assign 2 (binary op (Ty.int u32) (copy 0) (copy 1)) ⨾ return (copy 2) ⨾ skip;
+}
+
+arguments : (a b : ℕ) → Agrees direct (get_elem? [ value a, value b ]) [ a, b, 0 ]
+arguments a b zero n at = at
+arguments a b (suc zero) n at = at
+arguments a b (suc (suc _)) n at = absurd (grind only at)
+
+-- The result has the same representation as the word delivered to the caller.
+pub record Called (c : Context) (op : BinaryOp) (ty : Ty) (image : Image) (id a b : ℕ) (v : Value)
+    (x : ℕ) : Type 0 where
+  pub represents : word (some v) ≡ some x
+  pub result : binary_value op (value a) (value b) ≡ some v
+  pub mir : run_function c (function op ty) [ value a, value b ] ≡ pure v
+  pub wasm : (s : Store) (f : Frame) (back : List Frame)
+      → run image 6 (active s (record f { code = call id ∷ f.code; stack = b ∷ a ∷ f.stack }) back)
+        ≡ active s (record f { stack = x ∷ f.stack }) back
+
+pub invoke : {op : BinaryOp} {i : Instruction} {a b : ℕ} {v : Value} {x : ℕ}
+    → Operator op i a b v x
+    → a < 4294967296
+    → b < 4294967296
+    → (ty : Ty) → ((c : Context) → has_type c v ty ≡ true)
+    → (image : Image) (id : ℕ) → get_elem? image id ≡ some (helper i)
+    → (c : Context) → Called c op ty image id a b v x
+invoke {op} {i} {a} {b} {v} {x} rule small_a small_b ty typed image id lookup c =
+    let source = function op ty in
+    let types = local_types source in
+    let args = [ value a, value b ] in
+    let m = get_elem? args in
+    let ws = [ a, b, 0 ] in
+    let agree = arguments a b in
+    let proof =
+      let left = local direct c m ws 0 a agree refl small_a in
+      let right = local direct c m ws 1 b agree refl small_b in
+      assign_local direct types 2 ty (combine left right rule) agree refl (typed c) omega in
+    record {
+      represents = rule.represents;
+      result = rule.result;
+      mir =
+          let enter = λ (locals : Locals). run_body c types source.body locals in
+          let finish = λ (flow : Flow). or_fault (returned_value c ty flow) in
+          let ok : have_types c args source.parameters ≡ true =
+            rw (is_word c a small_a, is_word c b small_b) refl in
+          rw ok (
+            pure-bind m (λ locals. enter locals >>= finish)
+            ∙ ap (λ tree. tree >>= finish)
+                (continues proof (return (copy 2) ⨾ skip)
+                  ∙ pure-bind (returning v) (and_then (run_body c types skip)))
+            ∙ pure-bind (returning v) finish
+            ∙ (rw (typed c) refl));
+      wasm = λ s f back.
+          let enough : leb 2 (suc (suc (length f.stack))) ≡ true = grind_qf in
+          let body : Frame = record {
+            code = [ ret, unreachable ];
+            stack = [];
+            locals = ws;
+            labels = [];
+            result = true;
+          } in
+          rw (lookup, enough) (ap (run image 1) (proof.executes true image s body (f ∷ back)));
+    }
+
+abbrev pub ArithmeticCall : BinaryOp → Image → ℕ → Type 0
+ArithmeticCall op image id =
+    (c : Context) (a b : ℕ)
+    → a < 4294967296
+    → b < 4294967296
+    → (n : ℕ) × (n < 4294967296) × Called c op (Ty.int u32) image id a b (value n) n
+
+pub wrapping_call : {op : BinaryOp} {i : Instruction} {result : ℕ → ℕ → ℕ}
+    → Implements op i result
+    → binary_mode op ≡ wrapping
+    → (image : Image) (id : ℕ) → get_elem? image id ≡ some (helper i)
+    → ArithmeticCall op image id
+wrapping_call {result = result} rule mode image id lookup c a b left right =
+    let ok = arithmetic rule mode a b left right in
+    (result a b, ok.0,
+      invoke ok.1 left right (Ty.int u32) (λ ctx. is_word ctx (result a b) ok.0) image id lookup c)

@@ -1,15 +1,26 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 -- Regression cases for the i32 machine at the edges of its fragment.
-from Prim.Native.Nat use ◌+◌
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌
+from RattleDenotation.Context use Context
+from RattleDenotation.Expressions use update
+from RattleLanguage.Syntax use Ty, assign, binary, constant, copy, eq as equal, operand, u32, ◌⨾◌
+from RattleLanguage.Value use bool
+from RattleWasm.Locals use
+    Agrees, Layout, Prefix, assign_local, bit, combine, equality, is_word, literal, load, local,
+    sequence, single
 from RattleWasm.Machine use
     State, Store, active, frame, invalid, launch, returned, run, stopped, trapped
 from RattleWasm.Memory use empty, put, put_word
 from RattleWasm.Module use
-    Code, add, block, br, br_if, call, const, defined, discard, encode, end_block, global_set,
-    if_then, load32, load8, local_set, loop, otherwise, return, store32, store8, unreachable
+    Code, add, block, br, br_if, call, const, defined, discard, encode, end_block, eq, global_set,
+    if_then, load32, load8, local_get, local_set, loop, otherwise, return, store32, store8,
+    unreachable
+from RattleWasm.Scalar use value
+from native.Bool use eqb
 from std.Bool use false, true
 from std.List use [], ◌∷◌
+from std.Option use none
 from std.Path use refl, ◌≡◌
 
 abbrev store : Store
@@ -85,3 +96,41 @@ immediates :
     encode [ const 4294967295, const 2147483648, call 128 ]
     ≡ [ 65, 127, 65, 128, 128, 128, 128, 120, 16, 128, 1, 11 ]
 immediates = refl
+
+-- A scratch slot precedes both MIR locals. The comparison must read the
+-- newly assigned word and write its boolean result to a different slot.
+abbrev shifted : Layout
+shifted = record { slot = suc; distinct = λ i j apart e. apart (omega only e) }
+
+abbrev unsigned : Ty
+unsigned = Ty.int u32
+
+two_assignments : (c : Context) (scratch a b : ℕ)
+    → a < 4294967296
+    → b < 4294967296
+    → Prefix shifted c
+        [ unsigned, Ty.bool ]
+        (λ _. none)
+        [ scratch, 0, 0 ]
+        (λ tail.
+          assign 0 (operand (constant unsigned a))
+          ⨾ assign 1 (binary equal unsigned (copy 0) (constant unsigned b))
+          ⨾ tail)
+        (λ rest. const a ∷ local_set 1 ∷ local_get 1 ∷ const b ∷ eq ∷ local_set 2 ∷ rest)
+        6
+        (update (update (λ _. none) 0 (value a)) 1 (bool (eqb a b)))
+        [ scratch, a, bit (eqb a b) ]
+two_assignments c scratch a b left right =
+    let types = [ unsigned, Ty.bool ] in
+    let m = λ (_ : ℕ). none in
+    let ws = [ scratch, 0, 0 ] in
+    let empty : Agrees shifted m ws = λ _ _ bad. absurd (grind only bad) in
+    let first =
+      assign_local shifted types 0 unsigned (load (literal c m ws a left)) empty refl
+        (is_word c a left) omega in
+    let m1 = update m 0 (value a) in
+    let ws1 = [ scratch, a, 0 ] in
+    let actual = local shifted c m1 ws1 0 a first.preserved refl left in
+    let test = combine actual (literal c m1 ws1 b right) (equality a b) in
+    let second = assign_local shifted types 1 Ty.bool test first.preserved refl refl omega in
+    sequence (single first) (single second)

@@ -1,0 +1,317 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One Wasm i32 slot per tracked MIR local. The map can skip scratch slots.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from RattleDenotation.Context use Context, gives, has_type
+from RattleDenotation.Denotation use
+    and_then, finish_with, normally, run_body, run_rvalue, run_statement
+from RattleDenotation.Expressions use Locals, evaluate, gives_in, read, update
+from RattleDenotation.Tables use late_method
+from RattleIntegers.Integer use pos
+from RattleLanguage.Operators use binary_mode, binary_value
+from RattleLanguage.Syntax use
+    BinaryOp, Body, Operand, Rvalue, Ty, assign, binary, constant, copy, eq, lt, ne, operand, u32,
+    wrapping, ◌⨾◌
+from RattleLanguage.Value use Value, bool, fits, int
+from RattleTrees.Proofs.Tree use pure-bind
+from RattleTrees.Tree use pure, ◌>>=◌
+from RattleWasm.Machine use Frame, Image, Stack, Store, active, run, run_after, step
+from RattleWasm.Module use
+    Code, Instruction, const, eq as equal, local_get, local_set, local_tee, lt_u, ne as unequal
+from RattleWasm.Scalar use Implements, value
+from native.Bool use eqb, ltb
+from native.Decide use ℕ_discrete
+from native.List use get_elem?, get_elem?-eq-get_or, length, set
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub record Layout : Type 0 where
+  pub slot : ℕ → ℕ
+  pub distinct : (i j : ℕ) → i ≢ j → slot i ≢ slot j
+
+abbrev pub direct : Layout
+direct = record { slot = λ i. i; distinct = λ _ _ h. h }
+
+abbrev pub bit : Bool → ℕ
+bit b = cond b 1 0
+
+-- An uninitialized source local makes no claim about its Wasm slot.
+abbrev pub word : Option Value → Option ℕ
+word (some (int u32 (pos n))) = some n
+word (some (bool b)) = some (bit b)
+word _ = none
+
+abbrev pub Agrees : Layout → Locals → Stack → Type 0
+Agrees layout m ws = (i n : ℕ) → word (m i) ≡ some n → get_elem? ws (layout.slot i) ≡ some n
+
+same : (ws : Stack) (i x : ℕ) → i < length ws → get_elem? (set ws i x) i ≡ some x
+same [] _ _ h = absurd omega
+same (_ ∷ _) zero _ _ = refl
+same (_ ∷ rest) (suc i) x h = same rest i x omega
+
+other : (ws : Stack) (i j x : ℕ) → j ≢ i → get_elem? (set ws i x) j ≡ get_elem? ws j
+other [] _ _ _ _ = refl
+other (_ ∷ _) zero zero _ h = absurd (h refl)
+other (_ ∷ _) zero (suc _) _ _ = refl
+other (_ ∷ _) (suc _) zero _ _ = refl
+other (_ ∷ rest) (suc i) (suc j) x h = other rest i j x λ e. h (ap suc e)
+
+pub written : (layout : Layout) (m : Locals) (ws : Stack) (i : ℕ) (v : Value) (x : ℕ)
+    → Agrees layout m ws
+    → layout.slot i < length ws
+    → word (some v) ≡ some x
+    → Agrees layout (update m i v) (set ws (layout.slot i) x)
+written layout m ws i v x agree bound rep j n found = elim (ℕ_discrete j i) [
+  | yes e ↦
+      let hit : eqb j i ≡ true = grind_qf in
+      let at : word (some v) ≡ some n = rw hit at found in
+      ap (get_elem? (set ws (layout.slot i) x)) (ap layout.slot e)
+      ∙ same ws (layout.slot i) x bound
+      ∙ sym rep
+      ∙ at
+  | no apart ↦
+      let miss : eqb j i ≡ false = grind_qf in
+      other ws (layout.slot i) (layout.slot j) x (layout.distinct j i apart)
+      ∙ agree j n (rw miss at found)
+]
+
+pub is_word : (c : Context) (n : ℕ) → n < 4294967296 → has_type c (value n) (Ty.int u32) ≡ true
+is_word _ _ bound = grind_qf only bound
+
+pub record Input (c : Context) (m : Locals) (ws : Stack) (source : Operand)
+    (instruction : Instruction) (x : ℕ) : Type 0 where
+  pub bound : x < 4294967296
+  pub reads : read c m source ≡ some (value x)
+  pub pushes : (image : Image) (s : Store) (f : Frame) (back : List Frame)
+      → step image (active s (record f { code = instruction ∷ f.code; locals = ws }) back)
+        ≡ active s (record f { stack = x ∷ f.stack; locals = ws }) back
+
+pub local : (layout : Layout) (c : Context) (m : Locals) (ws : Stack) (i x : ℕ)
+    → Agrees layout m ws
+    → m i ≡ some (value x)
+    → x < 4294967296
+    → Input c m ws (copy i) (local_get (layout.slot i)) x
+local layout c m ws i x agree at bound = record {
+  bound = bound;
+  reads = at;
+  pushes = λ _ _ _ _. rw (agree i x (ap word at)) refl;
+}
+
+pub literal : (c : Context) (m : Locals) (ws : Stack) (x : ℕ)
+    → x < 4294967296
+    → Input c m ws (constant (Ty.int u32) x) (const x) x
+literal c m ws x bound =
+    let small : ltb x 4294967296 ≡ true = grind_qf in
+    let fit : fits u32 (pos x) ≡ true = grind_qf in
+    record {
+      bound = bound;
+      reads = rw (small, fit, is_word c x bound) refl;
+      pushes = λ _ _ _ _. rw small refl;
+    }
+
+-- An expression has no external effects. Both sides leave their respective
+-- continuations available for the enclosing assignment.
+pub record Expression (c : Context) (m : Locals) (ws : Stack) (r : Rvalue) (code : Code) (v : Value)
+    (x : ℕ) : Type 0 where
+  pub represents : word (some v) ≡ some x
+  pub early : (i : ℕ) → late_method (assign i r) ≡ none
+  pub computes : run_rvalue c.declarations.target r (evaluate c m r) ≡ pure v
+  pub pushes : (image : Image) (s : Store) (f : Frame) (back : List Frame)
+      → run image (length code) (active s (record f { code = code ++ f.code; locals = ws }) back)
+        ≡ active s (record f { stack = x ∷ f.stack; locals = ws }) back
+
+pub load : {c : Context} {m : Locals} {ws : Stack} {src : Operand} {i : Instruction} {x : ℕ}
+    → Input c m ws src i x
+    → Expression c m ws (operand src) [ i ] (value x) x
+load input = record {
+  represents = refl;
+  early = λ _. refl;
+  computes = rw input.reads refl;
+  pushes = input.pushes;
+}
+
+pub record Operator (op : BinaryOp) (i : Instruction) (a b : ℕ) (v : Value) (x : ℕ) : Type 0 where
+  pub represents : word (some v) ≡ some x
+  pub result : binary_value op (value a) (value b) ≡ some v
+  pub mode : gives_in (binary_mode op) v ≡ gives v
+  pub acts : (image : Image) (s : Store) (f : Frame) (back : List Frame)
+      → step image (active s (record f { code = i ∷ f.code; stack = b ∷ a ∷ f.stack }) back)
+        ≡ active s (record f { stack = x ∷ f.stack }) back
+
+abbrev pub Compares : BinaryOp → Instruction → (ℕ → ℕ → Bool) → Type 0
+Compares op i test = (a b : ℕ) → Operator op i a b (bool (test a b)) (bit (test a b))
+
+plus_zero : (n : ℕ) → n + 0 ≡ n
+plus_zero n = omega
+
+pub equality : Compares eq equal eqb
+equality a b = record {
+  represents = refl;
+  result = rw (plus_zero a, plus_zero b) refl;
+  mode = refl;
+  acts = λ _ _ _ _. refl;
+}
+
+pub less : Compares lt lt_u ltb
+less a b = record {
+  represents = refl;
+  result = rw (plus_zero a, plus_zero b) refl;
+  mode = refl;
+  acts = λ _ _ _ _. refl;
+}
+
+abbrev pub different : ℕ → ℕ → Bool
+different a b = not (eqb a b)
+
+flipped : (b : Bool) → cond b 0 1 ≡ bit (not b)
+flipped true = refl
+flipped false = refl
+
+pub inequality : Compares ne unequal different
+inequality a b = record {
+  represents = refl;
+  result = rw (plus_zero a, plus_zero b) refl;
+  mode = refl;
+  acts = λ _ _ _ _. rw (flipped (eqb a b)) refl;
+}
+
+pub combine :
+    {c : Context} {m : Locals} {ws : Stack} {left right : Operand} {i j k : Instruction} {a b : ℕ}
+    {op : BinaryOp} {v : Value} {x : ℕ}
+    → Input c m ws left i a
+    → Input c m ws right j b
+    → Operator op k a b v x
+    → Expression c m ws (binary op (Ty.int u32) left right) [ i, j, k ] v x
+combine {c} {ws = ws} {i = i} {j} {k} {a} first second rule = record {
+  represents = rule.represents;
+  early = λ _. refl;
+  computes = rw (first.reads, is_word c a first.bound, second.reads, rule.result, rule.mode) refl;
+  pushes = λ image s f back.
+      let one = record f { code = j ∷ k ∷ f.code } in
+      let two = record f { code = k ∷ f.code; stack = a ∷ f.stack } in
+      ap (run image 2) (first.pushes image s one back)
+      ∙ ap (step image) (second.pushes image s two back)
+      ∙ rule.acts image s (record f { locals = ws }) back;
+}
+
+-- Both store instructions perform exactly the same MIR assignment.
+-- A tee saves the reload when the next expression uses the new value.
+abbrev pub put : Bool → ℕ → Instruction
+put keep i = cond keep (local_tee i) (local_set i)
+
+abbrev pub saved : Bool → ℕ → Stack → Stack
+saved keep x stack = cond keep (x ∷ stack) stack
+
+pub store_local :
+    (keep : Bool) (image : Image) (s : Store) (f : Frame) (back : List Frame) (i x : ℕ)
+    → i < length f.locals
+    → step image (active s (record f { code = put keep i ∷ f.code; stack = x ∷ f.stack }) back)
+      ≡ active s (record f { locals = set f.locals i x; stack = saved keep x f.stack }) back
+store_local true image s f back i x bound = rw (get_elem?-eq-get_or f.locals 0 bound) refl
+store_local false image s f back i x bound = rw (get_elem?-eq-get_or f.locals 0 bound) refl
+
+pub record Assignment (layout : Layout) (c : Context) (types : List Ty) (m : Locals) (ws : Stack)
+    (target : ℕ) (r : Rvalue) (code : Code) (v : Value) (x : ℕ) : Type 0 where
+  pub early : late_method (assign target r) ≡ none
+  pub source : run_statement c types (assign target r) m ≡ pure (normally (update m target v))
+  pub preserved : Agrees layout (update m target v) (set ws (layout.slot target) x)
+  pub executes : (keep : Bool) (image : Image) (s : Store) (f : Frame) (back : List Frame)
+      → run image (length code + 1) (
+          active s
+            (record f { code = code ++ (put keep (layout.slot target) ∷ f.code); locals = ws })
+            back)
+        ≡ active s
+            (record f { locals = set ws (layout.slot target) x; stack = saved keep x f.stack })
+            back
+
+pub assign_local :
+    (layout : Layout) (types : List Ty) (target : ℕ) (ty : Ty) {c : Context} {m : Locals}
+    {ws : Stack} {r : Rvalue} {code : Code} {v : Value} {x : ℕ}
+    → Expression c m ws r code v x
+    → Agrees layout m ws
+    → get_elem? types target ≡ some ty
+    → has_type c v ty ≡ true
+    → layout.slot target < length ws
+    → Assignment layout c types m ws target r code v x
+assign_local layout types target ty {c} {m} {ws} {r} {code} {v} {x} expr agree at typed bound =
+    let i = layout.slot target in
+    let finish = finish_with c types m target in
+    record {
+      early = expr.early target;
+      source =
+          ap (λ tree. tree >>= finish) expr.computes ∙ pure-bind v finish ∙ (rw (at, typed) refl);
+      preserved = written layout m ws target v x agree bound expr.represents;
+      executes = λ keep image s f back.
+          let next = record f { code = put keep i ∷ f.code } in
+          let first = active s (record next { code = code ++ next.code; locals = ws }) back in
+          run_after image (length code) 1 first
+          ∙ ap (step image) (expr.pushes image s next back)
+          ∙ store_local keep image s (record f { locals = ws }) back i x bound;
+    }
+
+-- Lift the arithmetic rules from Scalar to the same expression interface
+-- as comparisons, retaining the bound needed for typed MIR writes.
+pub arithmetic : {op : BinaryOp} {i : Instruction} {result : ℕ → ℕ → ℕ}
+    → Implements op i result
+    → binary_mode op ≡ wrapping
+    → (a b : ℕ) → a < 4294967296
+    → b < 4294967296
+    → (result a b < 4294967296) × Operator op i a b (value (result a b)) (result a b)
+arithmetic rule mode a b left right =
+    let ok = rule a b left right in
+    (ok.0, record { represents = refl; result = ok.1; mode = rw mode refl; acts = ok.2 })
+
+pub continues :
+    {layout : Layout} {c : Context} {types : List Ty} {m : Locals} {ws : Stack} {i : ℕ} {r : Rvalue}
+    {code : Code} {v : Value} {x : ℕ}
+    → Assignment layout c types m ws i r code v x
+    → (rest : Body) → run_body c types (assign i r ⨾ rest) m ≡ run_body c types rest (update m i v)
+continues {c = c} {types} {m} {i = i} {v = v} proof rest =
+    let next = and_then (run_body c types rest) in
+    rw proof.early (ap (λ t. t >>= next) proof.source ∙ pure-bind (normally (update m i v)) next)
+
+-- A straight-line fragment, parametrized by both continuations. Composition
+-- costs the sum of the budgets and needs no re-evaluation of either prefix.
+pub record Prefix (layout : Layout) (c : Context) (types : List Ty) (m : Locals) (ws : Stack)
+    (body : Body → Body) (code : Code → Code) (cost : ℕ) (after : Locals) (out : Stack)
+    : Type 0 where
+  pub agrees : Agrees layout after out
+  pub mir : (rest : Body) → run_body c types (body rest) m ≡ run_body c types rest after
+  pub wasm : (image : Image) (s : Store) (f : Frame) (back : List Frame)
+      → run image cost (active s (record f { code = code f.code; locals = ws }) back)
+        ≡ active s (record f { locals = out }) back
+
+pub single :
+    {layout : Layout} {c : Context} {types : List Ty} {m : Locals} {ws : Stack} {i : ℕ} {r : Rvalue}
+    {code : Code} {v : Value} {x : ℕ}
+    → Assignment layout c types m ws i r code v x
+    → Prefix layout c types m ws
+        (λ rest. assign i r ⨾ rest)
+        (λ tail. code ++ (local_set (layout.slot i) ∷ tail))
+        (length code + 1)
+        (update m i v)
+        (set ws (layout.slot i) x)
+single proof = record {
+  agrees = proof.preserved;
+  mir = continues proof;
+  wasm = proof.executes false;
+}
+
+pub sequence :
+    {layout : Layout} {c : Context} {types : List Ty} {m n o : Locals} {xs ys zs : Stack}
+    {first second : Body → Body} {p q : Code → Code} {a b : ℕ}
+    → Prefix layout c types m xs first p a n ys
+    → Prefix layout c types n ys second q b o zs
+    → Prefix layout c types m xs (λ rest. first (second rest)) (λ tail. p (q tail)) (a + b) o zs
+sequence {xs = xs} {second = second} {p} {q} {a} {b} left right = record {
+  agrees = right.agrees;
+  mir = λ rest. left.mir (second rest) ∙ right.mir rest;
+  wasm = λ image s f back.
+      let start = active s (record f { code = p (q f.code); locals = xs }) back in
+      run_after image a b start
+      ∙ ap (run image b) (left.wasm image s (record f { code = q f.code }) back)
+      ∙ right.wasm image s f back;
+}

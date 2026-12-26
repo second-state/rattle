@@ -1,0 +1,147 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A MIR block containing a loop, with a final conditional that either
+-- completes the iteration or exits the block. The if adds a Wasm label.
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Context use Context
+from RattleDenotation.Denotation use
+    Flow, after_block, after_iteration, and_then, exiting, normally, run_body, run_statement
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Operations use Call, Op
+from RattleDenotation.Program use Program
+from RattleLanguage.Syntax use Body, Ty, block, exit, loop, skip, ◌⨾◌
+from RattleMachine.Machine use is_asleep, moves, running
+from RattleMachine.Thread use Caller, Computation, Thread, at_node, chooses
+from RattleMachine.World use World
+from RattleTrees.Proofs.Tree use again, bind_assoc, iterate_unfold, pure-bind, root-node, step-bind
+from RattleTrees.Tree use Tree, choose, fin, iterate, pure, root, ◌>>=◌, ◌⊕◌
+from RattleWasm.CallSite use thread
+from RattleWasm.Guard use enter
+from RattleWasm.Join use rejoin, resume
+from RattleWasm.Machine use Frame, Image, Store, active, after, run, seek, step
+from RattleWasm.Module use Code, block as open_block, br, end_block, loop as open_loop, otherwise
+from RattleWasm.Simulation use Move, schedule
+from std.Bool use false
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev block_end : Flow → Tree (Op ⊕ Call) Flow
+block_end flow = pure (after_block flow)
+
+abbrev turn_end : Flow → Tree (Op ⊕ Call) (Locals ⊎ Flow)
+turn_end flow = pure (after_iteration flow)
+
+mod _ (c : Context) (types : List Ty) (body tail : Body) (done : Flow → Computation) where
+  abbrev turn : Locals → Tree (Op ⊕ Call) (Locals ⊎ Flow)
+  turn m = run_body c types body m >>= turn_end
+
+  abbrev outside : Flow → Computation
+  outside flow = block_end flow >>= resume c types tail done
+
+  abbrev leave : Flow → Computation
+  leave = resume c types skip outside
+
+  abbrev pub next : Flow → Computation
+  next flow = again turn (after_iteration flow) >>= leave
+
+  abbrev pub head : Locals → List Caller → Thread
+  head m ks = thread next c types body m ks
+
+  -- Unfold exactly one iteration. This works even for a diverging loop.
+  unroll : (m : Locals)
+      → (run_statement c types (loop body) m >>= leave) ≡ (run_body c types body m >>= next)
+  unroll m =
+      ap (λ tree. tree >>= leave) (iterate_unfold turn m)
+      ∙ bind_assoc (turn m) (again turn) leave
+      ∙ bind_assoc (run_body c types body m) turn_end (λ flow. again turn flow >>= leave)
+      ∙ λ i. run_body c types body m >>= λ flow.
+          pure-bind (after_iteration flow) (λ x. again turn x >>= leave) i
+
+  pub begin : (m : Locals) (ks : List Caller)
+      → thread done c types (block (loop body ⨾ skip) ⨾ tail) m ks ≡ head m ks
+  begin m ks =
+      let inner = run_body c types (loop body ⨾ skip) m in
+      ap (λ tree. at_node (root tree) ks)
+        (bind_assoc (inner >>= block_end) (and_then (run_body c types tail)) done
+          ∙ bind_assoc inner block_end (resume c types tail done)
+          ∙ bind_assoc (run_statement c types (loop body) m) (and_then (run_body c types skip))
+              outside
+          ∙ unroll m)
+
+  abbrev pub arm : Flow → Computation
+  arm = resume c types skip next
+
+  -- Normal completion passes through the conditional and the loop body.
+  -- The silent choice in iterate is a genuine scheduled ThreadStep.
+  pub repeat : (p : Program) (w : World)
+      → is_asleep w 0 ≡ false
+      → (m : Locals) (ks : List Caller)
+      → Move p (running [ thread arm c types skip m ks ] w) (running [ head m ks ] w)
+  repeat p w awake m ks =
+      let more = iterate turn m >>= leave in
+      let same =
+        rejoin c types skip m next ks
+        ∙ ap (λ tree. at_node (root tree) ks)
+            (pure-bind (normally m) next ∙ step-bind (iterate turn m) leave)
+        ∙ ap (λ n. at_node n ks) (root-node (choose (fin 0) λ _. more)) in
+      let finish = ap (λ tree. at_node (root tree) ks) (unroll m) in
+      rw (same, sym finish) (schedule awake (moves (chooses (fin 0) (λ _. more) ks (0, omega))))
+
+  -- The loop consumes one exit depth, then the block catches the exit.
+  -- The MIR conditional itself consumes no depth.
+  pub escape : (m : Locals) (ks : List Caller)
+      → thread arm c types (exit 1 ⨾ skip) m ks ≡ thread done c types tail m ks
+  escape m ks =
+      ap (λ tree. at_node (root tree) ks)
+        (ap (λ t. t >>= arm) (pure-bind (exiting 1 m) (and_then (run_body c types skip)))
+          ∙ pure-bind (exiting 1 m) arm
+          ∙ pure-bind (exiting 1 m) next
+          ∙ pure-bind (exiting 0 m) leave
+          ∙ pure-bind (exiting 0 m) outside
+          ∙ pure-bind (normally m) (resume c types tail done))
+
+-- Only the block saves the incoming operand stack. The loop and the
+-- conditional run over empty stacks, and branching restores the right one.
+abbrev pub header : Frame → Code → Code → Frame
+header f test rest = enter (enter f (open_loop ∷ test) rest) test (open_loop ∷ test)
+
+pub record Control (image : Image) (start test edge stop jump rest : Code) : Type 0 where
+  pub opens :
+      (c : Context) (types : List Ty) (body tail : Body) (done : Flow → Computation) (m : Locals)
+      (ks : List Caller) (s : Store) (f : Frame) (back : List Frame)
+      → (thread done c types (block (loop body ⨾ skip) ⨾ tail) m ks
+          ≡ head c types body tail done m ks)
+        × (run image 2 (active s (record f { code = start }) back)
+            ≡ active s (header f test rest) back)
+  pub continues : (p : Program) (w : World)
+      → is_asleep w 0 ≡ false
+      → (c : Context) (types : List Ty) (body tail : Body) (done : Flow → Computation) (m : Locals)
+        (ks : List Caller) (s : Store) (f : Frame) (back : List Frame)
+      → Move p
+          (running [ thread (arm c types body tail done) c types skip m ks ] w)
+          (running [ head c types body tail done m ks ] w)
+        × (run image 3 (active s (enter (header f test rest) edge jump) back)
+            ≡ active s (header f test rest) back)
+  pub breaks :
+      (c : Context) (types : List Ty) (body tail : Body) (done : Flow → Computation) (m : Locals)
+      (ks : List Caller) (s : Store) (f : Frame) (back : List Frame)
+      → (thread (arm c types body tail done) c types (exit 1 ⨾ skip) m ks
+          ≡ thread done c types tail m ks)
+        × (step image (active s (enter (header f test rest) stop jump) back)
+            ≡ active s (record f { code = rest }) back)
+
+pub control : (image : Image) (start test edge stop jump rest : Code)
+    → start ≡ open_block ∷ open_loop ∷ test
+    → seek false 0 (open_loop ∷ test) ≡ after rest
+    → edge ≡ otherwise ∷ stop
+    → stop ≡ br 2 ∷ end_block ∷ jump
+    → jump ≡ br 0 ∷ end_block ∷ end_block ∷ rest
+    → Control image start test edge stop jump rest
+control image start test edge stop jump rest opens end closing exits repeats = record {
+  opens = λ c types body tail done m ks _ _ _.
+      (begin c types body tail done m ks, rw (opens, end) refl);
+  continues = λ p w awake c types body tail done m ks _ _ _.
+      (repeat c types body tail done p w awake m ks, rw (closing, repeats) refl);
+  breaks = λ c types body tail done m ks _ _ _. (escape c types body tail done m ks, rw exits refl);
+}

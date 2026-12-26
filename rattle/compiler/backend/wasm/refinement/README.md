@@ -29,7 +29,21 @@ The [constant entry](src/Mir.antt) instantiates this relation at call, frame res
 
 [Scalar.antt](src/Scalar.antt) relates wrapping `u32` addition, subtraction and multiplication to MIR's `binary_value` for all input pairs. The instruction rule preserves the rest of the operand stack, locals, labels, callers and store. A second rule composes it with the compiler's two-argument helper body and the calling convention at any matching function index.
 
-[Machine tests](../../../../tests/wasm/machine.py) compile an ordinary program with nested conditionals, a loop and helper calls. WABT supplies the function signatures, names, globals, memory size, entry index and disassembly for this test. AnTT checks the complete code section against the file, applies the three universal helper rules and evaluates the program. WasmEdge interpreter, JIT and AOT executions must agree on two returns and the stack guard trap. This test leaves whole-file linkage and a MIR simulation of the loop open. It cannot issue a program certificate.
+[Locals.antt](src/Locals.antt) relates each initialized MIR `u32` or boolean to its Wasm local through an injective slot map. An assignment checks the MIR expression and destination type and preserves the other bindings. The rule covers `local.set` and the fused store and reload `local.tee`. Straight-line prefixes compose with arbitrary remaining code and additive step counts. [Checks.antt](src/Checks.antt) uses a layout with one scratch slot to compose a constant assignment and an equality test.
+
+The following rules apply to any matching instruction sequence and MIR fragment. The step counts include the instructions executed inside callees.
+
+| Fragment | Wasm steps | MIR correspondence |
+|---|---:|---|
+| [Guard](src/Guard.antt) | 5 | Read a local and an immediate, compare with `eq`, `ne` or `lt_u`, assign a boolean and enter the selected arm. The label points past the matching end, including for nested conditionals. |
+| [Arithmetic helper](src/Leaf.antt) and [call](src/Call.antt) | 6 | Check the two parameters, assignment and return with `run_function`. The caller takes three MIR scheduling steps to call, reserve a frame and return. |
+| [Direct call site](src/CallSite.antt) | 10 | Fetch both operands, call the helper, store its result in a temporary and copy it to the destination. The destination can overwrite an input. |
+| [Conditional with a call in each arm](src/Join.antt) | 16 | Combine the guard, selected call site and closing delimiter. Both paths restore the enclosing stack and labels and resume the same MIR continuation with the selected result. |
+| [Loop control](src/Loop.antt) | 2 to enter, 3 to repeat, 1 to break | Unfold the MIR loop once. On normal completion, crossing `else`, branching to depth 0 and reopening the loop match the silent scheduling step of `iterate`. In the other arm, `br 2` crosses the Wasm conditional, loop and block for a MIR `exit 1`. |
+
+The [machine test](../../../../tests/wasm/machine.py) compiles `loops::count` with ordinary codegen. WABT supplies function signatures, names, globals, memory size, entry index and disassembly. AnTT checks the complete code section against the file, instantiates both guards, all three calls, the inner join and the loop control rules at their actual instruction positions, and evaluates the program. WasmEdge interpreter, JIT and AOT executions must agree on two returns and the stack guard trap. Changing the comparison threshold or multiplier preserves the sample exit for `count(2)` but breaks the corresponding proof.
+
+These are local results for matching MIR templates. Calls require the corresponding MIR function lookup, well-typed arguments and an awake single thread. The test supplies the templates independently of the compiler's MIR. It leaves extraction from the actual MIR, a loop invariant connecting successive visits and whole-file linkage open. It cannot issue a program certificate.
 
 ## Check Hello World
 
@@ -114,7 +128,10 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [ ] Relate all iterations to the MIR machine and prove the general [WASI write implementation](../../../../library/wasi/src/files.rt). Cover the buffered path with its locking and flush behavior.
 - [x] Run the ordinary constant-return build through the shared i32 machine and require its simulation in every constant certificate.
 - [x] Prove wrapping arithmetic and instantiate the rules on ordinary compiled helpers.
-- [ ] Relate MIR local assignments and comparisons to Wasm stack and local operations. Compose the rules through control flow and direct calls.
+- [x] Relate scalar assignments and unsigned comparisons to stack and local operations. Compose a guard with two direct arithmetic call sites through their join.
+- [x] Relate block and loop entry, a normal back-edge and a break through a conditional to the MIR loop continuation.
+- [ ] Prove the loop invariant across both guards, the selected call, the decrement and the next visit. Connect initialization and the final return to a whole-function simulation.
+- [ ] Check the actual MIR against the reified bodies, local layout and function table used by the instruction rules.
 - [ ] Relate MIR allocations, provenance and 64-bit pointers to Wasm32 linear memory. Prove the loader and link the general function list to the full binary.
 - [ ] Define how traps, resource refusals, divergence and scheduling relate to MIR. Restrict claims to supported programs until the serial scheduler can justify the required progress properties.
 

@@ -1,0 +1,200 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Direct calls whose result is copied into another local. The caller
+-- can overwrite either argument because both are evaluated before the call.
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleDenotation.Context use Context
+from RattleDenotation.Denotation use Flow, and_then, finish_with, normally, run_body, run_statement
+from RattleDenotation.Expressions use Locals, read, update
+from RattleDenotation.Program use Program
+from RattleLanguage.Operators use binary_value
+from RattleLanguage.Syntax use
+    BinaryOp, Body, Operand, Ty, assign, call, constant, copy, function, operand, u32, ◌⨾◌
+from RattleLanguage.Types use Environment
+from RattleMachine.Machine use is_asleep, running
+from RattleMachine.Thread use Caller, Computation, Thread, at_node
+from RattleMachine.World use World
+from RattleTrees.Node use op
+from RattleTrees.Proofs.Tree use node-bind, pure-bind, root-node, trigger-bind
+from RattleTrees.Tree use node, pure, root, ◌>>=◌
+from RattleWasm.Call use RefinesCall, calling, resumed, site
+from RattleWasm.Leaf use function as helper
+from RattleWasm.Locals use
+    Agrees, Input, Layout, assign_local, continues, is_word, literal, load, local, store_local,
+    written
+from RattleWasm.Machine use Frame, Image, Stack, Store, active, run, step
+from RattleWasm.Module use Code, Instruction, call as invoke, const, local_get, local_set, local_tee
+from RattleWasm.Scalar use value
+from RattleWasm.Simulation use Move
+from native.Bool use eqb
+from native.List use get_elem?, length, length-set, set
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev unsigned : Ty
+unsigned = Ty.int u32
+
+abbrev pub body : ℕ → ℕ → ℕ → Operand → Operand → Body → Body
+body id tmp dst left right tail =
+    call tmp (function id []) [ left, right ] ⨾ assign dst (operand (copy tmp)) ⨾ tail
+
+abbrev pub thread : (Flow → Computation) → Context → List Ty → Body → Locals → List Caller → Thread
+thread done c types code m ks = at_node (root (run_body c types code m >>= done)) ks
+
+abbrev next : (Flow → Computation) → Context → List Ty → Locals → ℕ → ℕ → Body → Caller
+next done c types m tmp dst tail v =
+    finish_with c types m tmp v
+    >>= and_then (run_body c types (assign dst (operand (copy tmp)) ⨾ tail))
+    >>= done
+
+pub begins :
+    (done : Flow → Computation) (c : Context) (types : List Ty) (m : Locals) (ks : List Caller)
+    (id tmp dst : ℕ) (left right : Operand) (tail : Body) (a b : ℕ)
+    → read c m left ≡ some (value a)
+    → read c m right ≡ some (value b)
+    → get_elem? types tmp ≡ some unsigned
+    → thread done c types (body id tmp dst left right tail) m ks
+      ≡ calling (site id a b) (next done c types m tmp dst tail) ks
+begins done c types m ks id tmp dst left right tail a b reads_a reads_b typed =
+    let first = call tmp (function id []) [ left, right ] in
+    let finish = finish_with c types m tmp in
+    let more = and_then (run_body c types (assign dst (operand (copy tmp)) ⨾ tail)) in
+    let computed : run_statement c types first m ≡ node (op (inr (site id a b)) finish) =
+      rw (reads_a, reads_b, typed) (simp (pure-bind, trigger-bind)) in
+    ap (λ tree. at_node (root (tree >>= more >>= done)) ks) computed
+    ∙ ap (λ tree. at_node (root (tree >>= done)) ks)
+        (node-bind (op (inr (site id a b)) finish) more)
+    ∙ ap (λ tree. at_node (root tree) ks)
+        (node-bind (op (inr (site id a b)) λ v. finish v >>= more) done)
+    ∙ ap (λ n. at_node n ks) (root-node (op (inr (site id a b)) (next done c types m tmp dst tail)))
+
+abbrev pub changed : Locals → ℕ → ℕ → ℕ → Locals
+changed m tmp dst n = update (update m tmp (value n)) dst (value n)
+
+abbrev pub saved : Layout → Stack → ℕ → ℕ → ℕ → Stack
+saved layout ws tmp dst n = set (set ws (layout.slot tmp) n) (layout.slot dst) n
+
+pub stores :
+    (layout : Layout) (done : Flow → Computation) (c : Context) (types : List Ty) (m : Locals)
+    (ws : Stack) (ks : List Caller) (tmp dst n : ℕ) (tail : Body)
+    → Agrees layout m ws
+    → n < 4294967296
+    → get_elem? types tmp ≡ some unsigned
+    → get_elem? types dst ≡ some unsigned
+    → layout.slot tmp < length ws
+    → layout.slot dst < length ws
+    → Agrees layout (changed m tmp dst n) (saved layout ws tmp dst n)
+      × (resumed (value n) (next done c types m tmp dst tail) ks
+          ≡ thread done c types tail (changed m tmp dst n) ks)
+      × ((image : Image) (s : Store) (f : Frame) (back : List Frame)
+          → run image 2 (
+              active s
+                (record f {
+                  code = local_tee (layout.slot tmp) ∷ local_set (layout.slot dst) ∷ f.code;
+                  locals = ws;
+                  stack = n ∷ f.stack;
+                })
+                back)
+            ≡ active s (record f { locals = saved layout ws tmp dst n }) back)
+stores layout done c types m ws ks tmp dst n tail agree small tmp_type dst_type tmp_room dst_room =
+    let v = value n in
+    let m1 = update m tmp v in
+    let ws1 = set ws (layout.slot tmp) n in
+    let holds = written layout m ws tmp v n agree tmp_room refl in
+    let hit : eqb tmp tmp ≡ true = grind_qf in
+    let input = local layout c m1 ws1 tmp n holds (rw hit refl) small in
+    let typed = is_word c n small in
+    let room : layout.slot dst < length ws1 = rw (length-set ws (layout.slot tmp) n) dst_room in
+    let copy_out = assign_local layout types dst unsigned (load input) holds dst_type typed room in
+    let finish : finish_with c types m tmp v ≡ pure (normally m1) = rw (tmp_type, typed) refl in
+    let more = and_then (run_body c types (assign dst (operand (copy tmp)) ⨾ tail)) in
+    (copy_out.preserved,
+      ap (λ tree. at_node (root (tree >>= done)) ks)
+        (ap (λ t. t >>= more) finish ∙ pure-bind (normally m1) more ∙ continues copy_out tail),
+      λ image s f back.
+        let first = record f { locals = ws; code = local_set (layout.slot dst) ∷ f.code } in
+        ap (step image) (store_local true image s first back (layout.slot tmp) n tmp_room)
+        ∙ store_local false image s (record f { locals = ws1 }) back (layout.slot dst) n room)
+
+abbrev pub context : Program → Environment → Context
+context p env = record { declarations = p.declarations; environment = env }
+
+-- The body and instruction prefix have arbitrary remaining code. Matching
+-- the two inputs is sufficient even when the destination aliases an input.
+abbrev pub RefinesSite : BinaryOp → Image → Layout → ℕ → ℕ → Operand → Operand → Code → Type 0
+RefinesSite how image layout tmp dst left right code =
+    (p : Program) (id : ℕ)
+    → p.functions id ≡ some (helper how unsigned)
+    → (env : Environment) (types : List Ty) (m : Locals) (ws : Stack) (a b : ℕ) → Agrees layout m ws
+    → read (context p env) m left ≡ some (value a)
+    → read (context p env) m right ≡ some (value b)
+    → a < 4294967296
+    → b < 4294967296
+    → get_elem? types tmp ≡ some unsigned
+    → get_elem? types dst ≡ some unsigned
+    → layout.slot tmp < length ws
+    → layout.slot dst < length ws
+    → (w : World) → is_asleep w 0 ≡ false
+    → (done : Flow → Computation) (tail : Body) (ks : List Caller) (s : Store) (f : Frame)
+      (back : List Frame)
+    → (n : ℕ) × (n < 4294967296)
+      × (binary_value how (value a) (value b) ≡ some (value n))
+      × Agrees layout (changed m tmp dst n) (saved layout ws tmp dst n)
+      × Move p
+          (running [ thread done (context p env) types (body id tmp dst left right tail) m ks ] w)
+          (running [ thread done (context p env) types tail (changed m tmp dst n) ks ] w)
+      × (run image 10 (active s (record f { code = code ++ f.code; locals = ws }) back)
+          ≡ active s (record f { locals = saved layout ws tmp dst n }) back)
+
+-- One function argument and the instruction that fetches it.
+abbrev pub Fetch : Layout → Operand → Instruction → Type 0
+Fetch layout src i =
+    (c : Context) (m : Locals) (ws : Stack) (n : ℕ)
+    → Agrees layout m ws
+    → read c m src ≡ some (value n)
+    → n < 4294967296
+    → Input c m ws src i n
+
+pub direct_call : {how : BinaryOp} {image : Image} {index : ℕ}
+    → RefinesCall how image index
+    → (layout : Layout) (tmp dst : ℕ) {left right : Operand} {i j : Instruction}
+    → Fetch layout left i
+    → Fetch layout right j
+    → RefinesSite how image layout tmp dst left right
+        [ i, j, invoke index, local_tee (layout.slot tmp), local_set (layout.slot dst) ]
+direct_call {how} {image} {index} rule layout tmp dst {left} {right} {i} {j} load_a load_b p id
+      lookup env types m ws a b agree reads_a reads_b small_a small_b tmp_type dst_type tmp_room
+      dst_room w awake done tail ks s f back =
+    let c = context p env in
+    let a_in = load_a c m ws a agree reads_a small_a in
+    let b_in = load_b c m ws b agree reads_b small_b in
+    let start = begins done c types m ks id tmp dst left right tail a b reads_a reads_b tmp_type in
+    let out = record f {
+      locals = ws;
+      code = local_tee (layout.slot tmp) ∷ local_set (layout.slot dst) ∷ f.code;
+    } in
+    let call_frame = record out { code = invoke index ∷ out.code } in
+    let result =
+      rule p id lookup a b small_a small_b w awake (next done c types m tmp dst tail) ks s out
+        back in
+    let after =
+      stores layout done c types m ws ks tmp dst result.0 tail agree result.1 tmp_type dst_type
+        tmp_room dst_room in
+    (result.0, result.1, result.4, after.0, rw (start, sym after.1) result.2,
+      ap (run image 9) (a_in.pushes image s (record call_frame { code = j ∷ call_frame.code }) back)
+        ∙ ap (run image 8) (b_in.pushes image s (record call_frame { stack = a ∷ f.stack }) back)
+        ∙ ap (run image 2) result.3
+        ∙ after.2 image s f back)
+
+pub from_local : (layout : Layout) (i : ℕ) → Fetch layout (copy i) (local_get (layout.slot i))
+from_local layout i c m ws n = local layout c m ws i n
+
+pub immediate :
+    (layout : Layout) (x : ℕ) → x < 4294967296 → Fetch layout (constant unsigned x) (const x)
+immediate layout x small c m ws n _ reads _ =
+    let proof = literal c m ws x small in
+    let same : x ≡ n = grind only (proof.reads, reads) in
+    subst (Input c m ws (constant unsigned x) (const x)) same proof
