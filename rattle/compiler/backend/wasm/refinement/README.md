@@ -12,6 +12,8 @@ The general path targets the output of [ordinary codegen](../src/lib.rt). Both t
 
 [Memory.antt](src/Memory.antt) models a single unshared memory32. An effective address includes the offset before the bounds check. A failing store traps without changing a byte. The model proves a bound on accepted addresses and the little-endian word round trip. [Checks.antt](src/Checks.antt) exercises nested control, malformed accesses, unaligned stores, arithmetic at the page boundary and fuel exhaustion.
 
+[LinearMemory.antt](src/LinearMemory.antt) now defines the memory boundary used by later refinements. `MemoryImage` requires each live MIR block to fit within the Wasm page limit and records the byte relation for its contents. `PointerImage` requires provenance to identify that live block, the complete access to remain inside it, and the same access to fit the Wasm address space. The relation leaves bytes outside blocks, data segments, allocation choices, and uninitialized-byte observations explicit for the next proofs. [Checks.antt](src/Checks.antt) constructs a concrete block and pointer witness and checks the byte-store boundary.
+
 The machine assumes a validated, instantiated module with i32 parameters and mutable i32 globals, zero or one i32 function result, and empty block signatures. The only modeled host call here is a terminating `proc_exit`. It distinguishes a live state, an invalid step, a trap, a normal return and a host exit. A finite evaluation budget can leave a live state. The model does not validate arbitrary binary input or model engine resource limits.
 
 ### P0.2 · Simulation
@@ -183,6 +185,7 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] [Compose chains of unary and binary calls](#checking-a-complete-scalar-command) with result forwarding, three comparisons and joined, direct or early returns.
 - [x] [Check each packed function against the compiler's reference MIR semantics](#checking-against-the-compilers-mir-semantics) and transport the scalar command proof to that source.
 - [x] Define a reusable MIR state and Wasm state invariant for execution simulations.
+- [x] Define the explicit MIR block and provenance pointer boundary for Wasm32 linear memory.
 - [ ] Allow independently computed operands, branching between calls and computed exit bytes.
 - [ ] Relate MIR allocations, provenance and 64-bit pointers to Wasm32 linear memory. Prove the loader and link the general function list to the full binary.
 - [ ] Define how traps, resource refusals, divergence and scheduling relate to MIR. Restrict claims to supported programs until the serial scheduler can justify the required progress properties.

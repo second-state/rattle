@@ -1,0 +1,70 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The boundary between Rattle's provenance-aware memory and Wasm's
+-- byte-addressed linear memory.  The relation is intentionally explicit
+-- about the assumptions that a code-generation proof must discharge.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from RattleLanguage.Bytes use is_inside, range
+from RattleLanguage.Value use BlockId, Byte, Pointer, byte, uninit
+from RattleMemory.Memory use Block, Memory as MirMemory, block_id
+from RattleWasm.Memory use Memory as WasmMemory, fits, put
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use true
+from std.List use []
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+-- Uninitialized MIR bytes carry no observable numeric value.  Initialized
+-- bytes are compared with the low eight bits stored in linear memory.
+abbrev pub ByteImage : Byte → ℕ → Type 0
+ByteImage uninit _ = Unit
+ByteImage (byte number _) actual = actual ≡ number % 256
+
+pub record BlockImage (block : Block) (linear : WasmMemory) : Type 0 where
+  pub fits : fits linear block.addresses.start block.addresses.size ≡ true
+  pub no_holes : block.holes ≡ []
+  pub bytes : (offset : ℕ)
+      → offset < block.addresses.size
+      → ByteImage
+          (block.contents (block.addresses.start + offset))
+          (linear.contents (block.addresses.start + offset))
+
+-- Every live MIR block has a representable, hole-free image in linear memory.
+-- Bytes outside blocks are deliberately left unconstrained until the linker
+-- proves the data-segment and zero-fill conditions for a concrete module.
+pub record MemoryImage (mir : MirMemory) (linear : WasmMemory) : Type 0 where
+  pub page_limit : linear.pages ≤ 65536
+  pub blocks : (id : BlockId) (block : Block)
+      → get_elem? mir id ≡ some block
+      → block.live ≡ true
+      → BlockImage block linear
+
+-- A MIR pointer can be erased to a Wasm address only after its provenance
+-- identifies a live block and its complete access fits the linear memory.
+pub record PointerImage (mir : MirMemory) (linear : WasmMemory) (pointer : Pointer) (size : ℕ)
+    : Type 0 where
+  pub id : BlockId
+  pub block : Block
+  pub provenance : block_id pointer ≡ some id
+  pub found : get_elem? mir id ≡ some block
+  pub live : block.live ≡ true
+  pub inside : is_inside (range pointer.address size) block.addresses ≡ true
+  pub fits : fits linear pointer.address size ≡ true
+  pub image : BlockImage block linear
+  pub bytes : (offset : ℕ)
+      → offset < size
+      → ByteImage
+          (block.contents (pointer.address + offset))
+          (linear.contents (pointer.address + offset))
+
+pub pointer_fits : (mir : MirMemory) (linear : WasmMemory) (pointer : Pointer) (size : ℕ)
+    → PointerImage mir linear pointer size
+    → fits linear pointer.address size ≡ true
+pointer_fits _ _ _ _ witness = witness.fits
+
+pub byte_after_put : (linear : WasmMemory) (address value : ℕ)
+    → linear.contents address ≡ value % 256
+    → (put linear address value).contents address ≡ value % 256
+byte_after_put linear address value _ =
+    let same : eqb address address ≡ true = grind_qf in rw same refl

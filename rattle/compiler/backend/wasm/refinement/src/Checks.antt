@@ -1,18 +1,21 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 -- Regression cases for the i32 machine at the edges of its fragment.
-from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌<◌
 from RattleDenotation.Context use Context
 from RattleDenotation.Expressions use update
+from RattleLanguage.Bytes use range
 from RattleLanguage.Syntax use
     Statement, Ty, assign, binary, constant, copy, eq as equal, operand, skip, u32, ◌⨾◌
-from RattleLanguage.Value use bool
+from RattleLanguage.Value use Pointer, bool, byte, no_provenance
+from RattleMemory.Memory use Block, Memory as MirMemory, new_block, pages, pointer_into
+from RattleWasm.LinearMemory use BlockImage, MemoryImage, PointerImage, byte_after_put
 from RattleWasm.Locals use
     Agrees, Layout, Prefix, assign_local, bit, combine, equality, is_word, literal, load, local,
     sequence, single
 from RattleWasm.Machine use
     State, Store, active, frame, invalid, launch, returned, run, stopped, trapped
-from RattleWasm.Memory use empty, put, put_word
+from RattleWasm.Memory use Memory as WasmMemory, empty, put, put_word
 from RattleWasm.Module use
     Bytes, Code, add, block, br, br_if, call, const, defined, discard, encode, end_block, eq,
     global_set, if_then, load32, load8, local_get, local_set, loop, otherwise, return, store32,
@@ -22,7 +25,7 @@ from RattleWasm.Scalar use value
 from native.Bool use eqb
 from std.Bool use false, true
 from std.List use [], ◌++◌, ◌∷◌
-from std.Option use none, some
+from std.Option use none, none-ne-some, some
 from std.Path use refl, ◌≡◌
 
 abbrev store : Store
@@ -138,6 +141,46 @@ trailing = refl
 
 truncated : decode [ 7, 0, 0, 0, 0, 0, 0, 0, 0, 0 ] ≡ none
 truncated = refl
+
+-- A concrete provenance-aware block can be erased to a Wasm linear address
+-- once its range and bytes fit. The relation is independent of the scalar
+-- instruction proofs above and is the boundary for later load/store rules.
+abbrev memory_block : Block
+memory_block = new_block pages (range 0 4) λ _. byte 0 no_provenance
+
+abbrev mir_memory : MirMemory
+mir_memory = [ memory_block ]
+
+abbrev linear_memory : WasmMemory
+linear_memory = empty 1
+
+abbrev wasm_pointer : Pointer
+wasm_pointer = pointer_into 0 0
+
+block_image : BlockImage memory_block linear_memory
+block_image = record { fits = grind_qf; no_holes = refl; bytes = λ offset small. refl }
+
+pointer_image : PointerImage mir_memory linear_memory wasm_pointer 4
+pointer_image = record {
+  id = 0;
+  block = memory_block;
+  provenance = refl;
+  found = refl;
+  live = refl;
+  inside = refl;
+  fits = grind_qf;
+  image = block_image;
+  bytes = λ offset small. refl;
+}
+
+empty_memory_image : MemoryImage [] linear_memory
+empty_memory_image = record {
+  page_limit = omega;
+  blocks = λ id block absent live. absurd (none-ne-some block absent);
+}
+
+stored_byte : (put linear_memory 0 0).contents 0 ≡ 0 % 256
+stored_byte = byte_after_put linear_memory 0 0 refl
 
 two_assignments : (c : Context) (scratch a b : ℕ)
     → a < 4294967296
