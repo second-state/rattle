@@ -36,7 +36,10 @@ pub mod StackFrame
 pub mod Slot
 pub mod PairMir
 pub mod Pair
+pub mod FrameMemory
 pub mod NestedMir
+pub mod StackCall
+pub mod FrameChain
 pub mod Nested
 pub mod Execution
 pub mod Mir

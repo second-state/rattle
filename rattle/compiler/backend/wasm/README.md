@@ -94,7 +94,7 @@ The [Wasm machine and MIR simulation](refinement/README.md#wasm-machine-and-mir-
 
 The same test checks a [compiled entry with a mutable stack slot](refinement/README.md#checking-a-compiled-stack-slot). For any two `u8` literals and a representable stack top with at least 16 bytes of stack, the proof follows allocation, initialization, overwrite through a mutable reference, load, release and return. A [two-slot entry](refinement/README.md#checking-two-live-stack-slots) adds a four-byte word at offset 4. AnTT proves that both word stores preserve the neighboring byte and that the full word determines which branch returns.
 
-The [nested call test](refinement/README.md#keeping-a-caller-pointer-across-a-nested-call) keeps a mutable reference in `main` while `inner` allocates, overwrites and releases its own byte. With 32 bytes of stack and a representable stack top, the proof follows the original caller pointer through the return and recovers its byte. Separate checks cover both stack guards. These stack proofs run in the integration test. The public verification commands still accept the same programs as before.
+The [nested call test](refinement/README.md#keeping-a-caller-pointer-across-a-nested-call) keeps a mutable reference in `main` while `inner` allocates, overwrites and releases its own byte. The [general chain proof](refinement/README.md#preserving-live-blocks-across-a-chain-of-calls) handles any finite number of these direct calls. Each caller recovers its byte after the child returns. The command needs 16 bytes per frame and a representable stack top. A separate proof covers short-stack traps. These stack proofs run in the integration test. The public verification commands still accept the same programs as before.
 
 ## What is missing
 

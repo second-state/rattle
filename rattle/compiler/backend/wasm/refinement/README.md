@@ -151,7 +151,7 @@ fn main() -> u8 {
 }
 ```
 
-[NestedMir.antt](src/NestedMir.antt) follows the caller's MIR through the actual call and return continuation. The four literals can vary independently over `u8`. [Nested.antt](src/Nested.antt) checks both functions in the packed table and the entire five-function Wasm image. It uses the same [slot access proof](src/Slot.antt) for `inner` as for a standalone entry, with a different block ID, history and caller stack.
+[NestedMir.antt](src/NestedMir.antt) follows the caller's MIR through the actual call and return continuation. The four literals can vary independently over `u8`. [Nested.antt](src/Nested.antt) specializes the [finite chain proof](#preserving-live-blocks-across-a-chain-of-calls) to two frames. It checks both functions in the packed table and the entire five-function Wasm image.
 
 With `32 ≤ stack` and `1024 + stack < 2^32`, the two 16-byte frames fit. Block 0 holds the tag at `top - 16` and block 1 holds the callee byte at `top - 32`. The proof checks disjointness and the MIR access history, releases block 1, restores the caller's stack pointer and uses the original reference to load block 0. The callee's bytes can remain in linear memory after release.
 
@@ -166,7 +166,30 @@ The [machine test](../../../../tests/wasm/machine.py) independently evaluates ea
 | 32 bytes | 79 | Host exit with the caller's byte, 42 or 134 |
 | 65,536 bytes | 82 | Normal return after a comparison mismatch |
 
-Swapping the callee's packed MIR or the Wasm file between two builds with different overwritten initializers must break the proof even though both return 42. The command proof covers one direct call with fixed frame offsets. Arbitrary call trees, computed addresses and 64-bit pointer conversions remain open.
+Swapping the callee's packed MIR or the Wasm file between two builds with different overwritten initializers must break the proof even though both return 42.
+
+### Preserving live blocks across a chain of calls
+
+[FrameChain.antt](src/FrameChain.antt) proves execution refinement by induction on a finite chain. The leaf initializes, overwrites and reloads a byte. Each enclosing caller saves a byte, calls the next function, reloads its own byte and returns it if the child result equals its target. Otherwise it returns zero. This includes a single leaf and chains of any finite depth that fit the stack and memory32 bounds.
+
+The proof checks each packed MIR function and its callee ID. It derives the Wasm indices from the function order, including the intervening `finish` function and the final `_start`. The same image drives the complete file encoder, the evaluator and the simulation.
+
+- [FrameMemory.antt](src/FrameMemory.antt) permits any number of older blocks. Each live block must start at or above the incoming stack pointer. A new block gets the next MIR ID and a lower Wasm address. The proof keeps every older block at its original ID with unchanged contents. Returned descendants leave dead blocks behind, so a caller releases its own saved ID even when it is no longer the last entry. Thread 0 sees every earlier access in the history and each operation still passes the machine's race check.
+- [StackCall.antt](src/StackCall.antt) proves that a call preserves all linear bytes at and above its incoming stack pointer. The caller uses `preserved_pointer` to recover its reference from the post-call memory image. The rule works for any represented pointer width. The compiled callers currently allocate one byte each. The proof also restores the Wasm frame and operand stack, adds the result and resumes the MIR continuation.
+
+For `d` frames including the leaf, the command requires `16 * d ≤ stack` and `1024 + stack < 2^32`. The leaf takes 26 steps. Each caller adds 15 steps through its tag store and 18 steps after the child returns. With up to 23 more steps for WASI termination, the bound is `49 + 33 * (d - 1)`. Every successful exit has a matching fair MIR run. A separate theorem reaches a guard trap within `8 + 15 * (d - 1)` steps on a short stack with a representable top.
+
+The [integration test](../../../../tests/wasm/machine.py) checks concrete executions at the step before termination and at termination, and compares the outcomes with WasmEdge interpreter, JIT and AOT. It also swaps an intermediate caller's MIR or Wasm between builds that both return zero after a comparison miss. Both mismatches must fail.
+
+| Frames | Stack in bytes | First terminal step | Outcome |
+|---:|---:|---:|---|
+| 3 | 48 | 112 | Host exit 42 |
+| 4 | 64 | 145 | Host exit 134 |
+| 4 | 48 | 53 | Trap in the leaf |
+| 4 | 32 | 38 | Trap before reaching the leaf |
+| 4 | 65,536 | 148 | Normal return after an intermediate miss |
+
+This command family uses nullary functions with one direct child per caller and a fixed frame layout. Branching call trees, recursive calls, computed addresses and pointer narrowing remain open.
 
 ### Checking a complete scalar command
 
@@ -290,7 +313,8 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] [Derive the memory requests from a compiled entry with a mutable byte](#checking-a-compiled-stack-slot). Prove allocation at the frame base, both stores, the load, release and return from the initial machine states.
 - [x] [Check two live slots in one compiled frame](#checking-two-live-stack-slots), including four-byte stores and a load at offset 4, preservation of a neighboring byte and both outcomes of a full-word comparison.
 - [x] [Preserve a live caller byte and its pointer](#keeping-a-caller-pointer-across-a-nested-call) across a direct call that allocates, overwrites, reads and releases a separate stack block.
-- [ ] Generalize the frame proof to multiple caller blocks and arbitrary nested calls.
+- [x] [Preserve multiple live caller blocks](#preserving-live-blocks-across-a-chain-of-calls) across finite chains of direct calls. Prove the stack requirement, execution bound and short-stack trap by induction.
+- [ ] Compose multiple allocations per caller with branching call trees and recursive calls.
 - [ ] Relate computed addresses to Wasm effective addresses and prove when wrapping a 64-bit MIR pointer to memory32 preserves the access.
 - [ ] Allow independently computed operands, branching between calls and computed exit bytes.
 - [ ] Connect heap allocation and data segments to ordinary compiled commands.

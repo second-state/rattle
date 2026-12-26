@@ -1,0 +1,244 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A stack grows down in Wasm and appends fresh block IDs in MIR.
+-- A call must preserve every older block, including its provenance and
+-- contents, even if a deeper call has left dead blocks in the table.
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌*◌, ◌<◌, ◌≤◌
+from RattleDenotation.Operations use plain
+from RattleLanguage.Bytes use is_inside, overlap, range
+from RattleLanguage.MemoryOp use allocate_stack, free_stack
+from RattleLanguage.Options use all
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleLanguage.Target use Target, x86_64
+from RattleLanguage.Value use Pointer
+from RattleMachine.History use Access, History, record_access, sees_conflicts
+from RattleMachine.Machine use is_asleep
+from RattleMachine.Proofs.History use sees_conflicts_iff
+from RattleMachine.World use World, perform
+from RattleMemory.Memory use
+    Block, Memory as Blocks, is_clear_of, perform_memory, pointer_into, stack
+from RattleMemory.Proofs.Memory use get_after_add, get_after_set, stays_disjoint
+from RattleMemory.Result use done
+from RattleWasm.ByteAccess use access, one
+from RattleWasm.LinearMemory use
+    BlockImage, MemoryStateImage, PointerImage, allocate_matches, free_matches, pointer_image
+from RattleWasm.Memory use Memory
+from RattleWasm.StackFrame use block
+from native.Bool use eqb
+from native.List use get_elem?, length, length-append, set
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- Thread 0 has seen every access up to the end of the history.
+abbrev pub Seen : History → Type 0
+Seen h = (i : ℕ) → i < length h.accesses → h.views 0 i ≡ true
+
+pub record_one : (h : History) (a : Access)
+    → Seen h
+    → (next : History) × (record_access 0 a h ≡ done next) × Seen next
+record_one h a seen =
+    let safe : sees_conflicts (h.views 0) a 0 h.accesses ≡ true =
+      (sees_conflicts_iff (h.views 0) a 0 h.accesses).1 λ i old found _.
+        ap (h.views 0) (show_zero i) ∙ seen i (index_in_bounds h.accesses i old found) in
+    rw safe (_, refl, λ i bound. latest i bound)
+  where
+    show_zero : (i : ℕ) → 0 + i ≡ i
+    show_zero i = omega
+
+    latest : (i : ℕ)
+        → i < length (h.accesses ++ [ a ])
+        → (eqb (length h.accesses) i || h.views 0 i) ≡ true
+    latest i bound = go (eqb (length h.accesses) i) refl
+      where
+        go : (b : Bool) → eqb (length h.accesses) i ≡ b → (b || h.views 0 i) ≡ true
+        go true same = refl
+        go false other = seen i (grind_qf only (other, bound, length-append h.accesses [ a ]))
+
+pub record Ready (w : World) (mem : Memory) : Type 0 where
+  pub image : MemoryStateImage w.memory mem
+  pub awake : is_asleep w 0 ≡ false
+  pub empty : w.trace ≡ []
+  pub seen : Seen w.history
+
+abbrev pub Above : Blocks → ℕ → Type 0
+Above mir top =
+    (i : ℕ) (b : Block) → get_elem? mir i ≡ some b → b.live ≡ true → top ≤ b.addresses.start
+
+abbrev pub Preserves : Blocks → Blocks → Type 0
+Preserves before after =
+    (i : ℕ) (b : Block) → get_elem? before i ≡ some b → get_elem? after i ≡ some b
+
+-- Across a complete call every old block survives and every live
+-- block on return was already present. New dead IDs may remain.
+pub record Restores (old new : Blocks) : Type 0 where
+  pub kept : Preserves old new
+  pub original :
+      (id : ℕ) (b : Block) → get_elem? new id ≡ some b → b.live ≡ true → get_elem? old id ≡ some b
+
+pub unchanged : (mir : Blocks) → Restores mir mir
+unchanged mir = record { kept = λ _ _ found. found; original = λ _ _ found _. found }
+
+pub reusable : {old new : Blocks} {top : ℕ} → Restores old new → Above old top → Above new top
+reusable post above id b found live = above id b (post.original id b found live) live
+
+trans : {a b c : Blocks} → Preserves a b → Preserves b c → Preserves a c
+trans first second i block found = second i block (first i block found)
+
+-- Recover a pointer of any width after a call. Keeping the original
+-- block also keeps its entire contents and the pointer's subrange proof.
+abbrev pub preserved_pointer :
+    (old new : Blocks) (before after : Memory) (ptr : Pointer) (size : ℕ)
+    (witness : PointerImage old before ptr size)
+    → Preserves old new
+    → MemoryStateImage new after
+    → PointerImage new after ptr size
+preserved_pointer old new before after ptr size witness kept state =
+    pointer_image new after ptr size state.image witness.id witness.block witness.provenance
+      (kept witness.id witness.block witness.found) witness.live witness.inside
+
+keeps : (old mir : Blocks) (before after : Block)
+    → Preserves old mir
+    → get_elem? mir (length old) ≡ some before
+    → Preserves old (set mir (length old) after)
+keeps old mir before after preserved at i b found =
+    let other : eqb i (length old) ≡ false = grind_qf only (index_in_bounds old i b found) in
+    get_after_set mir (length old) i before after at ∙ rw other (preserved i b found)
+
+clear : (mir : Blocks) (top base : ℕ)
+    → Above mir top
+    → base < top
+    → all (is_clear_of (range base 1)) mir ≡ true
+clear [] _ _ _ _ = refl
+clear (b ∷ rest) top base above less =
+    let tail = clear rest top base (λ i. above (suc i)) less in
+    let first : is_clear_of (range base 1) b ≡ true = go b.live refl in rw (first, tail) refl
+  where
+    go : (live : Bool) → b.live ≡ live → is_clear_of (range base 1) b ≡ true
+    go false dead = rw dead refl
+    go true live =
+        let apart : overlap b.addresses (range base 1) ≡ false =
+          grind_qf only (above 0 b refl live, less) in
+        rw (live, apart) refl
+
+pub replace_last : (old : Blocks) (a b : Block) → set (old ++ [ a ]) (length old) b ≡ old ++ [ b ]
+replace_last [] _ _ = refl
+replace_last (x ∷ xs) a b = ap (λ rest. x ∷ rest) (replace_last xs a b)
+
+pub appended : (old : Blocks) (new : Block) → get_elem? (old ++ [ new ]) (length old) ≡ some new
+appended old new = grind_qf only (get_after_add old (length old) new)
+
+pub older : (old : Blocks) (new : Block) → Preserves old (old ++ [ new ])
+older old new i b found =
+    grind_qf only (get_after_add old i new, index_in_bounds old i b found, found)
+
+pub higher : (old : Blocks) (top base : ℕ) (new : Block)
+    → Above old top
+    → base < top
+    → new.addresses.start ≡ base
+    → Above (old ++ [ new ]) base
+higher old top base new above less at i b found live = go (eqb i (length old)) refl
+  where
+    go : (choice : Bool) → eqb i (length old) ≡ choice → base ≤ b.addresses.start
+    go true last =
+        let same : b ≡ new = grind_qf only (get_after_add old i new, found, last) in
+        rw (same, at) omega
+    go false earlier =
+        let previous : get_elem? old i ≡ some b =
+          grind_qf only (get_after_add old i new, found, earlier) in
+        omega only (less, above i b previous live)
+
+abbrev pub pushed : World → ℕ → History → World
+pushed w base h = record w { memory = w.memory ++ [ block base ]; history = h }
+
+pub push : (w : World) (mem : Memory) (top base : ℕ)
+    → Ready w mem
+    → Above w.memory top
+    → 0 < base
+    → base < top
+    → top < 4294967296
+    → top ≤ mem.pages * 65536
+    → (h : History) × Ready (pushed w base h) mem
+      × (perform x86_64 0 (plain (allocate_stack 1 1)) base w
+          ≡ done (pointer_into (length w.memory) base, pushed w base h))
+push w mem top base ready above nonzero below bound fits =
+    let b = block base in
+    let ptr = pointer_into (length w.memory) base in
+    let image : BlockImage b mem = record {
+      fits = grind_qf only (below, fits, ready.image.image.page_limit);
+      no_holes = refl;
+      bytes = λ _ _. tt;
+    } in
+    let fresh =
+      allocate_matches x86_64 w.memory mem b 1 ready.image.image image refl (grind_qf only nonzero)
+        grind_qf (grind_qf only (below, bound)) (clear w.memory top base above below) in
+    let alloc = allocate_stack 1 1 in
+    let next = w.memory ++ [ b ] in
+    let step : perform_memory x86_64 alloc base w.memory ≡ done (ptr, next) =
+      rw fresh.allocated refl in
+    let event = record_one w.history (access one (length w.memory) ptr true) ready.seen in
+    (event.0,
+      record {
+        image = record {
+          image = fresh.memory;
+          disjoint = stays_disjoint x86_64 alloc base w.memory next ptr step ready.image.disjoint;
+        };
+        awake = ready.awake;
+        empty = ready.empty;
+        seen = event.2;
+      },
+      rw (step, event.1) refl)
+
+-- Releasing the current slot cannot leave any live block from this
+-- invocation. Descendant blocks are already dead by induction.
+retire : (old mir : Blocks) (b : Block)
+    → Restores (old ++ [ b ]) mir
+    → Restores old (set mir (length old) (record b { live = false }))
+retire old mir b prior = record {
+  kept = keeps old mir b dead (trans (older old b) prior.kept) found;
+  original = original;
+}
+  where
+    dead : Block
+    dead = record b { live = false }
+
+    found : get_elem? mir (length old) ≡ some b
+    found = prior.kept (length old) b (appended old b)
+
+    original : (id : ℕ) (it : Block)
+        → get_elem? (set mir (length old) dead) id ≡ some it
+        → it.live ≡ true
+        → get_elem? old id ≡ some it
+    original id it lookup live =
+        let effect = get_after_set mir (length old) id b dead found in
+        let apart : eqb id (length old) ≡ false = grind_qf only (lookup, effect, live) in
+        let previous : get_elem? mir id ≡ some it = grind_qf only (effect, lookup, apart) in
+        let present = prior.original id it previous live in
+        grind_qf only (get_after_add old id b, apart, present)
+
+-- The block being popped may now be followed by arbitrarily many dead
+-- descendants. Find it at its original ID, independent of the current length.
+pub pop : (target : Target) (old : Blocks) (w : World) (mem : Memory) (base : ℕ) (b : Block)
+    → Ready w mem
+    → Restores (old ++ [ b ]) w.memory
+    → b.live ≡ true
+    → b.kind ≡ stack
+    → b.addresses ≡ range base 1
+    → (after : World) × Ready after mem
+      × Restores old after.memory
+      × (perform target 0 (plain (free_stack (pointer_into (length old) base) 1)) tt w
+          ≡ done (tt, after))
+pop target old w mem base b ready prior live kind addr =
+    let id = length old in
+    let ptr = pointer_into id base in
+    let found = prior.kept id b (appended old b) in
+    let inside : is_inside (range base 1) b.addresses ≡ true = rw addr grind_qf in
+    let location = pointer_image w.memory mem ptr 1 ready.image.image id b refl found live inside in
+    let released =
+      free_matches target w.memory mem ptr 1 ready.image location kind (rw addr refl) in
+    let event = record_one w.history (access one id ptr true) ready.seen in
+    let dead = record b { live = false } in
+    let after = record w { memory = set w.memory id dead; history = event.0 } in
+    (after, record { image = released.1; awake = ready.awake; empty = ready.empty; seen = event.2 },
+      retire old w.memory b prior, rw (released.0, event.1) refl)

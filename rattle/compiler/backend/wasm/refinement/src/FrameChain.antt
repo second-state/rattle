@@ -1,0 +1,277 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Compile-time description of a finite chain of nullary byte functions.
+-- Function IDs come from MIR. Wasm indices follow the module layout.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, ◌<◌, ◌≤◌
+from RattleBehavior.Behavior use Source
+from RattleIntegers.Integer use pos
+from RattleLanguage.Syntax use u8
+from RattleLanguage.Value use int
+from RattleMachine.Machine use halts, returned, running
+from RattleMachine.Thread use at_node
+from RattleTrees.Node use ret
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use pure
+from RattleWasm.Command use ExecutionOf, initial, memory, source
+use RattleWasm.Entry
+from RattleWasm.Execution use outcome, trap
+from RattleWasm.FrameMemory use Above, Ready
+from RattleWasm.LinearMemory use empty_image
+from RattleWasm.Machine use Image, Store, frame, run, run_after, stopped, sub32, trapped
+from RattleWasm.Memory use Memory, fits, put
+from RattleWasm.Module use Bytes, Function, command_with, defined, exit_host, finish_body, start
+use RattleWasm.NestedMir
+from RattleWasm.NestedMir use Test
+from RattleWasm.Packed use Table, lookup
+from RattleWasm.Simulation use Move, Path, completed, last, schedule, segment
+use RattleWasm.Slot
+use RattleWasm.SlotMir
+use RattleWasm.StackCall
+from RattleWasm.StackCall use Continue, Rule, Site, invoke
+use RattleWasm.StackFrame
+from RattleWasm.StackFrame use read_tag
+from RattleWasm.Status use close, outer
+from RattleWasm.Unary use store
+from native.Bool use leb, ltb
+from native.List use get_elem?, length
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none-ne-some, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Byte : Type 0
+Byte = (n : ℕ) × (n < 256)
+
+pub data Chain : Type 0 where
+  leaf : (id : ℕ) (first value : Byte) → Chain
+  caller : (id : ℕ) (tag target : Byte) (callee_name : Bytes) (child : Chain) → Chain
+
+abbrev pub item : Chain → ℕ
+item (leaf id _ _) = id
+item (caller id _ _ _ _) = id
+
+abbrev initial_byte : Chain → Byte
+initial_byte (leaf _ a _) = a
+initial_byte (caller _ _ _ _ child) = initial_byte child
+
+abbrev test : (tag target first value : Byte) → Test
+test tag target first value = record {
+  tag = tag.0;
+  target = target.0;
+  first = first.0;
+  value = value.0;
+  byte = tag.1;
+  compared = target.1;
+  initial = first.1;
+  written = value.1;
+}
+
+abbrev pub result : Chain → Byte
+result (leaf _ _ b) = b
+result (caller _ tag target _ child) =
+    let t = test tag target (initial_byte child) (result child) in
+    (NestedMir.status t, NestedMir.bound t)
+
+abbrev pub space : Chain → ℕ
+space (leaf _ _ _) = 16
+space (caller _ _ _ _ child) = 16 + space child
+
+abbrev pub cost : Chain → ℕ
+cost (leaf _ _ _) = 26
+cost (caller _ _ _ _ child) = 15 + cost child + 18
+
+abbrev pub guards : Chain → ℕ
+guards (leaf _ _ _) = 8
+guards (caller _ _ _ _ child) = 15 + guards child
+
+abbrev labels : Chain → List Bytes
+labels (leaf _ _ _) = []
+labels (caller _ _ _ name child) = name ∷ labels child
+
+abbrev pub root : Chain → ℕ
+root chain = 3 + length (labels chain)
+
+abbrev function : Chain → ℕ → Function
+function (leaf _ a b) _ = defined 0 2 true (Slot.body a.0 b.0)
+function (caller _ tag target _ child) next =
+    defined 0 5 true (StackCall.body (test tag target (initial_byte child) (result child)) next)
+
+abbrev helpers : Chain → ℕ → Image
+helpers (leaf _ _ _) _ = [ defined 0 0 false start ]
+helpers (caller _ _ _ _ child) next = function child (suc next) ∷ helpers child (suc next)
+
+abbrev pub image : Chain → Image
+image chain = exit_host ∷ function chain 3 ∷ defined 1 3 false finish_body ∷ helpers chain 3
+
+abbrev pub binary : Bytes → ℕ → Chain → Bytes
+binary crate top chain = command_with crate (labels chain) top (image chain)
+
+abbrev pub Matches : Table → Chain → Type 0
+Matches entries (leaf id a b) = lookup entries id ≡ some (SlotMir.entry a.0 b.0)
+Matches entries (caller id tag target _ child) =
+    (lookup entries id
+      ≡ some (NestedMir.entry (test tag target (initial_byte child) (result child)) (item child)))
+    × Matches entries child
+
+abbrev pub Linked : Image → Chain → ℕ → ℕ → Type 0
+Linked code (leaf id a b) index next = get_elem? code index ≡ some (function (leaf id a b) next)
+Linked code (caller id tag target name child) index next =
+    (get_elem? code index ≡ some (function (caller id tag target name child) next))
+    × Linked code child next (suc next)
+
+pub refine : (entries : Table) (main size : ℕ) (code : Image) (chain : Chain) (index next : ℕ)
+    → Matches entries chain
+    → Linked code chain index next
+    → Rule
+        (source entries main size).program
+        code
+        (item chain)
+        index
+        (space chain)
+        (cost chain)
+        (result chain).0
+refine entries main size code (leaf id a b) index next mir wasm =
+    StackCall.leaf entries main size code id index a.0 b.0 a.1 b.1 mir wasm
+refine entries main size code (caller id tag target name child) index next mir wasm =
+    let t = test tag target (initial_byte child) (result child) in
+    StackCall.caller entries main size code id index (item child) next (space child) (cost child) t
+      mir.0 wasm.0 (refine entries main size code child next (suc next) mir.1 wasm.1)
+
+-- Derive the entire Wasm lookup chain, including the position of
+-- _start. Only the MIR lookups and whole-file equality remain external.
+abbrev Suffix : Image → ℕ → Image → Type 0
+Suffix code first tail = (j : ℕ) → get_elem? code (first + j) ≡ get_elem? tail j
+
+links : (code : Image) (chain : Chain) (index next : ℕ)
+    → get_elem? code index ≡ some (function chain next)
+    → Suffix code next (helpers chain next)
+    → Linked code chain index next
+      × (get_elem? code (next + length (labels chain)) ≡ some (defined 0 0 false start))
+links code (leaf id a b) index next head tail = (head, tail 0)
+links code (caller id tag target name child) index next head tail =
+    let same : next ≡ next + 0 = omega in
+    let at : get_elem? code next ≡ some (function child (suc next)) =
+      ap (get_elem? code) same ∙ tail 0 in
+    let later : Suffix code (suc next) (helpers child (suc next)) =
+      λ j. ap (get_elem? code) (shift j) ∙ tail (suc j) in
+    let rest = links code child next (suc next) at later in
+    ((head, rest.0), ap (get_elem? code) (sym (shift (length (labels child)))) ∙ rest.1)
+  where
+    shift : (j : ℕ) → suc next + j ≡ next + suc j
+    shift j = omega
+
+pub layout : (chain : Chain)
+    → Linked (image chain) chain 1 3
+      × (get_elem? (image chain) (root chain) ≡ some (defined 0 0 false start))
+layout chain =
+    links (image chain) chain 1 3 refl
+      λ j. let same : 3 + j ≡ suc (suc (suc j)) = omega in rw same refl
+
+abbrev site : Site
+site = record { k = pure; ks = []; f = outer; back = [] }
+
+minimum : (chain : Chain) → 16 ≤ space chain
+minimum (leaf _ _ _) = omega
+minimum (caller _ _ _ _ _) = omega
+
+pub record Certificate (file crate : Bytes) (src : Source) (size : ℕ) (chain : Chain) : Type 1 where
+  pub emitted : file ≡ binary crate (1024 + size) chain
+  pub refines : ExecutionOf src size (image chain) (root chain) (cost chain + 23)
+  pub status : refines.code ≡ (result chain).0
+
+pub prove : (chain : Chain) (size : ℕ)
+    → space chain ≤ size
+    → 1024 + size < 4294967296
+    → (file crate : Bytes) (entries : Table) → Matches entries chain
+    → file ≡ binary crate (1024 + size) chain
+    → Certificate file crate (source entries (item chain) size) size chain
+prove chain size room limit file crate entries mir encoded =
+    let main = item chain in
+    let p = (source entries main size).program in
+    let code = image chain in
+    let top = 1024 + size in
+    let mem = memory top in
+    let ready : Ready Entry.world mem = record {
+      image = empty_image mem omega;
+      awake = refl;
+      empty = refl;
+      seen = λ i small. absurd omega;
+    } in
+    let above : Above Entry.world.memory top = λ i b found _. absurd (none-ne-some b found) in
+    let linked = layout chain in
+    let call =
+      refine entries main size code chain 1 3 mir linked.0 site Entry.world mem top ready above
+        omega limit omega in
+    let n = (result chain).0 in
+    let bound = (result chain).1 in
+    let enough : 16 ≤ size = omega only (room, minimum chain) in
+    let ends = close code top call.result refl refl omega limit n in
+    let tail : Continue p code site n top [] call.result 0 = λ w state _.
+      let v = int u8 (pos n) in
+      let halted : Move p (running [ at_node (ret v) [] ] w) (last n) =
+        rw (← state.empty) (schedule state.awake (halts (at_node (ret v) []) (returned v) refl)) in
+      rw (root-node (ret v))
+        (segment {after = last n} state.image halted 22 (completed bound ends.0)) in
+    let launched : initial code (root chain) size ≡ invoke site 1 top mem = rw linked.1 refl in
+    let path : Path p code (Entry.initial main) (initial code (root chain) size) =
+      rw launched (call.path 0 tail) in
+    let reached = ap (run code (cost chain)) launched ∙ call.runs in
+    let proof =
+      StackFrame.execution size enough limit entries main code (root chain) call.result (cost chain)
+        n bound refl refl path reached in
+    record { emitted = encoded; refines = proof.0; status = proof.1 }
+
+-- A guard that fires early stays trapped for the remaining fuel.
+stays : (code : Image) (delay : ℕ) (s : Store)
+    → outcome (run code delay (stopped s trapped)) ≡ some trap
+stays _ zero _ = refl
+stays code (suc n) s = stays code n s
+
+refused : (code : Image) (chain : Chain) (index next : ℕ)
+    → Linked code chain index next
+    → (s : Site) (mem : Memory) (top : ℕ) → 1024 ≤ top
+    → top < 1024 + space chain
+    → top < 4294967296
+    → top ≤ mem.pages * 65536
+    → mem.pages ≤ 65536
+    → outcome (run code (guards chain) (invoke s index top mem)) ≡ some trap
+refused code (leaf id a b) index next linked s mem top low lacks limit pages bounded =
+    let fails : ltb (sub32 top 1024) 16 ≡ true = grind_qf only (low, lacks, limit) in
+    let args : leb 0 (length s.f.stack) ≡ true = grind_qf in rw (linked, args, fails) refl
+refused code (caller id tag target name child) index next linked s mem top low lacks limit pages
+      bounded =
+    let args : leb 0 (length s.f.stack) ≡ true = grind_qf in
+    let begin = invoke s index top mem in
+    SlotMir.split (ltb (sub32 top 1024) 16)
+      (λ fails.
+        let more = 7 + guards child in
+        let equal : 15 + guards child ≡ 8 + more = omega in
+        rw (equal, run_after code 8 more begin, linked.0, args, fails)
+          (stays code more (store top 1024 [] mem)))
+      λ passes.
+        let base = sub32 top 16 in
+        let valid : ltb tag.0 4294967296 ≡ true = grind_qf only tag.1 in
+        let single : fits mem (base + 0) 1 ≡ true =
+          grind_qf only (low, limit, pages, bounded, passes) in
+        let same : base + 0 ≡ base = omega in
+        let site = record s {
+          f = frame (read_tag target.0) [ base, 0, 0, 0, 0 ] true;
+          back = s.f ∷ s.back;
+        } in
+        let left : 1024 ≤ base = grind_qf only (low, limit, passes) in
+        let small : base < 1024 + space child = grind_qf only (low, limit, lacks) in
+        let below : base < top = omega only (low, limit) in
+        rw (run_after code 15 (guards child) begin, linked.0, args, passes, valid, single, same)
+          (refused code child next (suc next) linked.1 site (put mem base tag.0) base left small
+            (omega only (below, limit)) (omega only (below, pages)) bounded)
+
+pub short : (chain : Chain) (size : ℕ)
+    → size < space chain
+    → 1024 + size < 4294967296
+    → outcome (run (image chain) (guards chain) (initial (image chain) (root chain) size))
+      ≡ some trap
+short chain size lacks limit =
+    let top = 1024 + size in
+    let linked = layout chain in
+    rw linked.1
+      (refused (image chain) chain 1 3 linked.0 site (memory top) top omega omega limit omega omega)

@@ -77,9 +77,9 @@ abbrev after_call : Top → Caller
 after_call (op (inr _) k) = k
 after_call _ = λ _. node fault
 
-mod _ (t : Test) (id base : ℕ) where
+mod _ (t : Test) (id base owner : ℕ) where
   abbrev tag : Pointer
-  tag = pointer_into 0 base
+  tag = pointer_into owner base
 
   abbrev pub body : Computation
   body = run_function (context (source [] 0 0).program []) (entry t id) []

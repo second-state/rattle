@@ -821,11 +821,152 @@ def check_nested(theory):
             exercise_nested(theory, folder / f"guard-{size}", size, 134, 1, 255, 255)
 
 
+def chain_source(names, callers, first, value):
+    functions = [f"""fn {names[-1]}() -> u8 {{
+    let mut slot = {first}u8;
+    let ptr = &mut slot;
+    *ptr = {value};
+    *ptr
+}}
+"""]
+    for i in reversed(range(len(callers))):
+        tag, target = callers[i]
+        functions.append(f"""fn {names[i]}() -> u8 {{
+    let mut tag = {tag}u8;
+    let t = &mut tag;
+    let value = {names[i + 1]}();
+    let result = *t;
+    if value == {target} {{ result }} else {{ 0 }}
+}}
+""")
+    return "\n".join(functions)
+
+
+def chain_claim(module, table, names, callers, first, value, stack, expected):
+    # Discovery order proposes the chain. Matches checks each decoded
+    # function and call target, and the encoder checks every Wasm index.
+    ids = list(table)
+    chain = f"leaf {ids[-1]} ({first}, omega) ({value}, omega)"
+    for i in reversed(range(len(callers))):
+        tag, target = callers[i]
+        label = reference.literal(f"{module.stem}::{names[i + 1]}".encode())
+        chain = f"caller {ids[i]} ({tag}, omega) ({target}, omega) {label} (\n    {chain})"
+    mir = "(refl, " * len(callers) + "refl" + ")" * len(callers)
+    trap = stack < 16 * len(names)
+    if trap:
+        steps = 15 * (stack // 16) + 8
+        end = "trap"
+    else:
+        steps = 26 + 33 * len(callers) + (23 if expected == 0 else 20)
+        end = f"(Status.expected {1024 + stack} {expected})"
+    text = reference.IMPORTS + """from RattleWasm.Command use initial
+from RattleWasm.Execution use outcome, trap
+from RattleWasm.FrameChain use
+    Certificate, Chain, Matches, binary, caller, guards, image, leaf, prove, root, short
+from RattleWasm.Machine use run
+from RattleWasm.Module use Bytes
+use RattleWasm.Status
+from RattleWasmReference use same_source, source
+from std.List use [], ◌∷◌
+from std.Option use none, some
+from std.Path use refl, subst, ◌≡◌
+""" + reference.alignment(table) + f"""
+abbrev file : Bytes
+file = {reference.literal(module.read_bytes())}
+
+abbrev crate : Bytes
+crate = {reference.literal(module.stem.encode())}
+
+abbrev chain : Chain
+chain = {chain}
+
+mir_chain : Matches entries chain
+mir_chain = {mir}
+
+encoded : file ≡ binary crate {1024 + stack} chain
+encoded = refl
+
+before_exit : outcome (run (image chain) {steps - 1} (initial (image chain) (root chain) {stack})) ≡ none
+before_exit = refl
+
+exact_exit : outcome (run (image chain) {steps} (initial (image chain) (root chain) {stack})) ≡ some {end}
+exact_exit = refl
+"""
+    if trap:
+        return text + f"""
+guard_trap : outcome (run (image chain) (guards chain) (initial (image chain) (root chain) {stack}))
+    ≡ some trap
+guard_trap = short chain {stack} omega omega
+"""
+    return text + f"""
+certificate : Certificate file crate (source entries {ids[0]} {stack}) {stack} chain
+certificate =
+    subst (λ src. Certificate file crate src {stack} chain) (same_source entries {ids[0]} {stack} aligned)
+      (prove chain {stack} omega omega file crate entries mir_chain encoded)
+
+sample : certificate.refines.code ≡ {expected}
+sample = certificate.status
+"""
+
+
+def exercise_frames(theory, folder, stack, callers, first, value):
+    folder.mkdir()
+    names = ["main"] + [f"level{i + 1}" for i in range(len(callers))]
+    text = chain_source(names, callers, first, value)
+    module, table = build(folder, text, stack, name="frames", functions=len(names))
+    check_ordinary(module, stack)
+    expected = value
+    for tag, target in reversed(callers):
+        expected = tag if expected == target else 0
+    trap = stack < 16 * len(names)
+    proof = chain_claim(module, table, names, callers, first, value, stack, expected)
+    (theory / "Lib.antt").write_text(proof)
+    report = check(theory, reference.REFERENCE | {
+        "WasmCertificate", "RattleWasm.FrameChain", "RattleWasm.StackCall",
+        "RattleWasm.FrameMemory", "RattleWasm.NestedMir", "RattleWasm.Slot",
+    }, declared=True)
+    required = {"aligned", "mir_chain", "encoded", "before_exit", "exact_exit"}
+    required.update({"guard_trap"} if trap else {"certificate", "sample"})
+    missing = required - set(report["declared"]["WasmCertificate"])
+    if missing:
+        raise SystemExit(f"missing frame chain proofs: {sorted(missing)}")
+    check_modes(module, 134 if trap else expected, trap=trap)
+    print(f"AnTT and WasmEdge agree on {len(names)} frames, stack {stack}, "
+          f"outcome {'trap' if trap else expected}.")
+    return module, table, names
+
+
+def check_frame_chains(theory):
+    with tempfile.TemporaryDirectory() as work:
+        folder = Path(work)
+        exercise_frames(theory, folder / "minimum", 48, [(42, 43), (43, 99)], 7, 99)
+        callers = [(134, 43), (43, 100), (100, 99)]
+        for size in (64, 48, 32):
+            exercise_frames(theory, folder / f"guard-{size}", size, callers, 7, 99)
+        # A miss is an ordinary zero result. The next caller can match
+        # zero and pass its own tag back through the remaining frames.
+        deep = [(i, i + 1) for i in range(1, 6)] + [(6, 0), (7, 254)]
+        exercise_frames(theory, folder / "deep", 128, deep, 0, 255)
+        # A miss in the middle propagates zero. Its own tag is still
+        # loaded and checked, even though changing it leaves the exit alone.
+        miss = [(42, 43), (43, 101), (100, 99)]
+        module, table, names = exercise_frames(theory, folder / "miss", 65536, miss, 7, 99)
+        changed = [(42, 43), (44, 101), (100, 99)]
+        other, replacement, _ = exercise_frames(theory, folder / "changed", 65536, changed, 7, 99)
+        proof = theory / "Lib.antt"
+        proof.write_text(chain_claim(module, replacement, names, miss, 7, 99, 65536, 0))
+        reference.expect_failure(theory, "mir_chain", "certificate", "sample")
+        proof.write_text(chain_claim(other, table, names, miss, 7, 99, 65536, 0))
+        reference.expect_failure(theory, "encoded", "certificate", "sample")
+        print("AnTT rejected both mismatches of an intermediate frame despite the same exit.")
+
+
 def main(theory):
     check_accesses(theory)
     check_slot(theory)
     check_pair(theory)
     check_nested(theory)
+    check_frame_chains(theory)
     check_chains(theory)
     for case in [(7, 32, 42), (0, 32, 0), (24, 65536, 0), (7, 0, 134), (7, 16, 134)]:
         with tempfile.TemporaryDirectory() as work:

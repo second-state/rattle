@@ -1,0 +1,427 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A direct call may use the stack below its incoming top. Its proof
+-- works with arbitrary caller continuations and any number of older blocks.
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌*◌, ◌<◌, ◌≤◌
+from RattleDenotation.Operations use on_memory, plain
+from RattleDenotation.Program use Program
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use range
+from RattleLanguage.MemoryOp use free_stack
+from RattleLanguage.Syntax use u8
+from RattleLanguage.Value use Value, int
+from RattleMachine.Machine use State, moves, performs, running
+from RattleMachine.Thread use Caller, Computation, returns
+from RattleMachine.World use World
+from RattleMemory.Memory use Block, Memory as Blocks, pointer_into, stack
+from RattleTrees.Node use op, ret
+from RattleTrees.Tree use root
+from RattleWasm.ByteAccess use access, one, prepend_access, read, resumed, write
+from RattleWasm.Call use calling
+from RattleWasm.Command use source
+from RattleWasm.FrameMemory use
+    Above, Ready, Restores, appended, higher, pop, preserved_pointer, push, pushed, record_one,
+    replace_last, unchanged
+from RattleWasm.LinearMemory use MemoryStateImage, pointer_image, reload, updated_block
+from RattleWasm.Machine use Frame, Image, State as Wasm, active, frame, run, run_after, step, sub32
+from RattleWasm.Memory use Memory, byte, fits, put
+from RattleWasm.Mir use entry_call
+from RattleWasm.Module use Code, allocate, call, defined
+use RattleWasm.NestedMir
+from RattleWasm.NestedMir use Test, status
+from RattleWasm.Packed use Table, lookup
+from RattleWasm.Simulation use Move, Path, compose, schedule, segment
+use RattleWasm.Slot
+use RattleWasm.SlotMir
+from RattleWasm.SlotMir use Valid, bytes, received
+from RattleWasm.StackFrame use block, decide, enter_frame, read_tag
+from RattleWasm.Unary use store
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl
+from std.Option use some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+pub record Site : Type 0 where
+  pub k : Caller
+  pub ks : List Caller
+  pub f : Frame
+  pub back : List Frame
+
+abbrev pub begin : Site → ℕ → World → State
+begin s id w = running [ calling (entry_call id) s.k s.ks ] w
+
+abbrev pub invoke : Site → ℕ → ℕ → Memory → Wasm
+invoke s index top mem =
+    active (store top 1024 [] mem) (record s.f { code = call index ∷ s.f.code }) s.back
+
+abbrev value : ℕ → Value
+value n = int u8 (pos n)
+
+abbrev pub returned : Site → ℕ → World → State
+returned s n w = resumed (s.k (value n)) s.ks w
+
+abbrev pub delivered : Site → ℕ → ℕ → Memory → Wasm
+delivered s n top mem = active (store top 1024 [] mem) (record s.f { stack = n ∷ s.f.stack }) s.back
+
+abbrev pub Unchanged : ℕ → Memory → Memory → Type 0
+Unchanged top mem after = (q : ℕ) → top ≤ q → byte after q ≡ byte mem q
+
+-- A caller may prepare the next instruction after its callee returns.
+-- This finite delay belongs to the last synchronized segment of the call.
+abbrev pub Continue : Program → Image → Site → ℕ → ℕ → Blocks → Memory → ℕ → Type 0
+Continue p code s n top old mem delay =
+    (after : World)
+    → Ready after mem
+    → Restores old after.memory
+    → Path p code (returned s n after) (run code delay (delivered s n top mem))
+
+pub record Summary (p : Program) (code : Image) (s : Site) (id index top cost n : ℕ) (w : World)
+    (mem : Memory) : Type 0 where
+  pub result : Memory
+  pub pages : result.pages ≡ mem.pages
+  pub protects : Unchanged top mem result
+  pub runs : run code cost (invoke s index top mem) ≡ delivered s n top result
+  pub path : (delay : ℕ)
+      → Continue p code s n top w.memory result delay
+      → Path p code (begin s id w) (invoke s index top mem)
+
+abbrev pub Rule : Program → Image → (id index space cost n : ℕ) → Type 0
+Rule p code id index space cost n =
+    (s : Site) (w : World) (mem : Memory) (top : ℕ)
+    → Ready w mem
+    → Above w.memory top
+    → 1024 + space ≤ top
+    → top < 4294967296
+    → top ≤ mem.pages * 65536
+    → Summary p code s id index top cost n w mem
+
+-- Return to the suspended caller after releasing exactly the current
+-- block. Its identity is determined by the table length at call time.
+leave :
+    (p : Program) (code : Image) (s : Site) (old : Blocks) (top n : ℕ) (w : World) (mem : Memory)
+    (b : Block) (tree : Computation) (finish : Unit {0} → Computation) (f : Frame) (ticks delay : ℕ)
+    → let base = sub32 top 16 in
+      let ptr = pointer_into (length old) base in
+      let low = active (store base 1024 [] mem) f (s.f ∷ s.back) in
+      Ready w mem
+      → Restores (old ++ [ b ]) w.memory
+      → b.live ≡ true
+      → b.kind ≡ stack
+      → b.addresses ≡ range base 1
+      → root tree ≡ op (inl (on_memory (free_stack ptr 1))) finish
+      → root (finish tt) ≡ ret (value n)
+      → run code (suc ticks) low ≡ delivered s n top mem
+      → Continue p code s n top old mem delay
+      → Path p code (resumed tree (s.k ∷ s.ks) w) low
+leave p code s old top n w mem b tree finish f ticks delay ready prior live kind addr asks ends runs
+      tail =
+    let base = sub32 top 16 in
+    let ptr = pointer_into (length old) base in
+    let low = active (store base 1024 [] mem) f (s.f ∷ s.back) in
+    let freed = pop p.declarations.target old w mem base b ready prior live kind addr in
+    let first : Move p (resumed tree (s.k ∷ s.ks) w) (resumed (finish tt) (s.k ∷ s.ks) freed.0) =
+      rw asks (
+        schedule ready.awake
+          (performs (plain (free_stack ptr 1)) finish (s.k ∷ s.ks) tt tt freed.0 freed.3)) in
+    let second : Move p (resumed (finish tt) (s.k ∷ s.ks) freed.0) (returned s n freed.0) =
+      rw ends (schedule freed.1.awake (moves (returns (value n) s.k s.ks))) in
+    let reached = run_after code ticks delay (step code low) ∙ ap (run code delay) runs in
+    segment {after = returned s n freed.0} ready.image (compose first second) (ticks + delay)
+      (rw reached (tail freed.0 freed.1 freed.2))
+
+higher_byte : (mem : Memory) (base x q : ℕ) → base < q → byte (put mem base x) q ≡ byte mem q
+higher_byte mem base x q less = let apart : eqb base q ≡ false = grind_qf in rw apart refl
+
+written_byte : (mem : Memory) (base x : ℕ) → x < 256 → byte (put mem base x) base ≡ x
+written_byte mem base x small = let same : eqb base base ≡ true = grind_qf in rw same omega
+
+mod _ (top : ℕ) (room : 1040 ≤ top) (limit : top < 4294967296) where
+  abbrev base : ℕ
+  base = sub32 top 16
+
+  below : base < top
+  below = omega only (room, limit)
+
+  positive : 0 < base
+  positive = omega only (room, limit)
+
+  valid : Valid base
+  valid = (grind_qf only (room, limit), grind_qf only (room, limit))
+
+  guard : ltb (sub32 top 1024) 16 ≡ false
+  guard = grind_qf only (room, limit)
+
+  restored : (base + 16) % 4294967296 ≡ top
+  restored = omega only (room, limit)
+
+  in_bounds :
+      (mem : Memory) → top ≤ mem.pages * 65536 → mem.pages ≤ 65536 → fits mem (base + 0) 1 ≡ true
+  in_bounds mem pages bounded = grind_qf only (below, bounded, pages)
+
+  end_slot : (code : Image) (s : Site) (mem : Memory) (b : ℕ)
+      → byte mem base ≡ b
+      → run code 6 (
+          active
+            (store base 1024 [] mem)
+            (record (frame Slot.leave [ base, 0 ] true) { stack = [ byte mem base ] })
+            (s.f ∷ s.back))
+        ≡ delivered s b top mem
+  end_slot code s mem b back = rw (back, restored) refl
+
+-- Leaf function. Reuse the standalone slot proof with the next free
+-- block ID and arbitrary callers on both machines.
+pub leaf : (entries : Table) (main size : ℕ) (code : Image) (id index a b : ℕ)
+    → a < 256
+    → b < 256
+    → lookup entries id ≡ some (SlotMir.entry a b)
+    → get_elem? code index ≡ some (defined 0 2 true (Slot.body a b))
+    → Rule (source entries main size).program code id index 16 26 b
+leaf entries main size code id index a b ha hb found linked s w mem top ready above room limit
+      pages =
+    let p = (source entries main size).program in
+    let base = sub32 top 16 in
+    let at = length w.memory in
+    let ptr = pointer_into at base in
+    let v = valid top room limit in
+    let born =
+      push w mem top base ready above (positive top room limit) (below top room limit) limit
+        pages in
+    let opened = pushed w base born.0 in
+    let initial = SlotMir.initialize a b base at in
+    let enter =
+      enter_frame p id s.k s.ks (SlotMir.body a b base at) initial w opened base ptr ready.awake
+        (SlotMir.enters a b base at entries id size found) (SlotMir.allocates a b base at) born.2 in
+    let first = record_one opened.history (access one at ptr true) born.1.seen in
+    let second = record_one first.0 (access one at ptr true) first.2 in
+    let third = record_one second.0 (access one at ptr false) second.2 in
+    let after = Slot.written a b base at opened third.0 in
+    let b1 = updated_block (block base) base 1 (bytes a) in
+    let b2 = updated_block b1 base 1 (bytes b) in
+    let fresh = appended w.memory (block base) in
+    let written : after.memory ≡ w.memory ++ [ b2 ] =
+      ap (λ mir. set mir at b2) (replace_last w.memory (block base) b1)
+      ∙ replace_last w.memory b1 b2 in
+    let kept : Restores (w.memory ++ [ b2 ]) after.memory =
+      rw written (unchanged (w.memory ++ [ b2 ])) in
+    let enough : leb 0 (length s.f.stack) ≡ true = grind_qf in
+    let ca : ltb a 4294967296 ≡ true = grind_qf only ha in
+    let cb : ltb b 4294967296 ≡ true = grind_qf only hb in
+    let single = in_bounds top room limit mem pages ready.image.image.page_limit in
+    let here : base + 0 ≡ base = omega in
+    let last : fits mem base 1 ≡ true = rw here at single in
+    let result = put (put mem base a) base b in
+    let back = written_byte (put mem base a) base b hb in
+    record {
+      result = result;
+      pages = refl;
+      protects = λ q high.
+          let lower : base < q = omega only (high, below top room limit) in
+          higher_byte (put mem base a) base b q lower ∙ higher_byte mem base a q lower;
+      runs =
+          rw (linked, enough, guard top room limit, ca, single, here, cb, single, here, last, back,
+              restored top room limit)
+            refl;
+      path = λ delay tail.
+          segment {after = resumed (initial ptr) (s.k ∷ s.ks) opened} ready.image enter 13 (
+            rw (SlotMir.writes a b base at v ha, linked, enough, guard top room limit, ca)
+              (Slot.accesses a b base at ha hb v p code opened mem (s.k ∷ s.ks) (s.f ∷ s.back)
+                born.1.image fresh ready.awake first.0 second.0 third.0 first.1 second.1 third.1
+                λ image.
+                  let now : Ready after result = record {
+                    image = image;
+                    awake = ready.awake;
+                    empty = ready.empty;
+                    seen = third.2;
+                  } in
+                  leave p code s w.memory top b after result b2
+                    (SlotMir.release a b base at (received b)) (SlotMir.finish a b base at)
+                    (record (frame Slot.leave [ base, 0 ] true) { stack = [ byte result base ] }) 5
+                    delay now kept refl refl refl (SlotMir.frees a b base at v ha hb)
+                    (SlotMir.returns a b base at v ha hb)
+                    (end_slot top room limit code s result b back) tail));
+    }
+
+abbrev pub body : Test → ℕ → Code
+body t child = allocate 0 (Slot.write_to t.tag (call child ∷ read_tag t.target))
+
+abbrev saved : Site → Caller → ℕ → ℕ → Site
+saved s k base target = record {
+  k = k;
+  ks = s.k ∷ s.ks;
+  f = frame (read_tag target) [ base, 0, 0, 0, 0 ] true;
+  back = s.f ∷ s.back;
+}
+
+abbrev loaded : (t : Test) (base : ℕ) (mem : Memory) → Frame
+loaded t base mem = record (frame (decide t.target) [ base, t.value, 0, 0, 0 ] true) {
+  stack = [ byte mem base ];
+}
+
+abbrev tagged : (t : Test) (base : ℕ) → Block
+tagged t base = updated_block (block base) base 1 (bytes t.tag)
+
+mod _ (top : ℕ) (room : 1040 ≤ top) (limit : top < 4294967296) (t : Test) (code : Image)
+    (s : Site) where
+  abbrev address : ℕ
+  address = sub32 top 16
+
+  end_tag : (mem : Memory)
+      → byte mem address ≡ t.tag
+      → run code 15 (active (store address 1024 [] mem) (loaded t address mem) (s.f ∷ s.back))
+        ≡ delivered s (status t) top mem
+  end_tag mem back = branch (eqb t.value t.target) refl
+    where
+      ok : ltb t.target 4294967296 ≡ true
+      ok = grind_qf only t.compared
+
+      branch : (b : Bool)
+          → eqb t.value t.target ≡ b
+          → run code 15 (active (store address 1024 [] mem) (loaded t address mem) (s.f ∷ s.back))
+            ≡ delivered s (status t) top mem
+      branch true hit = rw (back, ok, hit, restored top room limit) refl
+      branch false miss = rw (back, ok, miss, restored top room limit) refl
+
+  -- A child may leave any number of dead blocks. Use its preservation
+  -- guarantee at the caller's original ID to justify this particular load.
+  reload_tag : (p : Program) (old : Blocks) (child : ℕ) (before mem : Memory) (delay : ℕ)
+      → MemoryStateImage (old ++ [ tagged t address ]) before
+      → byte mem address ≡ t.tag
+      → Continue p code s (status t) top old mem delay
+      → Continue p code
+          (saved s (NestedMir.resume t child address (length old)) address t.target)
+          t.value address
+          (old ++ [ tagged t address ])
+          mem 2
+  reload_tag p old child before mem delay prior_image back tail w ready kept =
+      let at = length old in
+      let ptr = pointer_into at address in
+      let b = tagged t address in
+      let original =
+        pointer_image (old ++ [ b ]) before ptr 1 prior_image.image at b refl (appended old b) refl
+          grind_qf in
+      let location =
+        preserved_pointer (old ++ [ b ]) w.memory before mem ptr 1 original kept.kept ready.image in
+      let event = record_one w.history (access one at ptr false) ready.seen in
+      let next = record w { history = event.0 } in
+      let k = NestedMir.decide t child address at in
+      let f = frame (decide t.target) [ address, t.value, 0, 0, 0 ] true in
+      let load =
+        read one p code w (store address 1024 [] mem) ptr 1 address 0 ready.image location
+          ready.awake grind_qf omega (s.k ∷ s.ks) f (s.f ∷ s.back) k event.0 event.1 in
+      let req = NestedMir.requests t child address at (valid top room limit) in
+      let done = NestedMir.frees t child address at (valid top room limit) in
+      rw req.2 (
+        prepend_access load.1 0 λ consistent.
+          let after : Ready next mem = record {
+            image = consistent;
+            awake = ready.awake;
+            empty = ready.empty;
+            seen = event.2;
+          } in
+          rw (reload address 1 (bytes t.tag) (block address).contents) (
+            leave p code s old top (status t) next mem b (k (received t.tag))
+              (NestedMir.finish t child address at) (loaded t address mem) 14 delay after kept refl
+              refl refl done.0 done.1 (end_tag mem back) tail))
+
+  -- The caller spends 15 steps through its first store, then 3
+  -- instructions preparing and loading its tag and 15 to return.
+  around : (index child cost : ℕ) (mem result : Memory) (k : Caller)
+      → get_elem? code index ≡ some (defined 0 5 true (body t child))
+      → fits mem (address + 0) 1 ≡ true
+      → result.pages ≡ mem.pages
+      → byte result address ≡ t.tag
+      → let site = saved s k address t.target in
+        run code cost (invoke site child address (put mem address t.tag))
+          ≡ delivered site t.value address result
+        → run code (15 + cost + 18) (invoke s index top mem) ≡ delivered s (status t) top result
+  around index child cost mem result k linked single pages back inner =
+      let site = saved s k address t.target in
+      let start = invoke s index top mem in
+      let enough : leb 0 (length s.f.stack) ≡ true = grind_qf in
+      let ok : ltb t.tag 4294967296 ≡ true = grind_qf only t.byte in
+      let here : address + 0 ≡ address = omega in
+      let first : run code 15 start ≡ invoke site child address (put mem address t.tag) =
+        rw (linked, enough, guard top room limit, ok, single, here) refl in
+      let last : fits result (address + 0) 1 ≡ true = rw pages single in
+      let prefix = run_after code 15 cost start ∙ ap (run code cost) first ∙ inner in
+      run_after code (15 + cost) 18 start
+      ∙ ap (run code 18) prefix
+      ∙ rw (last, here) (end_tag result back)
+
+-- One induction step. The result of the child is a parameter of the
+-- caller's MIR semantics. The child's rule proves that exact result.
+pub caller :
+    (entries : Table) (main size : ℕ) (code : Image) (id index child target space cost : ℕ)
+    (t : Test)
+    → lookup entries id ≡ some (NestedMir.entry t child)
+    → get_elem? code index ≡ some (defined 0 5 true (body t target))
+    → let p = (source entries main size).program in
+      Rule p code child target space cost t.value
+      → Rule p code id index (16 + space) (15 + cost + 18) (status t)
+caller entries main size code id index child target space cost t found linked inner s w mem top
+      ready above room limit pages =
+    let p = (source entries main size).program in
+    let enough : 1040 ≤ top = omega only room in
+    let base = sub32 top 16 in
+    let low = below top enough limit in
+    let at = length w.memory in
+    let ptr = pointer_into at base in
+    let v = valid top enough limit in
+    let born = push w mem top base ready above (positive top enough limit) low limit pages in
+    let opened = pushed w base born.0 in
+    let initial = NestedMir.initialize t child base at in
+    let enter =
+      enter_frame p id s.k s.ks (NestedMir.body t child base at) initial w opened base ptr
+        ready.awake (NestedMir.enters t child base at entries id size found)
+        (NestedMir.allocates t child base at) born.2 in
+    let requests = NestedMir.requests t child base at v in
+    let k = NestedMir.resume t child base at in
+    let site = saved s k base t.target in
+    let event = record_one opened.history (access one at ptr true) born.1.seen in
+    let location =
+      pointer_image opened.memory mem ptr 1 born.1.image.image at (block base) refl
+        (appended w.memory (block base)) refl grind_qf in
+    let byte_ok : t.tag % 256 ≡ (t.tag % 256) % 256 = omega in
+    let save =
+      write one p code opened (store base 1024 [] mem) ptr 1 base 0 born.1.image location
+        ready.awake grind_qf omega (s.k ∷ s.ks)
+        (frame (call target ∷ read_tag t.target) [ base, 0, 0, 0, 0 ] true) (s.f ∷ s.back)
+        (bytes t.tag) t.tag (NestedMir.invoke t child base at) event.0 refl byte_ok event.1 in
+    let b = tagged t base in
+    let placed = replace_last w.memory (block base) b in
+    let marked = record opened { memory = w.memory ++ [ b ]; history = event.0 } in
+    let linear = put mem base t.tag in
+    let state : Ready marked linear = record {
+      image = subst (λ mir. MemoryStateImage mir linear) placed save.memory;
+      awake = ready.awake;
+      empty = ready.empty;
+      seen = event.2;
+    } in
+    let rest =
+      inner site marked linear base state (higher w.memory top base b above low refl)
+        (omega only (room, limit)) (omega only (low, limit)) (omega only (low, pages)) in
+    let back = rest.protects base omega ∙ written_byte mem base t.tag t.byte in
+    let args : leb 0 (length s.f.stack) ≡ true = grind_qf in
+    let tag_ok : ltb t.tag 4294967296 ≡ true = grind_qf only t.byte in
+    record {
+      result = rest.result;
+      pages = rest.pages;
+      protects = λ q high.
+          rest.protects q (omega only (low, high))
+          ∙ higher_byte mem base t.tag q (omega only (low, high));
+      runs =
+          around top enough limit t code s index target cost mem rest.result k linked
+            (in_bounds top enough limit mem pages ready.image.image.page_limit) rest.pages back
+            rest.runs;
+      path = λ delay tail.
+          segment {after = resumed (initial ptr) (s.k ∷ s.ks) opened} ready.image enter 13 (
+            rw (requests.0, linked, args, guard top enough limit, tag_ok)
+              (prepend_access save 0 λ _.
+                rw (requests.1, placed)
+                  (rest.path 2 (
+                    reload_tag top enough limit t code s p w.memory child linear rest.result delay
+                      state.image back tail))));
+    }

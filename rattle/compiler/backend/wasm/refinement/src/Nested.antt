@@ -1,440 +1,55 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- A live caller allocation spans a direct call, including the callee's
--- allocation, two stores, load and release. The inner frame grows down.
-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+-- The two-frame command is a specialization of the finite chain proof.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
 from RattleBehavior.Behavior use Source
-from RattleDenotation.Operations use plain
-from RattleDenotation.Program use Program
-from RattleIntegers.Integer use pos
-from RattleLanguage.Bytes use is_inside, overlap, range
-from RattleLanguage.MemoryOp use free_stack, store as save
-from RattleLanguage.Syntax use u8
-from RattleLanguage.Target use x86_64
-from RattleLanguage.Value use Pointer, int
-from RattleMachine.History use History, record_access
-from RattleMachine.Machine use State, moves, performs
-from RattleMachine.Thread use Caller, returns
-from RattleMachine.World use World, perform
-from RattleMemory.Memory use Block, pointer_into
-from RattleMemory.Proofs.Memory use Disjoint
-from RattleMemory.Result use done
-from RattleTrees.Tree use pure
-from RattleWasm.ByteAccess use access, one, prepend_access, read, requesting, resumed, write
-from RattleWasm.Command use ExecutionOf, initial, memory, source
-use RattleWasm.Entry
+from RattleWasm.Command use ExecutionOf, initial, source
 from RattleWasm.Execution use outcome, trap
-from RattleWasm.LinearMemory use
-    AllocationImage, BlockImage, MemoryStateImage, allocate_matches, empty_image, free_matches,
-    pointer_after_free, pointer_image, reload, updated_block
-from RattleWasm.Machine use Frame, Image, State as Wasm, active, frame, run, run_after, sub32
-from RattleWasm.Memory use Memory, byte, fits, put
-from RattleWasm.Module use
-    Bytes, Code, allocate, call, command_with, defined, exit_host, finish_body, load8, start
-use RattleWasm.NestedMir
-from RattleWasm.NestedMir use Test, bound, entry, status
+use RattleWasm.FrameChain
+from RattleWasm.FrameChain use Chain, caller, leaf
+from RattleWasm.Machine use Image, run
+from RattleWasm.Module use Bytes, command_with
+from RattleWasm.NestedMir use Test, entry, status
 from RattleWasm.Packed use Table, lookup
-from RattleWasm.Simulation use Move, Path, completed, compose, last, schedule, segment
-use RattleWasm.Slot
 use RattleWasm.SlotMir
-from RattleWasm.SlotMir use Valid, bytes, received, split
-use RattleWasm.StackFrame
-from RattleWasm.StackFrame use block, decide, read_tag
-from RattleWasm.Status use close, closing, outer
-from RattleWasm.Unary use store
-from native.Bool use eqb, ltb
-from std.Bool use false, true
-from std.List use List, [], ◌++◌, ◌∷◌
+from std.List use [], ◌++◌, ◌∷◌
 from std.Option use some
-from std.Path use ap, refl, ◌∙◌, ◌≡◌
+from std.Path use ◌≡◌
 
-abbrev invoke : Test → Code
-invoke t = call 3 ∷ read_tag t.target
+abbrev name : Bytes → Bytes
+name crate = crate ++ [ 58, 58, 105, 110, 110, 101, 114 ]
+
+abbrev chain : Test → ℕ → ℕ → Bytes → Chain
+chain t main id crate =
+    caller main (t.tag, t.byte) (t.target, t.compared) (name crate)
+      (leaf id (t.first, t.initial) (t.value, t.written))
 
 abbrev pub image : Test → Image
-image t = [ exit_host, defined 0 5 true (allocate 0 (Slot.write_to t.tag (invoke t))),
-    defined 1 3 false finish_body, defined 0 2 true (Slot.body t.first t.value),
-    defined 0 0 false start ]
+image t = FrameChain.image (chain t 0 0 [])
 
 abbrev pub binary : Bytes → ℕ → Image → Bytes
-binary crate = command_with crate [ crate ++ [ 58, 58, 105, 110, 110, 101, 114 ] ]
+binary crate = command_with crate [ name crate ]
 
 pub record Certificate (file crate : Bytes) (src : Source) (size : ℕ) (t : Test) : Type 1 where
   pub emitted : file ≡ binary crate (1024 + size) (image t)
   pub refines : ExecutionOf src size (image t) 4 82
   pub status : refines.code ≡ status t
 
--- The first guard can fail before the tag store. The second can fail
--- after the call, before the callee overwrites any byte.
 pub short : (size : ℕ) (t : Test)
     → size < 32
     → outcome (run (image t) 23 (initial (image t) 4 size)) ≡ some trap
-short size t lacks =
-    let top = 1024 + size in
-    let base = sub32 top 16 in
-    split (ltb (sub32 top 1024) 16) (λ first. rw first refl)
-      λ passes.
-        let tag_ok : ltb t.tag 4294967296 ≡ true = grind_qf only t.byte in
-        let single : fits (memory top) (base + 0) 1 ≡ true = grind_qf only (passes, lacks) in
-        let second : ltb (sub32 base 1024) 16 ≡ true = grind_qf only (passes, lacks) in
-        rw (passes, tag_ok, single, second) refl
+short size t lacks = FrameChain.short (chain t 0 0 []) size lacks omega
 
-mod _ (size : ℕ) (room : 32 ≤ size) (limit : 1024 + size < 4294967296) (t : Test) where
-  abbrev top : ℕ
-  top = 1024 + size
-
-  abbrev base : ℕ
-  base = sub32 top 16
-
-  abbrev child : ℕ
-  child = sub32 base 16
-
-  abbrev mem : Memory
-  mem = memory top
-
-  abbrev tagged : Memory
-  tagged = put mem base t.tag
-
-  abbrev initialized : Memory
-  initialized = put tagged child t.first
-
-  abbrev result : Memory
-  result = put initialized child t.value
-
-  guard : ltb (sub32 top 1024) 16 ≡ false
-  guard = grind_qf only (room, limit)
-
-  child_guard : ltb (sub32 base 1024) 16 ≡ false
-  child_guard = grind_qf only (room, limit)
-
-  tag_ok : ltb t.tag 4294967296 ≡ true
-  tag_ok = grind_qf only t.byte
-
-  first_ok : ltb t.first 4294967296 ≡ true
-  first_ok = grind_qf only t.initial
-
-  value_ok : ltb t.value 4294967296 ≡ true
-  value_ok = grind_qf only t.written
-
-  restored : (child + 16) % 4294967296 ≡ base
-  restored = omega only (room, limit)
-
-  tag_back : byte result base ≡ t.tag
-  tag_back =
-      let apart : eqb child base ≡ false = grind_qf only (room, limit) in
-      let same : eqb base base ≡ true = grind_qf in rw (apart, same) (omega t.byte)
-
-  value_back : byte result child ≡ t.value
-  value_back = let same : eqb child child ≡ true = grind_qf in rw same (omega t.written)
-
-  abbrev loaded : Wasm
-  loaded = StackFrame.loaded base result t.value t.target
-
-  returns_tag : run (image t) 15 loaded ≡ closing top result (status t)
-  returns_tag =
-      StackFrame.returns_tag size omega limit (image t) result t.value t.value t.target t.tag refl
-        tag_back (omega t.compared)
-
-  loads : run (image t) 44 (initial (image t) 4 size) ≡ loaded
-  loads =
-      let fits_tag : fits mem (base + 0) 1 ≡ true = grind_qf only (room, limit) in
-      let fits_child : fits mem (child + 0) 1 ≡ true = grind_qf only (room, limit) in
-      let fits_load : fits mem child 1 ≡ true = grind_qf only (room, limit) in
-      let at : base + 0 ≡ base = omega in
-      let here : child + 0 ≡ child = omega in
-      rw (guard, tag_ok, fits_tag, at, child_guard, first_ok, fits_child, here, value_ok,
-          fits_child, here, fits_load, value_back, restored, fits_tag, at)
-        refl
-
-  closes : run (image t) 59 (initial (image t) 4 size) ≡ closing top result (status t)
-  closes =
-      run_after (image t) 44 15 (initial (image t) 4 size)
-      ∙ ap (run (image t) 15) loads
-      ∙ returns_tag
-
-  abbrev tag : Pointer
-  tag = pointer_into 0 base
-
-  abbrev slot : Pointer
-  slot = pointer_into 1 child
-
-  valid : Valid base
-  valid = (grind_qf only (room, limit), grind_qf only (room, limit))
-
-  child_valid : Valid child
-  child_valid = (grind_qf only (room, limit), grind_qf only (room, limit))
-
-  tag_inside : is_inside (range base 1) (range base 1) ≡ true
-  tag_inside = grind_qf
-
-  tag_overlap : overlap (range base 1) (range base 1) ≡ true
-  tag_overlap = grind_qf
-
-  slot_overlap : overlap (range child 1) (range child 1) ≡ true
-  slot_overlap = grind_qf
-
-  abbrev opened : World
-  opened = StackFrame.opened base
-
-  allocated : MemoryStateImage opened.memory mem
-  allocated = record {
-    image = (StackFrame.fresh size omega limit).memory;
-    disjoint = λ i j q x y. grind_qf only (x, y);
-  }
-
-  abbrev mark : (h : History) × (record_access 0 (access one 0 tag true) opened.history ≡ done h)
-  mark = rw tag_overlap (_, refl)
-
-  abbrev marked_block : Block
-  marked_block = updated_block (block base) base 1 (bytes t.tag)
-
-  abbrev marked : World
-  marked = record opened { memory = [ marked_block ]; history = mark.0 }
-
-  -- Child storage starts below the caller. The caller's initialized
-  -- block and history are part of the pre-state of this allocation.
-  fresh :
-      MemoryStateImage marked.memory tagged
-      → AllocationImage x86_64 marked.memory tagged (block child) 1
-  fresh state =
-      let new : BlockImage (block child) tagged = record {
-        fits = grind_qf only (room, limit);
-        no_holes = refl;
-        bytes = λ _ _. tt;
-      } in
-      let apart : overlap marked_block.addresses (block child).addresses ≡ false =
-        grind_qf only (room, limit) in
-      allocate_matches x86_64 marked.memory tagged (block child) 1 state.image new refl
-        (grind_qf only (room, limit)) grind_qf (grind_qf only (room, limit)) (rw apart refl)
-
-  abbrev reserve_slot :
-      (h : History) × (record_access 0 (access one 1 slot true) marked.history ≡ done h)
-  reserve_slot = (_, refl)
-
-  abbrev both : World
-  both = record marked { memory = [ marked_block, block child ]; history = reserve_slot.0 }
-
-  disjoint : Disjoint both.memory
-  disjoint i j q x y = grind_qf only (room, limit, x, y)
-
-  abbrev fill : (h : History) × (record_access 0 (access one 1 slot true) both.history ≡ done h)
-  fill = rw slot_overlap (_, refl)
-
-  abbrev change : (h : History) × (record_access 0 (access one 1 slot true) fill.0 ≡ done h)
-  change = rw slot_overlap (_, refl)
-
-  abbrev fetch : (h : History) × (record_access 0 (access one 1 slot false) change.0 ≡ done h)
-  fetch = rw slot_overlap (_, refl)
-
-  abbrev fetched : World
-  fetched = Slot.written t.first t.value child 1 both fetch.0
-
-  abbrev contents : Block
-  contents =
-      updated_block (updated_block (block child) child 1 (bytes t.first)) child 1 (bytes t.value)
-
-  abbrev release :
-      (h : History) × (record_access 0 (access one 1 slot true) fetched.history ≡ done h)
-  release = rw slot_overlap (_, refl)
-
-  abbrev released : World
-  released = record fetched {
-    memory = [ marked_block, record contents { live = false } ];
-    history = release.0;
-  }
-
-  abbrev check_tag :
-      (h : History) × (record_access 0 (access one 0 tag false) released.history ≡ done h)
-  check_tag = rw tag_overlap (_, refl)
-
-  abbrev checked : World
-  checked = record released { history = check_tag.0 }
-
-  abbrev back : List Frame
-  back = [ frame (read_tag t.target) [ base, 0, 0, 0, 0 ] true, outer ]
-
-  mod _ (id : ℕ) where
-    abbrev first_request : State
-    first_request =
-        requesting (save tag 1 1 (bytes t.tag)) (NestedMir.invoke t id base) [ pure ] opened
-
-    begin : (entries : Table) (main : ℕ)
-        → lookup entries main ≡ some (entry t id)
-        → Move (source entries main size).program (Entry.initial main) first_request
-    begin entries main found =
-        let requests = NestedMir.requests t id base valid in
-        rw (← requests.0) (
-          StackFrame.begin size omega limit entries main (NestedMir.body t id base)
-            (NestedMir.initialize t id base) (NestedMir.enters t id base entries main size found)
-            (NestedMir.allocates t id base))
-
-    abbrev resume : Caller
-    resume = NestedMir.resume t id base
-
-    abbrev inner_request : State
-    inner_request =
-        requesting (save slot 1 1 (bytes t.first)) (SlotMir.overwrite t.first t.value child 1)
-          [ resume, pure ] both
-
-    enter_child : (entries : Table) (main : ℕ)
-        → lookup entries id ≡ some (SlotMir.entry t.first t.value)
-        → MemoryStateImage marked.memory tagged
-        → Move
-            (source entries main size).program
-            (resumed (NestedMir.invoke t id base tt) [ pure ] marked)
-            inner_request
-    enter_child entries main found state =
-        let p = (source entries main size).program in
-        let requests = NestedMir.requests t id base valid in
-        let writes = SlotMir.writes t.first t.value child 1 child_valid t.initial in
-        rw (requests.1, ← writes)
-          (StackFrame.enter_frame p id resume [ pure ] (SlotMir.body t.first t.value child 1)
-            (SlotMir.initialize t.first t.value child 1) marked both child slot refl
-            (SlotMir.enters t.first t.value child 1 entries id size found)
-            (SlotMir.allocates t.first t.value child 1) (rw (fresh state).allocated refl))
-
-    end_main : (p : Program)
-        → Move p
-            (resumed (NestedMir.decide t id base (received t.tag)) [ pure ] checked)
-            (last (status t))
-    end_main p =
-        let ends = NestedMir.frees t id base valid in
-        let freed : (w : World) × (perform p.declarations.target 0 (plain (free_stack tag 1)) tt
-                checked
-              ≡ done (tt, w)) =
-          rw (tag_inside, tag_overlap) (_, refl) in
-        StackFrame.end_main size omega limit p checked freed.0
-          (NestedMir.decide t id base (received t.tag)) (NestedMir.finish t id base) (status t)
-          ends.0 ends.1 refl refl refl freed.1
-
-    -- Transport the existing caller pointer through the child's release.
-    -- Its ID stays 0, even with a dead block at ID 1.
-    caller_load : (p : Program)
-        → MemoryStateImage fetched.memory result
-        → MemoryStateImage released.memory result
-        → Path p (image t) (resumed (resume (int u8 (pos t.value))) [ pure ] released) (
-            active
-              (store base 1024 [] result)
-              (record (frame (load8 0 ∷ decide t.target) [ base, t.value, 0, 0, 0 ] true) {
-                stack = [ base ];
-              })
-              [ outer ])
-    caller_load p state after =
-        let kept =
-          pointer_image fetched.memory result tag 1 state.image 0 marked_block refl refl refl
-            tag_inside in
-        let child_pointer =
-          pointer_image fetched.memory result slot 1 state.image 1 contents refl refl refl
-            grind_qf in
-        let original =
-          pointer_after_free fetched.memory result slot tag child_pointer kept refl after in
-        let f = frame (decide t.target) [ base, t.value, 0, 0, 0 ] true in
-        let load =
-          read one p (image t) released (store base 1024 [] result) tag 1 base 0 after original refl
-            grind_qf omega [ pure ] f [ outer ] (NestedMir.decide t id base) check_tag.0
-            check_tag.1 in
-        let requests = NestedMir.requests t id base valid in
-        rw requests.2 (
-          prepend_access load.1 0 λ consistent.
-            let exit = close (image t) top result refl refl omega limit (status t) in
-            let reached = run_after (image t) 15 23 loaded ∙ ap (run (image t) 23) returns_tag in
-            rw (reload base 1 (bytes t.tag) (block base).contents) (
-              segment {after = last (status t)} consistent (end_main p) 37
-                (rw reached (completed (bound t) exit.0))))
-
-    -- Free the complete inner block, pop the actual MIR continuation
-    -- and resume the suspended Wasm frame. The first six instructions
-    -- restore the caller's stack pointer and the next two prepare its load.
-    leave_child : (p : Program)
-        → MemoryStateImage fetched.memory result
-        → Path p
-            (image t)
-            (resumed
-              (SlotMir.release t.first t.value child 1 (received t.value))
-              [ resume, pure ]
-              fetched)
-            (active
-              (store child 1024 [] result)
-              (record (frame Slot.leave [ child, 0 ] true) { stack = [ byte result child ] })
-              back)
-    leave_child p state =
-        let current =
-          pointer_image fetched.memory result slot 1 state.image 1 contents refl refl refl
-            grind_qf in
-        let freed =
-          free_matches p.declarations.target fetched.memory result slot 1 state current refl refl in
-        let performed : perform p.declarations.target 0 (plain (free_stack slot 1)) tt fetched
-            ≡ done (tt, released) =
-          rw (freed.0, release.1) refl in
-        let tree = SlotMir.release t.first t.value child 1 (received t.value) in
-        let finish = SlotMir.finish t.first t.value child 1 in
-        let first : Move p (resumed tree [ resume, pure ] fetched)
-            (resumed (finish tt) [ resume, pure ] released) =
-          rw (SlotMir.frees t.first t.value child 1 child_valid t.initial t.written) (
-            schedule refl (
-              performs (plain (free_stack slot 1)) finish [ resume, pure ] tt tt released
-                performed)) in
-        let value = int u8 (pos t.value) in
-        let second : Move p (resumed (finish tt) [ resume, pure ] released)
-            (resumed (resume value) [ pure ] released) =
-          rw (SlotMir.returns t.first t.value child 1 child_valid t.initial t.written)
-            (schedule refl (moves (returns value resume [ pure ]))) in
-        segment {after = resumed (resume value) [ pure ] released} state (compose first second) 7
-          (rw (value_back, restored) (caller_load p state freed.1))
-
-    call_path : (entries : Table) (main : ℕ)
-        → lookup entries id ≡ some (SlotMir.entry t.first t.value)
-        → MemoryStateImage marked.memory tagged
-        → Path
-            (source entries main size).program
-            (image t)
-            (resumed (NestedMir.invoke t id base tt) [ pure ] marked)
-            (active
-              (store base 1024 [] tagged)
-              (frame (invoke t) [ base, 0, 0, 0, 0 ] true)
-              [ outer ])
-    call_path entries main found state =
-        let p = (source entries main size).program in
-        let live : MemoryStateImage both.memory tagged = record {
-          image = (fresh state).memory;
-          disjoint = disjoint;
-        } in
-        segment {after = inner_request} state (enter_child entries main found state) 13 (
-          rw (child_guard, first_ok)
-            (Slot.accesses t.first t.value child 1 t.initial t.written child_valid p (image t) both
-              tagged [ resume, pure ] back live refl refl fill.0 change.0 fetch.0 fill.1 change.1
-              fetch.1 (leave_child p)))
-
-    stores : (entries : Table) (main : ℕ)
-        → lookup entries id ≡ some (SlotMir.entry t.first t.value)
-        → Path
-            (source entries main size).program
-            (image t)
-            first_request
-            (run (image t) 14 (initial (image t) 4 size))
-    stores entries main found =
-        let p = (source entries main size).program in
-        let location =
-          pointer_image opened.memory mem tag 1 allocated.image 0 (block base) refl refl refl
-            tag_inside in
-        let low : t.tag % 256 ≡ (t.tag % 256) % 256 = omega in
-        let init =
-          write one p (image t) opened (store base 1024 [] mem) tag 1 base 0 allocated location refl
-            grind_qf omega [ pure ] (frame (invoke t) [ base, 0, 0, 0, 0 ] true) [ outer ]
-            (bytes t.tag) t.tag (NestedMir.invoke t id base) mark.0 refl low mark.1 in
-        rw (guard, tag_ok) (prepend_access init 0 (call_path entries main found))
-
-    pub prove : (file crate : Bytes) (entries : Table) (main : ℕ)
-        → lookup entries main ≡ some (entry t id)
-        → lookup entries id ≡ some (SlotMir.entry t.first t.value)
-        → file ≡ binary crate top (image t)
-        → Certificate file crate (source entries main size) size t
-    prove file crate entries main caller callee encoded =
-        let p = (source entries main size).program in
-        let path : Path p (image t) (Entry.initial main) (initial (image t) 4 size) =
-          segment {after = first_request} (empty_image mem omega) (begin entries main caller) 13
-            (stores entries main callee) in
-        let proof =
-          StackFrame.execution size omega limit entries main (image t) 4 result 59 (status t)
-            (bound t) refl refl path closes in
-        record { emitted = encoded; refines = proof.0; status = proof.1 }
+pub prove : (size : ℕ)
+    → 32 ≤ size
+    → 1024 + size < 4294967296
+    → (t : Test) (id : ℕ) (file crate : Bytes) (entries : Table) (main : ℕ)
+    → lookup entries main ≡ some (entry t id)
+    → lookup entries id ≡ some (SlotMir.entry t.first t.value)
+    → file ≡ binary crate (1024 + size) (image t)
+    → Certificate file crate (source entries main size) size t
+prove size room limit t id file crate entries main outer inner encoded =
+    let proof =
+      FrameChain.prove (chain t main id crate) size room limit file crate entries (outer, inner)
+        encoded in
+    record { emitted = encoded; refines = proof.refines; status = proof.status }
