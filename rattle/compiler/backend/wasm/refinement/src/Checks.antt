@@ -31,7 +31,7 @@ from RattleTrees.Node use op, ret
 from RattleTrees.Proofs.Tree use root-node
 from RattleTrees.Tree use node, pure
 from RattleWasm.ByteAccess use
-    Represents, access, computed_read, computed_write, four, one, prepend_access, read, requesting,
+    Represents, access, computed_read, computed_write, eight, four, one, prepend_access, read, requesting,
     write
 from RattleWasm.Invariant use MemoryRelation
 from RattleWasm.LinearMemory use
@@ -57,6 +57,7 @@ from RattleWasm.Packed use decode
 from RattleWasm.Scalar use value
 from RattleWasm.Simulation use Path, finish, last, schedule, segment
 from RattleWasm.Word use encoded_word
+from RattleWasm.WideWord use encoded_word64
 from native.Bool use eqb, ltb
 from native.List use set
 from std.Bool use cond, false, true
@@ -550,6 +551,59 @@ dynamic_mir_byte_access : (p : Program) →
         (wasm_word linear_memory 5)
 dynamic_mir_byte_access p =
     (dynamic_packed, computed_write_check p, computed_read_check p)
+
+-- The same bridge also accepts the eight-byte initialization store emitted by
+-- the computed-array lowering. Keep a separate block so this check does not
+-- weaken the existing four-byte fixture's neighboring-byte obligations.
+abbrev wide_allocation_block : Block
+wide_allocation_block = new_block pages (range 4 8) λ _. byte 0 no_provenance
+
+abbrev wide_memory : MirMemory
+wide_memory = mir_memory ++ [ wide_allocation_block ]
+
+wide_allocation_image : BlockImage wide_allocation_block linear_memory
+wide_allocation_image = record { fits = refl; no_holes = refl; bytes = λ offset small. refl }
+
+wide_allocation : AllocationImage x86_64 mir_memory linear_memory wide_allocation_block 4
+wide_allocation =
+    let live : wide_allocation_block.live ≡ true = grind_qf in
+    let nonzero : ltb 0 wide_allocation_block.addresses.start ≡ true = grind_qf in
+    let aligned : eqb (wide_allocation_block.addresses.start % 4) 0 ≡ true = grind_qf in
+    let space : ltb (end_of wide_allocation_block.addresses) (address_space x86_64) ≡ true = grind_qf in
+    let clear : all (is_clear_of wide_allocation_block.addresses) mir_memory ≡ true = grind_qf in
+    allocate_matches x86_64 mir_memory linear_memory wide_allocation_block 4 base_memory_image
+      wide_allocation_image live nonzero aligned space clear
+
+wide_disjoint : Disjoint wide_memory
+wide_disjoint i j address has_i has_j = grind_qf only (has_i, has_j)
+
+abbrev wide_memory_images : MemoryStateImage wide_memory linear_memory
+wide_memory_images = record { image = wide_allocation.memory; disjoint = wide_disjoint }
+
+abbrev wide_pointer_image : PointerImage wide_memory linear_memory (pointer_into 1 4) 8
+wide_pointer_image = locate wide_memory linear_memory (pointer_into 1 4) 8
+    wide_memory_images.image 1 wide_allocation_block refl refl refl refl
+
+abbrev wide_value : ℕ
+wide_value = 0x0123_4567_89ab_cdef
+
+abbrev wide_bytes : MirBytes
+wide_bytes = number_bytes little_endian 8 wide_value no_provenance
+
+wide_computed_write_check : (p : Program) →
+    add32 (pointer_into 1 4).address 0 ≡ (pointer_offset (pointer_into 1 4) 0).address
+wide_computed_write_check p =
+    let recorded : (h : History) ×
+        (record_access 0 (access (eight align1) 1 (pointer_into 1 4) true)
+          empty_history ≡ done h) =
+      (_, refl) in
+    (computed_write (eight align1) p byte_program
+      (record two_world { memory = wide_memory })
+      (record byte_store { memory = linear_memory })
+      (pointer_into 1 4) 8 0 1 wide_memory_images wide_pointer_image refl
+      (grind_qf) omega [] (frame [] [ wide_value, 4 ] false) []
+      wide_bytes wide_value read_word recorded.0 (grind_qf)
+      (encoded_word64 wide_value no_provenance) recorded.1).0
 
 abbrev word_program : Image
 word_program = [ exit_host,
