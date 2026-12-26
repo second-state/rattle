@@ -88,12 +88,20 @@ def reject_change(theory, module, before, after, lemma, *, diagnostic="TypeMisma
 
 
 def main():
-    required = REFINEMENT | SCALAR | {"RattleWasm.Checks", "RattleWasm.LinearMemory"}
+    required = REFINEMENT | SCALAR | {"RattleWasm.Checks", "RattleWasm.ByteAccess"}
     report = check(THEORY / "src", required, ROOT / "build/wasm/proofs/refinement.json")
     print(f"AnTT accepted {report['sums']['admitted']} declarations without holes or axioms.")
     check_reference()
     reject_change("machine", "Machine", "(a + b) % 4294967296", "(a * b) % 4294967296", "addition")
     reject_change("machine", "Machine", "ltb a b", "ltb b a", "less")
+    reject_change("machine", "Machine", "write 1 put (a + offset) x xs",
+                  "write 1 put (a + offset) (x + 1) xs", "write")
+    reject_change("machine", "Machine", "read 1 byte (a + offset) xs",
+                  "read 1 (λ mem q. byte mem q + 1) (a + offset) xs", "read")
+    reject_change("machine", "Checks", "payload = from_list [ byte 7",
+                  "payload = from_list [ byte 8", "byte_path")
+    reject_change("machine", "Invariant", "MemoryStateImage world.memory store.memory",
+                  "MemoryStateImage world.memory (record store.memory { pages = 65537 })", "prove")
     reject_change("machine", "Machine", "{ locals = set f.locals i x }", "{ locals = f.locals }",
                   "store_local")
     reject_change("machine", "Call", "run image 6", "run image 5", "refine")

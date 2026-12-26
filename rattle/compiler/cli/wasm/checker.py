@@ -12,15 +12,16 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[3]
 THEORY = ROOT / "compiler/backend/wasm/refinement"
 MACHINE = {"RattleWasm.Module", "RattleWasm.Memory", "RattleWasm.Machine"}
-SCALAR = MACHINE | {"RattleWasm.Scalar", "RattleWasm.Locals", "RattleWasm.Guard", "RattleWasm.Join",
-                    "RattleWasm.Leaf", "RattleWasm.Call", "RattleWasm.CallSite", "RattleWasm.Loop",
-                    "RattleWasm.Simulation", "RattleWasm.Countdown", "RattleWasm.Count",
-                    "RattleWasm.CountCall", "RattleWasm.Packed", "RattleWasm.Unary",
-                    "RattleWasm.Stages", "RattleWasm.Entry", "RattleWasm.Status",
-                    "RattleWasm.Command", "RattleWasm.File", "RattleWasm.Invariant",
-                    "RattleWasm.Mir", "RattleWasm.Execution", "RattleWasm.Termination"}
-REFINEMENT = MACHINE | {"RattleWasm", "RattleWasm.Mir", "RattleWasm.Execution", "RattleWasm.Invariant",
-                        "RattleWasm.Simulation", "RattleWasm.Termination"}
+SIMULATION = MACHINE | {"RattleWasm.LinearMemory", "RattleWasm.Invariant", "RattleWasm.Simulation",
+                        "RattleWasm.Mir", "RattleWasm.Execution", "RattleWasm.Termination"}
+SCALAR = SIMULATION | {
+    "RattleWasm.Scalar", "RattleWasm.Locals", "RattleWasm.Guard", "RattleWasm.Join",
+    "RattleWasm.Leaf", "RattleWasm.Call", "RattleWasm.CallSite", "RattleWasm.Loop",
+    "RattleWasm.Countdown", "RattleWasm.Count", "RattleWasm.CountCall", "RattleWasm.Packed",
+    "RattleWasm.Unary", "RattleWasm.Stages", "RattleWasm.Entry", "RattleWasm.Status",
+    "RattleWasm.Command", "RattleWasm.File",
+}
+REFINEMENT = SIMULATION | {"RattleWasm"}
 WRITE = {"RattleWasmWrite", "RattleLinux.SystemCalls"}
 HELLO = WRITE | {"RattleWasm.Module", "RattleWasm.Termination", "RattleWasmHello",
                  "RattleWasmHello.Input",

@@ -1,0 +1,128 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Match a plain one-byte MIR request with one Wasm instruction. The MIR
+-- thread must be awake and its access must pass the history's race check.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌
+from RattleDenotation.Operations use on_world, plain
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Bytes, from_offset, overwrite, range
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp, load, store
+from RattleLanguage.Value use BlockId, Pointer, uninit
+from RattleMachine.History use Access, History, record_access
+from RattleMachine.Machine use State, is_asleep, performs, running
+from RattleMachine.Thread use Caller, Computation, at_node
+from RattleMachine.World use World, perform
+from RattleMemory.Result use done
+from RattleTrees.Node use op
+from RattleTrees.Tree use root
+from RattleWasm.Invariant use MemoryRelation
+from RattleWasm.LinearMemory use
+    ByteImage, MemoryStateImage, PointerImage, after_store, load8_matches, load_bytes_matches,
+    store8_matches
+from RattleWasm.Machine use Frame, Image, State as Wasm, Store, active, step
+from RattleWasm.Memory use byte, put
+from RattleWasm.Module use load8, store8
+from RattleWasm.Simulation use Move, Path, schedule, segment
+from native.Bool use eqb
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Path use refl, subst, sym, ◌≡◌
+
+abbrev pub access : BlockId → Pointer → Bool → Access
+access id pointer writes = record {
+  location = record { block = id; addresses = range pointer.address 1 };
+  writes = writes;
+  is_atomic = false;
+}
+
+abbrev pub requesting :
+    (o : MemoryOp) → (MemoryAnswer o → Computation) → List Caller → World → State
+requesting o k ks world = running [ at_node (op (inl (on_world (plain o))) k) ks ] world
+
+abbrev pub resumed : Computation → List Caller → World → State
+resumed next ks world = running [ at_node (root next) ks ] world
+
+pub record Transition (p : Program) (image : Image) (m : State) (s : Wasm) (after : State)
+    (next : Wasm) : Type 0 where
+  pub before : MemoryRelation m s
+  pub move : Move p m after
+  pub executes : step image s ≡ next
+  pub memory : MemoryRelation after next
+
+pub prepend_access :
+    {p : Program} {image : Image} {m after : State} {s : Store} {f : Frame} {back : List Frame}
+    {next : Wasm}
+    → Transition p image m (active s f back) after next
+    → (MemoryRelation after next → Path p image after next)
+    → Path p image m (active s f back)
+prepend_access {p} {image} {after = after} proof tail =
+    segment {after = after} proof.before proof.move 0
+      (subst (Path p image after) (sym proof.executes) (tail proof.memory))
+
+mod _ (p : Program) (image : Image) (world : World) (s : Store) (pointer : Pointer)
+    (align base offset : ℕ) (state : MemoryStateImage world.memory s.memory)
+    (w : PointerImage world.memory s.memory pointer 1) (awake : is_asleep world 0 ≡ false)
+    (aligned : eqb (pointer.address % align) 0 ≡ true) (address : base + offset ≡ pointer.address)
+    (ks : List Caller) (f : Frame) (back : List Frame) where
+  pub write : (bytes : Bytes) (value : ℕ) (k : Unit {0} → Computation) (history : History)
+      → w.block.writable ≡ true
+      → ByteImage (bytes 0) (value % 256)
+      → record_access 0 (access w.id pointer true) world.history ≡ done history
+      → Transition p image
+          (requesting (store pointer 1 align bytes) k ks world)
+          (active s
+            (record f { code = store8 offset ∷ f.code; stack = value ∷ base ∷ f.stack })
+            back)
+          (resumed (k tt) ks (record world {
+            memory = after_store world.memory s.memory pointer w bytes;
+            history = history;
+          }))
+          (active (record s { memory = put s.memory pointer.address value }) f back)
+  write bytes value k history writable equal recorded =
+      let stored =
+        store8_matches p.declarations.target world.memory s.memory pointer align value bytes state w
+          aligned writable equal in
+      let o = store pointer 1 align bytes in
+      let after = record world {
+        memory = after_store world.memory s.memory pointer w bytes;
+        history = history;
+      } in
+      let performed : perform p.declarations.target 0 (plain o) tt world ≡ done (tt, after) =
+        rw (stored.0, w.provenance, recorded) refl in
+      record {
+        before = state;
+        move = schedule awake (performs (plain o) k ks tt tt after performed);
+        executes = rw (address, w.fits) refl;
+        memory = stored.1;
+      }
+
+  -- The MIR continuation receives the entire load result. Only the first
+  -- byte is visible to load8, and uninitialized bytes make no numeric claim.
+  abbrev pub loaded : Bytes
+  loaded = overwrite (range 0 1) (from_offset pointer.address w.block.contents) λ _. uninit
+
+  pub read : (k : Bytes → Computation) (history : History)
+      → record_access 0 (access w.id pointer false) world.history ≡ done history
+      → ByteImage (loaded 0) (byte s.memory pointer.address)
+        × Transition p image
+            (requesting (load pointer 1 align) k ks world)
+            (active s (record f { code = load8 offset ∷ f.code; stack = base ∷ f.stack }) back)
+            (resumed (k loaded) ks (record world { history = history }))
+            (active s (record f { stack = byte s.memory pointer.address ∷ f.stack }) back)
+  read k history recorded =
+      let found = load_bytes_matches world.memory s.memory pointer 1 align w omega aligned in
+      let o = load pointer 1 align in
+      let after = record world { history = history } in
+      let performed : perform p.declarations.target 0 (plain o) tt world ≡ done (loaded, after) =
+        rw (found, w.provenance, recorded) refl in
+      let same : pointer.address + 0 ≡ pointer.address = omega in
+      let observed : ByteImage (loaded 0) (byte s.memory pointer.address) =
+        rw same (load8_matches world.memory s.memory pointer 1 w omega) in
+      (observed,
+        record {
+          before = state;
+          move = schedule awake (performs (plain o) k ks tt loaded after performed);
+          executes = rw (address, w.fits) refl;
+          memory = state;
+        })

@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 -- The closed slice of the MIR program reachable from a constant entry.
-from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
 from RattleBehavior.Behavior use Source
 from RattleDenotation.Operations use Call, Invocation, Op, call, for_frame, reserve
 from RattleDenotation.Program use enter, no_foreign_code
@@ -20,8 +20,10 @@ from RattleTrees.Node use Node, op, ret, ◌⊕◌
 from RattleTrees.Proofs.Tree use root-node
 from RattleTrees.Tree use node, pure, root
 from RattleWasm.Execution use image, initial
+from RattleWasm.LinearMemory use empty_image
 from RattleWasm.Machine use run
-from RattleWasm.Simulation use Exits, Path, Simulation, completed, from_path, schedule, segment
+from RattleWasm.Memory use empty
+from RattleWasm.Simulation use Exits, Path, Simulation, completed, schedule, segment, simulate_path
 from native.Bool use ltb
 from native.List use get_elem?
 from std.Bool use false, true
@@ -123,34 +125,29 @@ mod _ (code stack : ℕ) (tree : Returns code stack) where
   -- Synchronize at call, frame reservation, return and halt. The final
   -- segment also executes the entire finish routine and its host call.
   pub simulate : (top : ℕ)
+      → (top + 65535) / 65536 ≤ 65536
       → code < 256
       → Exits (run (image code) 40 (initial top code)) code
       → Simulation (source code stack) (image code) (initial top code)
-  simulate top byte ended = record {
-    invariant = record {
-      initial = state_at 0;
-      starts = starts;
-      relation = Path (source code stack).program (image code);
-      at_start = path;
-    };
-    advance = from_path;
-  }
+  simulate top pages byte ended =
+      simulate_path (source code stack) (image code) (initial top code) (state_at 0) starts path
     where
       path : Path (source code stack).program (image code) (state_at 0) (initial top code)
       path =
+          let memory = empty_image (empty ((top + 65535) / 65536)) pages in
           let valid : ltb code 4294967296 ≡ true = grind_qf in
-          segment {after = state_at 1} (schedule refl (moves enters)) 0 (
-            segment {after = state_at 2}
+          segment {after = state_at 1} memory (schedule refl (moves enters)) 0 (
+            segment {after = state_at 2} memory
               (schedule refl (
                 moves (
                   arrives (ret (value code)) [ pure ]
                     (reserves for_frame (λ _. pure (value code)) [ pure ]))))
               0
               (rw valid (
-                segment {after = state_at 3}
+                segment {after = state_at 3} memory
                   (schedule refl
                     (moves (arrives (ret (value code)) [] (returns (value code) pure []))))
                   0
-                  (segment {after = state_at 4}
+                  (segment {after = state_at 4} memory
                     (schedule refl (halts (thread_at 3) (returned (value code)) refl)) 36
                     (completed byte (rw valid at ended))))))

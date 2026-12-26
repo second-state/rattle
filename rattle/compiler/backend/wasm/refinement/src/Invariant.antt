@@ -1,21 +1,21 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 -- The reusable relation between a MIR state and a Wasm machine state.
--- Concrete instruction proofs provide the relation. The simulation layer
--- only needs its initial witness and the source state from which it starts.
+-- Concrete instruction proofs provide the control relation. Simulations
+-- also account for the memory at each synchronization point.
 from RattleBehavior.Behavior use Source, StartsIn
 from RattleMachine.Machine use State, running
 from RattleWasm.LinearMemory use MemoryStateImage
-from RattleWasm.Machine use State as Wasm
-from RattleWasm.Machine use active
+from RattleWasm.Machine use State as Wasm, active, stopped
 from RattleWasm.Module use Image
 
 abbrev pub Relation : Type 1
 Relation = State → Wasm → Type 0
 
--- Active pairs carry the concrete MIR/Wasm memory relation. Terminal pairs
--- have no MIR world field, so their memory obligation is the unit type.
+-- A stopped command has no further memory observations. Simulation.Matches
+-- checks the outcome and Simulation.Next rules out invalid states.
 abbrev pub MemoryRelation : State → Wasm → Type 0
+MemoryRelation _ (stopped _ _) = Unit {0}
 MemoryRelation (running _ world) (active store _ _) = MemoryStateImage world.memory store.memory
 MemoryRelation _ _ = Unit {0}
 
@@ -25,13 +25,7 @@ pub record StateInvariant (source : Source) (image : Image) (entry : Wasm) : Typ
   pub relation : Relation
   pub at_start : relation initial entry
 
--- The memory part of a state relation is kept separate from the control and
--- local relation.  Existing scalar simulations can continue to use
--- StateInvariant, while memory-aware simulations must provide an image for
--- every related active-state pair.
+-- Memory must agree whenever control synchronizes, including at launch.
 pub record MemoryStateInvariant (source : Source) (image : Image) (entry : Wasm) : Type 1 where
   pub invariant : StateInvariant source image entry
-  pub memory :
-      (m : State) (s : Wasm)
-      → invariant.relation m s
-      → MemoryRelation m s
+  pub memory : (m : State) (s : Wasm) → invariant.relation m s → MemoryRelation m s

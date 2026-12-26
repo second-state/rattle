@@ -525,7 +525,42 @@ def check_options(folder, table):
         raise SystemExit("projecting main did not reach count and its three helpers")
 
 
+def check_byte_access(theory, folder):
+    # This fixture starts the MIR path at a plain store request. The AnTT
+    # image also specifies the three constants that precede it in _start.
+    module = folder / "byte.wasm"
+    wat = """(module
+      (type (func))
+      (type (func (param i32)))
+      (import "wasi_snapshot_preview1" "proc_exit" (func (type 1)))
+      (table 1 1 funcref)
+      (memory (export "memory") 1)
+      (global (mut i32) (i32.const 1040))
+      (global (mut i32) (i32.const 1024))
+      (func (export "_start") (type 0)
+        i32.const 2 i32.const 3 i32.const 263
+        i32.store8 offset=1 i32.load8_u offset=2 call 0))"""
+    subprocess.run(["wat2wasm", "-", "-o", module], input=wat, text=True, check=True)
+    (theory / "Lib.antt").write_text(f"""from RattleWasm.Checks use ByteCheck, byte_path
+from std.List use [], ◌∷◌
+from std.Path use refl
+
+checked : ByteCheck {reference.literal(module.read_bytes())}
+checked = record {{ encoded = refl; executes = refl; path = byte_path }}
+""")
+    report = check(theory, {"RattleWasm.ByteAccess", "RattleWasm.Checks", "WasmCertificate"},
+                   declared=True)
+    if "checked" not in report["declared"]["WasmCertificate"]:
+        raise SystemExit("missing store8/load8 execution proofs")
+    for mode, result in run_modes(module):
+        if result.returncode != 7 or result.stdout or result.stderr:
+            raise SystemExit(f"unexpected byte access in {mode}: {result}")
+    print("AnTT and WasmEdge agree on the store8/load8 fixture in all three modes, exit 7.")
+
+
 def main(theory):
+    with tempfile.TemporaryDirectory() as work:
+        check_byte_access(theory, Path(work))
     check_chains(theory)
     for case in [(7, 32, 42), (0, 32, 0), (24, 65536, 0), (7, 0, 134), (7, 16, 134)]:
         with tempfile.TemporaryDirectory() as work:

@@ -29,6 +29,7 @@ pub mod File
 pub mod CountCall
 pub mod Termination
 pub mod Simulation
+pub mod ByteAccess
 pub mod Execution
 pub mod Mir
 pub mod Checks
@@ -152,7 +153,7 @@ certify bytes crate stack code byte room fits emitted mir reaches =
     let status = gives stack code byte room fits in
     let final = run (image code) 40 (initial (1024 + stack) code) in
     let exit = exit_of final code (rw reaches status.0) in
-    let sim = simulate code stack mir (1024 + stack) byte exit in
+    let sim = simulate code stack mir (1024 + stack) omega byte exit in
     record {
       byte = byte;
       room = room;

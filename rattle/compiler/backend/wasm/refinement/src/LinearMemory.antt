@@ -3,23 +3,25 @@
 -- The boundary between Rattle's provenance-aware memory and Wasm's
 -- byte-addressed linear memory.  The relation is intentionally explicit
 -- about the assumptions that a code-generation proof must discharge.
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from RattleLanguage.Bytes use Bytes, end_of, from_offset, in_range, is_inside, overwrite, range
+from RattleLanguage.MemoryOp use store
 from RattleLanguage.Options use all
 from RattleLanguage.Target use Target, address_space
 from RattleLanguage.Value use BlockId, Byte, Pointer, Provenance, byte, uninit
 from RattleMemory.Memory use
     Block, Memory as MirMemory, allocate, block_id, has_address, is_clear_of, load_bytes,
-    pointer_into, store_bytes
-from RattleMemory.Proofs.Memory use Disjoint, found_has, get_after_add, get_after_set
+    perform_memory, pointer_into, store_bytes
+from RattleMemory.Proofs.Memory use
+    Disjoint, found_has, get_after_add, get_after_set, stays_disjoint
 from RattleMemory.Result use done
 from RattleWasm.Memory use
     Memory as WasmMemory, byte as wasm_byte, fits, put, put_word, read_back, word
 from native.Bool use eqb, ltb
 from native.List use get_elem?, length, set
-from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
 from std.List use [], ◌++◌, ◌∷◌
-from std.Option use some
+from std.Option use none-ne-some, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- Uninitialized MIR bytes carry no observable numeric value.  Initialized
@@ -47,13 +49,22 @@ pub record MemoryImage (mir : MirMemory) (linear : WasmMemory) : Type 0 where
       → block.live ≡ true
       → BlockImage block linear
 
--- The state-level memory witness also carries MIR's global non-overlap
--- invariant.  Keeping it beside MemoryImage lets scalar callers remain on
--- the smaller relation while memory-aware simulations obtain unchanged-block
--- obligations from one witness.
+-- The state-level witness carries MIR's global non-overlap invariant so a
+-- write to one live block can preserve the image of every other live block.
 pub record MemoryStateImage (mir : MirMemory) (linear : WasmMemory) : Type 0 where
   pub image : MemoryImage mir linear
   pub disjoint : Disjoint mir
+
+-- Scalar commands start with no MIR allocations. The reserved Wasm stack
+-- occupies linear memory even when no MIR block owns any of its bytes.
+pub empty_image : (linear : WasmMemory) → linear.pages ≤ 65536 → MemoryStateImage [] linear
+empty_image linear limit = record {
+  image = record {
+    page_limit = limit;
+    blocks = λ _ block absent _. absurd (none-ne-some block absent);
+  };
+  disjoint = λ _ _ _ has _. absurd (false≢true has);
+}
 
 -- A MIR pointer can be erased to a Wasm address only after its provenance
 -- identifies a live block and its complete access fits the linear memory.
@@ -72,6 +83,46 @@ pub record PointerImage (mir : MirMemory) (linear : WasmMemory) (pointer : Point
       → ByteImage
           (block.contents (pointer.address + offset))
           (linear.contents (pointer.address + offset))
+
+-- A subrange of a represented block inherits its bounds and byte relation.
+pub subrange_fits : (block : Block) (linear : WasmMemory) (address size : ℕ)
+    → BlockImage block linear
+    → is_inside (range address size) block.addresses ≡ true
+    → fits linear address size ≡ true
+subrange_fits block linear address size image inside = grind_qf only (image.fits, inside)
+
+pub subrange_byte : (block : Block) (linear : WasmMemory) (address size : ℕ)
+    → BlockImage block linear
+    → is_inside (range address size) block.addresses ≡ true
+    → (offset : ℕ) → offset < size
+    → ByteImage (block.contents (address + offset)) (linear.contents (address + offset))
+subrange_byte block linear address size image inside offset small =
+    let index = address - block.addresses.start + offset in
+    let same : block.addresses.start + index ≡ address + offset = grind_qf only inside in
+    let bound : index < block.addresses.size = grind_qf only (inside, small) in
+    subst (λ q. ByteImage (block.contents q) (linear.contents q)) same (image.bytes index bound)
+
+abbrev pub pointer_image :
+    (mir : MirMemory) (linear : WasmMemory) (pointer : Pointer) (size : ℕ)
+    (memory : MemoryImage mir linear) (id : BlockId) (block : Block)
+    → block_id pointer ≡ some id
+    → get_elem? mir id ≡ some block
+    → block.live ≡ true
+    → is_inside (range pointer.address size) block.addresses ≡ true
+    → PointerImage mir linear pointer size
+pointer_image mir linear pointer size memory id block provenance found live inside =
+    let image = memory.blocks id block found live in
+    record {
+      id = id;
+      block = block;
+      provenance = provenance;
+      found = found;
+      live = live;
+      inside = inside;
+      fits = subrange_fits block linear pointer.address size image inside;
+      image = image;
+      bytes = subrange_byte block linear pointer.address size image inside;
+    }
 
 -- A successful allocation keeps the previous image, adds a separately
 -- witnessed image for the new block, and returns a pointer whose provenance
@@ -125,26 +176,16 @@ allocate_matches target mir linear new align image new_image live nonzero aligne
     let appended : MemoryImage (mir ++ [ new ]) linear = record {
       page_limit = image.page_limit;
       blocks = λ id block found is_live.
-        append_blocks mir linear new image new_image id block found is_live;
+          append_blocks mir linear new image new_image id block found is_live;
     } in
     let new_found : get_elem? (mir ++ [ new ]) (length mir) ≡ some new =
       grind_qf only (get_after_add mir (length mir) new) in
-    let new_pointer : PointerImage (mir ++ [ new ]) linear
-        (pointer_into (length mir) new.addresses.start) new.addresses.size = record {
-      id = length mir;
-      block = new;
-      provenance = refl;
-      found = new_found;
-      live = live;
-      inside = grind_qf;
-      fits = new_image.fits;
-      image = new_image;
-      bytes = λ offset small. new_image.bytes offset small;
-    } in
     record {
       allocated = rw (start_ok, space, clear) refl;
       memory = appended;
-      pointer = new_pointer;
+      pointer =
+          pointer_image (mir ++ [ new ]) linear (pointer_into (length mir) new.addresses.start)
+            new.addresses.size appended (length mir) new refl new_found live grind_qf;
     }
 
 pub pointer_fits : (mir : MirMemory) (linear : WasmMemory) (pointer : Pointer) (size : ℕ)
@@ -163,39 +204,50 @@ put_at : (linear : WasmMemory) (address value q : ℕ)
     → (put linear address value).contents q ≡ value % 256
 put_at linear address value q selected = rw selected refl
 
-put_initialized_at :
-    (block : Block) (linear : WasmMemory) (address value number : ℕ) (provenance : Provenance)
+-- Only offset zero of the MIR byte function is read by a one-byte store.
+-- Use the same argument for initialized bytes and uninitialized padding.
+abbrev updated_block : Block → ℕ → Bytes → Block
+updated_block block address bytes = record block {
+  contents = overwrite (range address 1) bytes block.contents;
+}
+
+put_byte_at :
+    (block : Block) (linear : WasmMemory) (address value : ℕ) (bytes : Bytes)
     (image : BlockImage block linear)
-    → value % 256 ≡ number % 256
-    → (offset : ℕ)
-    → offset < block.addresses.size
+    → ByteImage (bytes 0) (value % 256)
+    → (offset : ℕ) → offset < block.addresses.size
     → ByteImage
-        ((record block {
-          contents = overwrite (range address 1) (λ _. byte number provenance) block.contents;
-        }).contents (block.addresses.start + offset))
+        ((updated_block block address bytes).contents (block.addresses.start + offset))
         ((put linear address value).contents (block.addresses.start + offset))
-put_initialized_at block linear address value number provenance image equal offset small =
+put_byte_at block linear address value bytes image equal offset small =
     go (eqb address (block.addresses.start + offset)) refl
   where
-    go : (choice : Bool) → eqb address (block.addresses.start + offset) ≡ choice
+    q : ℕ
+    q = block.addresses.start + offset
+
+    go : (choice : Bool)
+        → eqb address q ≡ choice
         → ByteImage
-            ((record block {
-              contents = overwrite (range address 1) (λ _. byte number provenance) block.contents;
-            }).contents (block.addresses.start + offset))
-            ((put linear address value).contents (block.addresses.start + offset))
+            ((updated_block block address bytes).contents q)
+            ((put linear address value).contents q)
     go true selected =
-      let written :
-          (put linear address value).contents (block.addresses.start + offset)
-            ≡ value % 256 = put_at linear address value (block.addresses.start + offset) selected in
-      grind_qf only (selected, written, equal)
+        let inside : in_range (range address 1) q ≡ true = grind_qf only selected in
+        let index : q - address ≡ 0 = grind_qf only selected in
+        rw (inside, index, put_at linear address value q selected) equal
     go false selected =
-      let outside :
-          in_range (range address 1) (block.addresses.start + offset) ≡ false =
-        grind_qf only selected in
-      let unchanged :
-          (put linear address value).contents (block.addresses.start + offset)
-            ≡ linear.contents (block.addresses.start + offset) = rw selected refl in
-      grind_qf only (outside, unchanged, image.bytes offset small)
+        let outside : in_range (range address 1) q ≡ false = grind_qf only selected in
+        rw (outside, selected) (image.bytes offset small)
+
+put_byte_matches :
+    (block : Block) (linear : WasmMemory) (address value : ℕ) (bytes : Bytes)
+    (image : BlockImage block linear)
+    → ByteImage (bytes 0) (value % 256)
+    → BlockImage (updated_block block address bytes) (put linear address value)
+put_byte_matches block linear address value bytes image equal = record {
+  fits = image.fits;
+  no_holes = image.no_holes;
+  bytes = put_byte_at block linear address value bytes image equal;
+}
 
 pub put_initialized_matches :
     (block : Block) (linear : WasmMemory) (address value number : ℕ) (provenance : Provenance)
@@ -207,60 +259,17 @@ pub put_initialized_matches :
           contents = overwrite (range address 1) (λ _. byte number provenance) block.contents;
         })
         (put linear address value)
-put_initialized_matches block linear address value number provenance image inside equal = record {
-  fits = image.fits;
-  no_holes = image.no_holes;
-  bytes = λ offset small.
-    put_initialized_at block linear address value number provenance image equal offset small;
-}
-
-put_uninit_at :
-    (block : Block) (linear : WasmMemory) (address value : ℕ)
-    (image : BlockImage block linear)
-    → (offset : ℕ)
-    → offset < block.addresses.size
-    → ByteImage
-        ((record block {
-          contents = overwrite (range address 1) (λ _. uninit) block.contents;
-        }).contents (block.addresses.start + offset))
-        ((put linear address value).contents (block.addresses.start + offset))
-put_uninit_at block linear address value image offset small =
-    go (eqb address (block.addresses.start + offset)) refl
-  where
-    go : (choice : Bool) → eqb address (block.addresses.start + offset) ≡ choice
-        → ByteImage
-            ((record block {
-              contents = overwrite (range address 1) (λ _. uninit) block.contents;
-            }).contents (block.addresses.start + offset))
-            ((put linear address value).contents (block.addresses.start + offset))
-    go true selected =
-      let inside :
-          in_range (range address 1) (block.addresses.start + offset) ≡ true =
-        grind_qf only selected in
-      rw inside tt
-    go false selected =
-      let outside :
-          in_range (range address 1) (block.addresses.start + offset) ≡ false =
-        grind_qf only selected in
-      let unchanged :
-          (put linear address value).contents (block.addresses.start + offset)
-            ≡ linear.contents (block.addresses.start + offset) = rw selected refl in
-      grind_qf only (outside, unchanged, image.bytes offset small)
+put_initialized_matches block linear address value number provenance image inside equal =
+    put_byte_matches block linear address value (λ _. byte number provenance) image equal
 
 pub put_uninit_matches :
-    (block : Block) (linear : WasmMemory) (address value : ℕ)
-    (image : BlockImage block linear)
+    (block : Block) (linear : WasmMemory) (address value : ℕ) (image : BlockImage block linear)
     → is_inside (range address 1) block.addresses ≡ true
     → BlockImage
-        (record block {
-          contents = overwrite (range address 1) (λ _. uninit) block.contents;
-        })
+        (record block { contents = overwrite (range address 1) (λ _. uninit) block.contents })
         (put linear address value)
-put_uninit_matches block linear address value image inside = record {
-  fits = image.fits;
-  no_holes = image.no_holes;
-  bytes = λ offset small. put_uninit_at block linear address value image offset small;
-}
+put_uninit_matches block linear address value image inside =
+    put_byte_matches block linear address value (λ _. uninit) image tt
 
 byte_transport :
     (source : Byte) (actual next : ℕ)
@@ -445,8 +454,7 @@ load_bytes_matches mir linear pointer size align witness nonzero aligned =
         witness.image.no_holes)
       refl
 
--- The successful MIR store exposes its exact block update.  A later
--- refinement can pair `after` with `put` or `put_word` on the Wasm side.
+-- The successful MIR store exposes its exact block update for any positive size.
 pub store_bytes_matches :
     (mir : MirMemory) (linear : WasmMemory) (pointer : Pointer) (size align : ℕ) (bytes : Bytes)
     (witness : PointerImage mir linear pointer size)
@@ -463,3 +471,61 @@ store_bytes_matches mir linear pointer size align bytes witness nonzero aligned 
     rw (aligned, not_empty, witness.provenance, witness.found, witness.live, witness.inside,
         witness.image.no_holes, writable)
       refl
+
+abbrev pub after_store : (mir : MirMemory) (linear : WasmMemory) (pointer : Pointer)
+    → PointerImage mir linear pointer 1
+    → Bytes
+    → MirMemory
+after_store mir linear pointer w bytes = set mir w.id (updated_block w.block pointer.address bytes)
+
+pub found_after_store :
+    (mir : MirMemory) (linear : WasmMemory) (pointer : Pointer)
+    (w : PointerImage mir linear pointer 1) (bytes : Bytes)
+    → get_elem? (after_store mir linear pointer w bytes) w.id
+      ≡ some (updated_block w.block pointer.address bytes)
+found_after_store mir linear pointer w bytes =
+    let new = updated_block w.block pointer.address bytes in
+    grind_qf only (get_after_set mir w.id w.id w.block new w.found)
+
+-- Reuse the same pointer for the next operation without asking the caller
+-- to re-establish provenance, bounds or the updated block's contents.
+abbrev pub pointer_after_store :
+    (mir : MirMemory) (linear : WasmMemory) (pointer : Pointer)
+    (w : PointerImage mir linear pointer 1) (bytes : Bytes) (value : ℕ)
+    → MemoryStateImage (after_store mir linear pointer w bytes) (put linear pointer.address value)
+    → PointerImage
+        (after_store mir linear pointer w bytes)
+        (put linear pointer.address value)
+        pointer 1
+pointer_after_store mir linear pointer w bytes value state =
+    pointer_image (after_store mir linear pointer w bytes) (put linear pointer.address value)
+      pointer 1 state.image w.id (updated_block w.block pointer.address bytes) w.provenance
+      (found_after_store mir linear pointer w bytes) w.live w.inside
+
+-- A one-byte store preserves the complete state image. Both the unchanged
+-- blocks and the new non-overlap proof follow from the pre-state.
+pub store8_matches :
+    (target : Target) (mir : MirMemory) (linear : WasmMemory) (pointer : Pointer) (align value : ℕ)
+    (bytes : Bytes) (state : MemoryStateImage mir linear) (w : PointerImage mir linear pointer 1)
+    → eqb (pointer.address % align) 0 ≡ true
+    → w.block.writable ≡ true
+    → ByteImage (bytes 0) (value % 256)
+    → (perform_memory target (store pointer 1 align bytes) tt mir
+        ≡ done (tt, after_store mir linear pointer w bytes))
+      × MemoryStateImage (after_store mir linear pointer w bytes) (put linear pointer.address value)
+store8_matches target mir linear pointer align value bytes state w aligned writable equal =
+    let new = updated_block w.block pointer.address bytes in
+    let after = set mir w.id new in
+    let operation = store pointer 1 align bytes in
+    let stored = store_bytes_matches mir linear pointer 1 align bytes w omega aligned writable in
+    let performed : perform_memory target operation tt mir ≡ done (tt, after) = rw stored refl in
+    let disjoint = stays_disjoint target operation tt mir after tt performed state.disjoint in
+    let written = put_byte_matches w.block linear pointer.address value bytes w.image equal in
+    (performed,
+      memory_state_image_after_put mir linear w.id w.block new pointer.address value state w.found
+        w.live written
+        (λ other block found live apart.
+          block_image_after_put_disjoint mir linear pointer.address value w.id other w.block block
+            state.disjoint w.found found w.live live w.image
+            (state.image.blocks other block found live) apart w.inside)
+        disjoint)

@@ -4,43 +4,55 @@
 from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌<◌
 from RattleDenotation.Context use Context
 from RattleDenotation.Expressions use update
-from RattleLanguage.Bytes use end_of, from_offset, is_inside, overwrite, range
+from RattleDenotation.Operations use on_world, plain
+from RattleDenotation.Program use Program
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use
+    Bytes as MirBytes, end_of, from_list, from_offset, is_inside, overwrite, range
+from RattleLanguage.MemoryOp use load as mir_load, store as mir_store
 from RattleLanguage.Options use all
 from RattleLanguage.Syntax use
-    Statement, Ty, assign, binary, constant, copy, eq as equal, operand, skip, u32, ◌⨾◌
+    Statement, Ty, assign, binary, constant, copy, eq as equal, operand, skip, u32, u8, ◌⨾◌
 from RattleLanguage.Target use address_space, x86_64
-from RattleLanguage.Value use Pointer, bool, byte, no_provenance, uninit
-from RattleMachine.History use empty_history
-from RattleMachine.Machine use running
+from RattleLanguage.Value use Pointer, bool, byte, int, no_provenance, uninit
+from RattleMachine.History use History, empty_history, record_access
+from RattleMachine.Machine use halts, returned as mir_returned, running
+from RattleMachine.Thread use Computation, at_node
+from RattleMachine.World use World
 from RattleMemory.Memory use
     Block, Memory as MirMemory, is_clear_of, load_bytes, new_block, pages, pointer_into, store_bytes
 from RattleMemory.Proofs.Memory use Disjoint
 from RattleMemory.Result use done
+from RattleTrees.Node use op, ret
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use node, pure
+from RattleWasm.ByteAccess use access, prepend_access, read, requesting, write
+from RattleWasm.Invariant use MemoryRelation
 from RattleWasm.LinearMemory use
     AllocationImage, BlockImage, ByteImage, MemoryImage, MemoryStateImage, PointerImage,
-    allocate_matches,
-    byte_after_put, load8_matches, load_bytes_matches, put_initialized_matches,
-    put_uninit_matches, memory_image_after_put, memory_state_image_after_put,
-    block_image_after_put_disjoint, store_bytes_matches, word_after_put_word, word_matches
-from RattleWasm.Invariant use MemoryRelation
+    after_store, allocate_matches, byte_after_put, load8_matches, load_bytes_matches,
+    pointer_after_store, pointer_image as locate, put_initialized_matches, put_uninit_matches,
+    store8_matches, store_bytes_matches, word_after_put_word, word_matches
 from RattleWasm.Locals use
     Agrees, Layout, Prefix, assign_local, bit, combine, equality, is_word, literal, load, local,
     sequence, single
 from RattleWasm.Machine use
-    State, Store, active, frame, invalid, launch, returned, run, stopped, trapped
+    State, Store, active, exited, frame, invalid, launch, returned, run, stopped, trapped
 from RattleWasm.Memory use
     Memory as WasmMemory, byte as wasm_byte, empty, put, put_word, word as wasm_word
 from RattleWasm.Module use
-    Bytes, Code, add, block, br, br_if, call, const, defined, discard, encode, end_block, eq,
-    global_set, if_then, load32, load8, local_get, local_set, loop, otherwise, return, store32,
-    store8, unreachable
+    Bytes, Code, Image, add, block, br, br_if, call, const, defined, discard, encode, end_block,
+    envelope, eq, exit_host, global_set, if_then, load32, load8, local_get, local_set, loop,
+    otherwise, return, store32, store8, unreachable
 from RattleWasm.Packed use decode
 from RattleWasm.Scalar use value
+from RattleWasm.Simulation use Path, finish, last, schedule, segment
 from native.Bool use eqb, ltb
 from native.List use set
 from std.Bool use false, true
 from std.List use [], ◌++◌, ◌∷◌
-from std.Option use none, none-ne-some, some
+from std.Logic use inl
+from std.Option use none, some
 from std.Path use refl, subst, sym, ◌≡◌
 
 abbrev store : Store
@@ -158,8 +170,7 @@ truncated : decode [ 7, 0, 0, 0, 0, 0, 0, 0, 0, 0 ] ≡ none
 truncated = refl
 
 -- A concrete provenance-aware block can be erased to a Wasm linear address
--- once its range and bytes fit. The relation is independent of the scalar
--- instruction proofs above and is the boundary for later load/store rules.
+-- once its range and bytes fit.
 abbrev memory_block : Block
 memory_block = new_block pages (range 0 4) λ _. byte 0 no_provenance
 
@@ -175,45 +186,23 @@ wasm_pointer = pointer_into 0 0
 block_image : BlockImage memory_block linear_memory
 block_image = record { fits = grind_qf; no_holes = refl; bytes = λ offset small. refl }
 
-pointer_image : PointerImage mir_memory linear_memory wasm_pointer 4
-pointer_image = record {
-  id = 0;
-  block = memory_block;
-  provenance = refl;
-  found = refl;
-  live = refl;
-  inside = refl;
-  fits = grind_qf;
-  image = block_image;
-  bytes = λ offset small. refl;
-}
-
-pointer_image_one : PointerImage mir_memory linear_memory wasm_pointer 1
-pointer_image_one = record {
-  id = 0;
-  block = memory_block;
-  provenance = refl;
-  found = refl;
-  live = refl;
-  inside = refl;
-  fits = grind_qf;
-  image = block_image;
-  bytes = λ offset small. refl;
-}
-
-empty_memory_image : MemoryImage [] linear_memory
-empty_memory_image = record {
-  page_limit = omega;
-  blocks = λ id block absent live. absurd (none-ne-some block absent);
-}
-
 base_memory_image : MemoryImage mir_memory linear_memory
 base_memory_image = record {
   page_limit = omega;
   blocks = λ id block found live.
-    let same : block ≡ memory_block = grind_qf only found in
-    subst (λ b. BlockImage b linear_memory) (sym same) block_image;
+      let same : block ≡ memory_block = grind_qf only found in
+      subst (λ b. BlockImage b linear_memory) (sym same) block_image;
 }
+
+abbrev pointer_image : PointerImage mir_memory linear_memory wasm_pointer 4
+pointer_image =
+    locate mir_memory linear_memory wasm_pointer 4 base_memory_image 0 memory_block refl refl refl
+      refl
+
+abbrev pointer_image_one : PointerImage mir_memory linear_memory wasm_pointer 1
+pointer_image_one =
+    locate mir_memory linear_memory wasm_pointer 1 base_memory_image 0 memory_block refl refl refl
+      refl
 
 memory_disjoint : Disjoint mir_memory
 memory_disjoint i j address has_i has_j = grind_qf only (has_i, has_j)
@@ -223,7 +212,8 @@ base_memory_state_image = record { image = base_memory_image; disjoint = memory_
 
 memory_state_relation :
     MemoryRelation
-      (running [] (record { memory = mir_memory; history = empty_history; sleepers = []; trace = [] }))
+      (running []
+        (record { memory = mir_memory; history = empty_history; sleepers = []; trace = [] }))
       (active (record { globals = []; memory = linear_memory }) (frame [] [] false) [])
 memory_state_relation = base_memory_state_image
 
@@ -231,34 +221,28 @@ abbrev allocation_block : Block
 allocation_block = new_block pages (range 4 4) λ _. byte 0 no_provenance
 
 abbrev allocation_block_image : BlockImage allocation_block linear_memory
-allocation_block_image = record {
-  fits = grind_qf;
-  no_holes = refl;
-  bytes = λ offset small. refl;
-}
+allocation_block_image = record { fits = refl; no_holes = refl; bytes = λ offset small. refl }
 
 allocation : AllocationImage x86_64 mir_memory linear_memory allocation_block 4
 allocation =
-  let live : allocation_block.live ≡ true = grind_qf in
-  let nonzero : ltb 0 allocation_block.addresses.start ≡ true = grind_qf in
-  let aligned : eqb (allocation_block.addresses.start % 4) 0 ≡ true = grind_qf in
-  let space : ltb (end_of allocation_block.addresses) (address_space x86_64) ≡ true = grind_qf in
-  let clear : all (is_clear_of allocation_block.addresses) mir_memory ≡ true = grind_qf in
-  allocate_matches x86_64 mir_memory linear_memory allocation_block 4
-    base_memory_image allocation_block_image live nonzero aligned space clear
+    let live : allocation_block.live ≡ true = grind_qf in
+    let nonzero : ltb 0 allocation_block.addresses.start ≡ true = grind_qf in
+    let aligned : eqb (allocation_block.addresses.start % 4) 0 ≡ true = grind_qf in
+    let space : ltb (end_of allocation_block.addresses) (address_space x86_64) ≡ true = grind_qf in
+    let clear : all (is_clear_of allocation_block.addresses) mir_memory ≡ true = grind_qf in
+    allocate_matches x86_64 mir_memory linear_memory allocation_block 4 base_memory_image
+      allocation_block_image live nonzero aligned space clear
 
 loaded_byte :
     ByteImage
       (memory_block.contents wasm_pointer.address)
       (wasm_byte linear_memory wasm_pointer.address)
-unfolding pointer_image
 loaded_byte = load8_matches mir_memory linear_memory wasm_pointer 4 pointer_image omega
 
 loaded_bytes :
     load_bytes mir_memory wasm_pointer 4 1
     ≡ done
         (overwrite (range 0 4) (from_offset wasm_pointer.address memory_block.contents) λ _. uninit)
-unfolding pointer_image
 loaded_bytes =
     let aligned : eqb (wasm_pointer.address % 1) 0 ≡ true = grind_qf in
     load_bytes_matches mir_memory linear_memory wasm_pointer 4 1 pointer_image omega aligned
@@ -278,7 +262,6 @@ stored_mir :
         set mir_memory 0 (record memory_block {
           contents = overwrite (range 0 1) (λ _. byte 7 no_provenance) memory_block.contents;
         }))
-unfolding pointer_image_one
 stored_mir =
     store_bytes_matches mir_memory linear_memory wasm_pointer 1 1 (λ _. byte 7 no_provenance)
       pointer_image_one omega grind_qf grind_qf
@@ -295,61 +278,112 @@ stored_initialized_image =
 
 stored_uninit_image :
     BlockImage
-      (record memory_block {
-        contents = overwrite (range 0 1) (λ _. uninit) memory_block.contents;
-      })
+      (record memory_block { contents = overwrite (range 0 1) (λ _. uninit) memory_block.contents })
       (put linear_memory 0 7)
 stored_uninit_image =
     let inside : is_inside (range 0 1) memory_block.addresses ≡ true = grind_qf in
     put_uninit_matches memory_block linear_memory 0 7 block_image inside
-
-stored_memory_image :
-    MemoryImage
-      (set mir_memory 0 (record memory_block {
-        contents = overwrite (range 0 1) (λ _. byte 7 no_provenance) memory_block.contents;
-      }))
-      (put linear_memory 0 7)
-stored_memory_image =
-    let live : (record memory_block {
-        contents = overwrite (range 0 1) (λ _. byte 7 no_provenance) memory_block.contents;
-      }).live ≡ true = grind_qf in
-    memory_image_after_put mir_memory linear_memory 0 memory_block
-      (record memory_block {
-        contents = overwrite (range 0 1) (λ _. byte 7 no_provenance) memory_block.contents;
-      })
-      0 7 base_memory_image refl live stored_initialized_image
-      (λ other block found live apart.
-        let image = base_memory_image.blocks other block found live in
-        let inside : is_inside (range 0 1) memory_block.addresses ≡ true = grind_qf in
-        block_image_after_put_disjoint mir_memory linear_memory 0 7 0 other memory_block block
-          memory_disjoint refl found (grind_qf) live block_image image apart inside)
-
-stored_memory_disjoint :
-    Disjoint
-      (set mir_memory 0 (record memory_block {
-        contents = overwrite (range 0 1) (λ _. byte 7 no_provenance) memory_block.contents;
-      }))
-stored_memory_disjoint i j address has_i has_j = grind_qf only (has_i, has_j)
 
 stored_memory_state_image :
     MemoryStateImage
       (set mir_memory 0 (record memory_block {
         contents = overwrite (range 0 1) (λ _. byte 7 no_provenance) memory_block.contents;
       }))
-      (put linear_memory 0 7)
+      (put linear_memory 0 263)
 stored_memory_state_image =
-    let updated : Block = record memory_block {
-      contents = overwrite (range 0 1) (λ _. byte 7 no_provenance) memory_block.contents;
-    } in
-    let live : updated.live ≡ true = grind_qf in
-    memory_state_image_after_put mir_memory linear_memory 0 memory_block updated 0 7
-      base_memory_state_image refl live stored_initialized_image
-      (λ other block found live apart.
-        let image = base_memory_image.blocks other block found live in
-        let inside : is_inside (range 0 1) memory_block.addresses ≡ true = grind_qf in
-        block_image_after_put_disjoint mir_memory linear_memory 0 7 0 other memory_block block
-          memory_disjoint refl found (grind_qf) live block_image image apart inside)
-      stored_memory_disjoint
+    (store8_matches x86_64 mir_memory linear_memory wasm_pointer 1 263 (λ _. byte 7 no_provenance)
+      base_memory_state_image pointer_image_one refl refl refl).1
+
+-- The second live block starts immediately after the first. Store at its
+-- first address and recover the image of the neighboring block.
+abbrev two_blocks : MirMemory
+two_blocks = mir_memory ++ [ allocation_block ]
+
+two_disjoint : Disjoint two_blocks
+two_disjoint i j address has_i has_j = grind_qf only (has_i, has_j)
+
+abbrev two_images : MemoryStateImage two_blocks linear_memory
+two_images = record { image = allocation.memory; disjoint = two_disjoint }
+
+abbrev second_pointer : PointerImage two_blocks linear_memory (pointer_into 1 4) 1
+second_pointer =
+    locate two_blocks linear_memory (pointer_into 1 4) 1 two_images.image 1 allocation_block refl
+      refl refl refl
+
+neighbor : BlockImage memory_block (put linear_memory 4 255)
+neighbor =
+    let stored =
+      store8_matches x86_64 two_blocks linear_memory (pointer_into 1 4) 4 255 (λ _. uninit)
+        two_images second_pointer refl refl tt in
+    stored.1.image.blocks 0 memory_block refl refl
+
+-- Starting at a pair of memory requests, write 263 as a byte at 3 + 1,
+-- read it at 2 + 2 and pass the result to proc_exit. Both accesses run
+-- through the real history check, including the read after the write.
+abbrev two_world : World
+two_world = record { memory = two_blocks; history = empty_history; sleepers = []; trace = [] }
+
+abbrev payload : MirBytes
+payload = from_list [ byte 7 no_provenance ]
+
+abbrev exit_byte : MirBytes → Computation
+exit_byte bytes = pure (int u8 (pos (elim (bytes 0) [ byte n _ ↦ n | uninit ↦ 0 ])))
+
+abbrev read_back : Unit {0} → Computation
+read_back _ = node (op (inl (on_world (plain (mir_load (pointer_into 1 4) 1 1)))) exit_byte)
+
+-- The integration test checks the complete WABT file against this image.
+-- The first three constants prepare the operand stack for the MIR requests.
+abbrev byte_program : Image
+byte_program =
+    [ exit_host, defined 0 0 false [ const 2, const 3, const 263, store8 1, load8 2, call 0 ] ]
+
+abbrev byte_store : Store
+byte_store = record store { globals = [ 1040, 1024 ] }
+
+abbrev byte_binary : Bytes
+byte_binary = envelope [ 2, 96, 0, 0, 96, 1, 127, 0 ] [ 1, 0 ] [] 1040 1 byte_program
+
+abbrev BytePath : Program → Type 0
+BytePath p =
+    Path p byte_program
+      (requesting (mir_store (pointer_into 1 4) 1 1 payload) read_back [] two_world)
+      (run byte_program 3 (launch byte_program byte_store 1))
+
+pub record ByteCheck (file : Bytes) : Type 0 where
+  pub encoded : file ≡ byte_binary
+  pub executes :
+      run byte_program 6 (launch byte_program byte_store 1)
+      ≡ stopped (record byte_store { memory = put linear_memory 4 263 }) (exited 7)
+  pub path : (p : Program) → BytePath p
+
+pub byte_path : (p : Program) → BytePath p
+byte_path p =
+    let pointer = pointer_into 1 4 in
+    let written : (h : History) × (record_access 0 (access 1 pointer true) empty_history ≡ done h) =
+      (_, refl) in
+    let pending = record (frame [ load8 2, call 0 ] [] false) { stack = [ 2 ] } in
+    let first =
+      write p byte_program two_world byte_store pointer 1 3 1 two_images second_pointer refl refl
+        refl [] pending [] payload 263 read_back written.0 refl refl written.1 in
+    prepend_access first λ memory.
+      let world = record two_world {
+        memory = after_store two_blocks linear_memory pointer second_pointer payload;
+        history = written.0;
+      } in
+      let s = record byte_store { memory = put linear_memory 4 263 } in
+      let current =
+        pointer_after_store two_blocks linear_memory pointer second_pointer payload 263 memory in
+      let second =
+        read p byte_program world s pointer 1 2 2 memory current refl refl refl []
+          (frame [ call 0 ] [] false) [] exit_byte _ refl in
+      rw (root-node (op (inl (on_world (plain (mir_load pointer 1 1)))) exit_byte)) (
+        prepend_access second.1 λ final.
+          let result = int u8 (pos 7) in
+          rw (root-node (ret result)) (
+            segment {after = last 7} final
+              (schedule refl (halts (at_node (ret result) []) (mir_returned result) refl)) 0
+              (finish (omega, refl))))
 
 two_assignments : (c : Context) (scratch a b : ℕ)
     → a < 4294967296

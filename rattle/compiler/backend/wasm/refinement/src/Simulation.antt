@@ -12,7 +12,7 @@ from RattleMachine.Machine use
     State, StepBy, Steps, first_step, halted, is_asleep, no_steps, returned, running, schedules
 from RattleMachine.Thread use Thread
 from RattleMachine.World use World
-from RattleWasm.Invariant use Relation, StateInvariant
+from RattleWasm.Invariant use MemoryRelation, MemoryStateInvariant, Relation
 from RattleWasm.Machine use
     Frame, Image, Outcome, State as Wasm, Store, active, exited, invalid, returned as normal, run,
     step, stopped
@@ -54,10 +54,10 @@ Next _ _ _ m (stopped _ result) = Matches m result
 Next _ _ _ _ invalid = ⊥
 
 pub record Simulation (source : Source) (image : Image) (entry : Wasm) : Type 1 where
-  pub invariant : StateInvariant source image entry
+  pub states : MemoryStateInvariant source image entry
   pub advance : (m : State) (s : Wasm)
-      → invariant.relation m s
-      → Next source.program image invariant.relation m s
+      → states.invariant.relation m s
+      → Next source.program image states.invariant.relation m s
 
 -- Finite certificates can also be assembled from individual segments.
 pub data Path (p : Program) (image : Image) : State → Wasm → Type 0 where
@@ -65,62 +65,94 @@ pub data Path (p : Program) (image : Image) : State → Wasm → Type 0 where
       → Matches m result
       → Path p image m (stopped store result)
   segment : {m after : State} {store : Store} {f : Frame} {callers : List Frame}
+      → MemoryRelation m (active store f callers)
       → Move p m after
       → (delay : ℕ) → Path p image after (run image delay (step image (active store f callers)))
       → Path p image m (active store f callers)
+
+pub path_memory :
+    {p : Program} {image : Image} (m : State) (s : Wasm) → Path p image m s → MemoryRelation m s
+path_memory _ _ (finish _) = tt
+path_memory _ _ (segment memory _ _ _) = memory
 
 pub from_path : {p : Program} {image : Image} (m : State) (s : Wasm)
     → Path p image m s
     → Next p image (Path p image) m s
 from_path _ _ (finish end) = end
-from_path _ _ (segment move delay next) = (_, move, delay, next)
+from_path _ _ (segment _ move delay next) = (_, move, delay, next)
+
+pub simulate_path : (source : Source) (image : Image) (entry : Wasm) (initial : State)
+    → StartsIn source initial
+    → Path source.program image initial entry
+    → Simulation source image entry
+simulate_path source image entry initial starts path = record {
+  states = record {
+    invariant = record {
+      initial = initial;
+      starts = starts;
+      relation = Path source.program image;
+      at_start = path;
+    };
+    memory = path_memory;
+  };
+  advance = from_path;
+}
 
 abbrev steady : (image : Image) (n : ℕ) (s : Wasm) → step image s ≡ s → run image n s ≡ s
 steady _ zero _ _ = refl
 steady image (suc n) s same = rw same (steady image n s same)
 
 mod _ {source : Source} {image : Image} {entry : Wasm} (sim : Simulation source image entry) where
+  -- During a delay the two memories may differ. The image is required at
+  -- exactly the state where the control relation resumes.
   abbrev pub Pending : Relation
-  Pending m s = (delay : ℕ) × sim.invariant.relation m (run image delay s)
+  Pending m s =
+      (delay : ℕ) × sim.states.invariant.relation m (run image delay s)
+      × MemoryRelation m (run image delay s)
 
   -- The remaining delay is a decreasing rank for silent Wasm steps.
   pub follow : (fuel : ℕ) (m : State) (s : Wasm)
       → Pending m s
       → (after : State) × Steps source.program m after × Pending after (run image fuel s)
   follow zero m s inv = (m, no_steps m, inv)
-  follow (suc n) m s (suc d, later) = follow n m (step image s) (d, later)
-  follow (suc n) m (active store f callers) (zero, here) =
+  follow (suc n) m s (suc d, later, memory) = follow n m (step image s) (d, later, memory)
+  follow (suc n) m (active store f callers) (zero, here, _) =
       let s = active store f callers in
       let more = sim.advance m s here in
-      let rest = follow n more.0 (step image s) (more.2, more.3) in
+      let memory = sim.states.memory more.0 (run image more.2 (step image s)) more.3 in
+      let rest = follow n more.0 (step image s) (more.2, more.3, memory) in
       (rest.0, prepend more.1 rest.1, rest.2)
-  follow (suc n) m (stopped store result) (zero, here) = follow n m (stopped store result) (0, here)
-  follow (suc n) m invalid (zero, here) = absurd (sim.advance m invalid here)
+  follow (suc n) m (stopped store result) (zero, here, memory) =
+      follow n m (stopped store result) (0, here, memory)
+  follow (suc n) m invalid (zero, here, _) = absurd (sim.advance m invalid here)
 
   abbrev pub Explained : Wasm → Type 0
   Explained (active store f callers) =
-      (after : State) × Steps source.program sim.invariant.initial after
+      (after : State) × Steps source.program sim.states.invariant.initial after
       × Pending after (active store f callers)
   Explained invalid = ⊥
   Explained (stopped _ result) =
-      (after : State) × Steps source.program sim.invariant.initial after × Matches after result
+      (after : State) × Steps source.program sim.states.invariant.initial after
+      × Matches after result
 
   finish_at : (s : Wasm) (m : State)
-      → Steps source.program sim.invariant.initial m
+      → Steps source.program sim.states.invariant.initial m
       → Pending m s
       → Explained s
   finish_at (active _ _ _) m steps pending = (m, steps, pending)
-  finish_at invalid m _ (d, later) =
-      absurd (
-        sim.advance m invalid
-          (subst (sim.invariant.relation m) (steady image d invalid refl) later))
-  finish_at (stopped store result) m path (d, later) =
+  finish_at invalid m _ (d, later, _) = absurd (
+      sim.advance m invalid
+        (subst (sim.states.invariant.relation m) (steady image d invalid refl) later))
+  finish_at (stopped store result) m path (d, later, _) =
       let s = stopped store result in
-      (m, path, sim.advance m s (subst (sim.invariant.relation m) (steady image d s refl) later))
+      (m, path,
+        sim.advance m s (subst (sim.states.invariant.relation m) (steady image d s refl) later))
 
   pub explains : (fuel : ℕ) → Explained (run image fuel entry)
   explains fuel =
-      let path = follow fuel sim.invariant.initial entry (0, sim.invariant.at_start) in
+      let inv = sim.states.invariant in
+      let memory = sim.states.memory inv.initial entry inv.at_start in
+      let path = follow fuel inv.initial entry (0, inv.at_start, memory) in
       finish_at (run image fuel entry) path.0 path.1 path.2
 
 pub data Exits : Wasm → ℕ → Type 0 where
@@ -138,14 +170,15 @@ mod _ {source : Source} {image : Image} {entry : Wasm} (sim : Simulation source 
   ended : {s : Wasm} {code : ℕ}
       → Exits s code
       → Explained sim s
-      → Steps source.program sim.invariant.initial (last code)
-  ended success (m, steps, equal) = subst (Steps source.program sim.invariant.initial) equal steps
+      → Steps source.program sim.states.invariant.initial (last code)
+  ended success (m, steps, equal) =
+      subst (Steps source.program sim.states.invariant.initial) equal steps
   ended host (m, steps, matched) =
-      subst (Steps source.program sim.invariant.initial) matched.1 steps
+      subst (Steps source.program sim.states.invariant.initial) matched.1 steps
 
   pub allowed : (fuel code : ℕ)
       → Exits (run image fuel entry) code
       → Allows source (λ _ _. false) (terminal code [])
   allowed fuel code end =
-      finished source sim.invariant.initial sim.invariant.starts code [] (λ _ _. refl)
+      finished source sim.states.invariant.initial sim.states.invariant.starts code [] (λ _ _. refl)
         (ended end (explains sim fuel))

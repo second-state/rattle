@@ -22,7 +22,7 @@ from RattleWasm.Leaf use ArithmeticCall, function
 from RattleWasm.Machine use Frame, Image, Store, active, run
 from RattleWasm.Module use call as invoke
 from RattleWasm.Scalar use value
-from RattleWasm.Simulation use Move, Path, compose, schedule, segment
+from RattleWasm.Simulation use Move, Path, compose, path_memory, schedule, segment
 from std.Bool use cond, false
 from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr
@@ -136,5 +136,6 @@ pub prepend_call : {op : BinaryOp} {image : Image} {index : ℕ}
 prepend_call {image = image} rule p id lookup a b left right w awake k ks s f back next =
     let result = rule p id lookup a b left right w awake k ks s f back in
     let later = running [ resumed (value result.0) k ks ] w in
-    segment {after = later} result.2 5
-      (subst (Path p image later) (sym result.3) (next result.0 result.1 result.4 result.2))
+    let tail = next result.0 result.1 result.4 result.2 in
+    let memory = path_memory later (active s (record f { stack = result.0 ∷ f.stack }) back) tail in
+    segment {after = later} memory result.2 5 (subst (Path p image later) (sym result.3) tail)
