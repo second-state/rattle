@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rattle handlers in a Rust server</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 44rem; margin: 2rem auto; padding: 0 1rem; }
+  h1 { font-size: 1.4rem; }
+  h2 { font-size: 1.1rem; margin-top: 2rem; }
+  input, textarea, button, select { font: inherit; padding: 0.35rem 0.5rem; }
+  input[type=text], textarea { width: 100%; box-sizing: border-box; }
+  .row { display: flex; gap: 0.5rem; margin: 0.5rem 0; flex-wrap: wrap; }
+  pre { background: #f3f3f3; color: #111; padding: 0.75rem; min-height: 1.5rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+  small { color: #555; }
+</style>
+<h1>Rattle handlers in a Rust server</h1>
+<p>Each button calls a Rattle function whose contract is proved. It runs in the WasmEdge that is linked into this server, which only passes the request on.</p>
+
+<h2><code>GET /fib/INDEX</code></h2>
+<div class="row">
+  <input type="text" id="index" aria-label="Index" value="186" style="width: 8rem">
+  <button id="fib">Fibonacci</button>
+</div>
+<pre id="fib-out" aria-live="polite"></pre>
+
+<h2><code>POST /upper</code>, <code>/reverse</code> and <code>/lines</code></h2>
+<textarea id="text" rows="3" aria-label="Text">Hello, WasmEdge
+from Rattle</textarea>
+<div class="row">
+  <button data-route="upper">Upper case</button>
+  <button data-route="reverse">Reverse</button>
+  <button data-route="lines">Count lines</button>
+</div>
+<pre id="api-out" aria-live="polite"></pre>
+<small>Each click starts a fresh instance of the WebAssembly module.</small>
+
+<script>
+  const show = async (target, response) => {
+    document.getElementById(target).textContent = `${response.status}\n${await response.text()}`;
+  };
+  document.getElementById("fib").onclick = async () => {
+    const index = encodeURIComponent(document.getElementById("index").value);
+    show("fib-out", await fetch(`/fib/${index}`));
+  };
+  for (const button of document.querySelectorAll("[data-route]")) {
+    button.onclick = async () => {
+      const body = document.getElementById("text").value;
+      show("api-out", await fetch(`/${button.dataset.route}`, { method: "POST", body }));
+    };
+  }
+</script>
+</html>

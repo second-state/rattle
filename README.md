@@ -1,31 +1,141 @@
-# Rattle
+# Rattle for WebAssembly
+
+This repository is the home of the WebAssembly compiler target for the [Rattle](https://github.com/anthropics/rattle) language. It is a fork of Rattle that adds a backend from Rattle's MIR to WebAssembly, a runtime on WASI, and examples and tests that run on [WasmEdge](https://github.com/WasmEdge/WasmEdge). The rest of Rattle is here as it was released: the language and its x86-64 Linux compiler, the AnTT proof assistant and the x86 model.
 
 Research preview. Not maintained and not accepting contributions.
 
 > [!WARNING]
-> Rattle is not security audited, so it should not be used for deployment or verification of untrusted or malicious code.
+> Rattle is not security audited, so it should not be used for deployment or verification of untrusted or malicious code. The WebAssembly backend and its runtime are tested, not proved. See [what is verified](#what-is-verified).
 
-Rattle is a Rust-like, dependently-typed language with the following goals:
-
-- **Correctness**: Rattle enables end-to-end verification of general-purpose programs, all the way down to their executable's bytes running on the target processor. It includes memory safety by default but scales up to functional correctness proofs of large systems, and it clearly states its assumptions on its environment.
-- **Fast compilation**: Rattle aims for 10x faster debug builds than Rust and fast incremental builds, with less than 100ms from an edit to a binary in incremental mode.
-- **Fast binaries**: Rattle is as expressive as Rust and is suitable for low-level systems programming, from OS kernels and drivers to language runtimes to distributed systems. It has a fully verified, self-hosted O3 backend that is competitive with LLVM O3.
-
-We built Rattle to enable the development of high-performance, general-purpose programs with strong correctness guarantees and a relatively small trusted codebase. Our design of Rattle is intended to scale to large codebases and with increasing model intelligence, where smarter models can assist with mechanizing the proofs for increasingly complex implementations. We believe formal verification of programs is a critical technology for enabling the correct and secure development of software when LLMs write most code.
-
-This repository contains several major artifacts:
-
-| Folder | Contents |
+| For WebAssembly | Contents |
 |---|---|
-| [`rattle/`](rattle/README.md) | The Rattle language: its compiler, program logic, standard library and examples |
-| [`antt/`](antt/README.md) | AnTT, the dependent type theory and proof assistant in which contracts and proofs are written |
-| [`x86-model/`](x86-model/README.md) | A formal model of x86 processors and Linux processes, in both Lean and AnTT |
+| [`rattle/compiler/backend/wasm`](rattle/compiler/backend/wasm/README.md) | The backend: a whole program's MIR to one module, with its limits and tests |
+| [`rattle/compiler/backend/wasm/refinement`](rattle/compiler/backend/wasm/refinement/README.md) | AnTT certificates that tie a module's exact bytes to MIR, so far for three small kinds of program |
+| `rattle/library/wasi` | The runtime: Linux's system calls answered with WASI's, and with WasmEdge's sockets |
+| [`rattle/wasm.sh`](rattle/wasm.sh) | The driver that compiles a source file or a Bazel label to a module |
+| [`rattle/examples/WASM.md`](rattle/examples/WASM.md) | The examples, and what is proved of each |
+| `rattle/tests/wasm` | The tests on WasmEdge, the build container and the SDK's packaging |
 
-## Quick start with WasmEdge
+## Run the WebAssembly examples
 
-Run a Rattle HTTP server from a single WebAssembly module. Install [WasmEdge 0.19.0](https://github.com/WasmEdge/WasmEdge/releases/tag/0.19.0) and [download the five prebuilt demos](https://github.com/second-state/rattle/releases/download/wasmedge-sdk-v1/rattle-wasmedge-demo.zip). You can skip building the Rattle compiler.
+A Rattle program compiles to one WebAssembly module for WASI preview 1, which runs wherever WasmEdge does. The Rattle compiler itself runs on x86-64 Linux with AVX2, so on other machines, such as a Mac with Apple silicon, it runs in Docker. Run the commands below from the root of a checkout.
 
-From the folder containing the ZIP, run these commands on a trusted network. The server listens on all interfaces.
+### 1. Install WasmEdge
+
+The examples are tested on [WasmEdge 0.19.0](https://github.com/WasmEdge/WasmEdge/releases/tag/0.19.0).
+
+```sh
+curl -sSf https://raw.githubusercontent.com/WasmEdge/WasmEdge/master/utils/install.sh | bash -s -- -v 0.19.0
+source $HOME/.wasmedge/env
+wasmedge --version         # wasmedge version 0.19.0
+```
+
+### 2. Compile a Rattle program in Docker
+
+[The image](rattle/examples/wasmedge/Dockerfile) holds the [prebuilt Rattle SDK](rattle/examples/WASM.md#compile-with-the-prebuilt-sdk) and WasmEdge, and checks the SHA-256 of both. Build it once, and then compile a program in a couple of seconds. Bootstrapping the Rattle compiler, which takes hours, isn't needed.
+
+```sh
+docker build --platform linux/amd64 -t rattle-wasm-sdk rattle/examples/wasmedge
+rattlec() { docker run --rm --platform linux/amd64 --user "$(id -u):$(id -g)" -v "$PWD:/src" rattle-wasm-sdk "$@"; }
+
+rattlec rattle/tests/programs/hello/src/main.rt hello.wasm
+wasmedge hello.wasm        # hello
+```
+
+`rattlec SOURCE OUTPUT` takes any program in one file that needs only the standard library, in plain Rattle (`.rt`) or in the [Rust dialect](rattle/tests/dialect/README.md) (`.rs`). Paths count from the folder that you run it in. **The SDK skips proofs**, so it compiles a program whether or not its contracts hold.
+
+### 3. Validate a Rattle program in Docker
+
+There are three checks, and each says something different.
+
+**That a module is valid WebAssembly.** This takes a moment, and says that the module is well formed. It says nothing of what the program does.
+
+```sh
+docker run --rm --platform linux/amd64 -v "$PWD:/src" --entrypoint wasmedge rattle-wasm-sdk validate --wasm-2 hello.wasm
+```
+
+**That a module's exact bytes do what its MIR does.** AnTT checks [a certificate](rattle/compiler/backend/wasm/refinement/README.md) for each module. So far the compiler writes one for three small kinds of program: a `main` that returns a constant, one that writes up to 64 literal bytes to stdout, and [a loop that retries short writes](rattle/examples/WASM.md#retry-short-writes). This needs a source checkout, [the build container](rattle/tests/wasm/container/run.sh), and AnTT, which Cargo builds. The prebuilt SDK is the compiler that rebuilds the backend from the checkout. On an Apple M-series laptop the setup takes about ten minutes, and then a check takes about ten seconds.
+
+```sh
+cd rattle
+tests/wasm/container/run.sh bash -ec '
+  (cd ../antt && cargo build --locked --release -p antt --target-dir ../rattle/build/cargo \
+    --config profile.release.lto=false --config profile.release.codegen-units=16 --config profile.release.opt-level=1)
+  mkdir -p build/seed
+  curl -fsSL https://github.com/second-state/rattle/releases/download/wasmedge-sdk-v1/rattle-wasm-linux-x86_64.tar.gz -o build/seed/sdk.tar.gz
+  echo "3f2a1dc8202ad69534a1979b0936d362f6f5dd7fb21a24c52bb276882829819d  build/seed/sdk.tar.gz" | sha256sum -c -
+  tar -xzf build/seed/sdk.tar.gz -C build/seed --strip-components 1
+  cp -R build/seed/build/compiler build/
+  ./wasm.sh setup build/seed/build/wasm/compiler/wasm_compiler'
+
+tests/wasm/container/run.sh ./wasm.sh verify-mir examples/verified_hello.rt build/verified_hello.wasm
+tests/wasm/container/run.sh ./wasm.sh recheck-mir examples/verified_hello.rt build/verified_hello.wasm
+wasmedge build/verified_hello.wasm        # Hello, World!
+cd ..
+```
+
+`verify-mir` writes the module, and `build/verified_hello.wasm.proof.json` beside it, only after AnTT accepts the proof. The module has 206 bytes, since the compiler writes these kinds of program in a way of their own. It refuses any other program, such as the calculator, with `unsupported MIR for a WebAssembly certificate`.
+
+**That a program's source meets its contracts.** This is Rattle's own verification, which Bazel runs with the full compiler: `bazel build` fails unless every proof checks. The full compiler has to be [bootstrapped](rattle/README.md#building-from-source) first, which takes four to six hours on a 12-core x86-64 machine with 32 GiB of memory, and longer under emulation.
+
+```sh
+cd rattle
+tests/wasm/container/run.sh ./bootstrap.sh                          # once, for hours
+tests/wasm/container/run.sh env USER=rattle bazel build //examples/wasi_calc     # fails unless every proof checks
+tests/wasm/container/run.sh env USER=rattle bazel run //examples/wasi_calc:wasi_calc.dev    # seconds: the goals still open
+cd ..
+```
+
+### 4. The Rattle calculator
+
+[`wasi_calc`](rattle/examples/wasi_calc/README.md) is a command-line calculator in plain Rattle. Its proofs say that no integer overflows, that no index is out of bounds, and that `fibonacci` gives the Fibonacci number of its specification.
+
+```sh
+rattlec examples/wasi_calc:wasi_calc /src/wasi_calc.wasm
+wasmedge wasi_calc.wasm eval "2 * (3 + 4) ^ 2 - 10 / 4"    # 95.5
+wasmedge wasi_calc.wasm primes 30
+wasmedge wasi_calc.wasm fib 186                            # the last that fits in 128 bits
+wasmedge wasi_calc.wasm fib 187                            # fib(187) doesn't fit in 128 bits
+```
+
+A label such as `examples/wasi_calc:wasi_calc` names a program whose sources are in the SDK, so the output's path starts with `/src`.
+
+### 5. The Rattle web server
+
+[`wasi_http`](rattle/examples/wasi_http/src/main.rs) is an HTTP server in one file, on `std::net::TcpListener`, that also serves a page whose form calls it. It listens on all interfaces without TLS, so run it on a trusted network.
+
+```sh
+rattlec examples/wasi_http:wasi_http /src/wasi_http.wasm
+wasmedge wasi_http.wasm 18080
+```
+
+Open [http://127.0.0.1:18080/](http://127.0.0.1:18080/), enter `Hello WasmEdge` and click **Upper case**. The browser shows `HELLO WASMEDGE` and the terminal logs `POST /upper`. From another terminal, `curl -d 'Hello WasmEdge' http://127.0.0.1:18080/upper` sends the same request. Press Ctrl+C to stop the server.
+
+<img src="rattle/examples/wasmedge/wasmedge-http.gif" width="800" alt="The Rattle HTTP server handles Upper case, Reverse, Count and Echo requests from the browser. The terminal shows each POST.">
+
+The [notes app](rattle/examples/WASM.md#a-notes-app-with-a-json-api) is a larger server, on [a web framework in the style of Axum](rattle/examples/web/README.md) that is written in Rattle.
+
+### 6. Verified Rattle handlers in a Rust web server
+
+[`axum_host`](rattle/examples/axum_host/README.md) is a web server in Rust, on [axum](https://github.com/tokio-rs/axum), whose request handlers are Rattle functions. axum does the routing, and each route calls one Rattle function, which is a program in one file and a WebAssembly module of its own. The first step compiles each handler from Rattle to its module, with the image of step 2. The second has Cargo link WasmEdge into the server with the [WasmEdge Rust SDK](https://github.com/WasmEdge/wasmedge-rust-sdk) 0.19.0, embed the modules, and run it.
+
+```sh
+cd rattle/examples/axum_host
+for name in fib upper reverse lines; do                             # Rattle to WebAssembly
+  docker run --rm --platform linux/amd64 --user "$(id -u):$(id -g)" -v "$PWD:/src" \
+      rattle-wasm-sdk handlers/$name/src/main.rt $name.wasm
+done
+cargo run --release                                                 # the server, with WasmEdge and the modules in it
+
+curl http://127.0.0.1:3000/fib/186                                  # from another terminal
+curl -d 'Hello, WasmEdge' http://127.0.0.1:3000/upper
+```
+
+The handlers are [crates of plain Rattle](rattle/examples/axum_host/README.md#rattle-source-in-a-rust-crate) inside the Cargo package. Each one has a contract, such as `result ≡ specs.upper text.now`, and [Bazel builds a crate only if its contract is proved](rattle/examples/axum_host/README.md#checking-the-proofs).
+
+### The five demos without Docker
+
+Steps 4 and 5 also work with no compiler at all. [Download the five prebuilt demos](https://github.com/second-state/rattle/releases/download/wasmedge-sdk-v1/rattle-wasmedge-demo.zip), which include the calculator and both servers, and run them with WasmEdge alone.
 
 ```sh
 unzip rattle-wasmedge-demo.zip
@@ -33,15 +143,26 @@ cd rattle-wasmedge-demo
 wasmedge wasi_http.wasm 18080
 ```
 
-Open [http://127.0.0.1:18080/](http://127.0.0.1:18080/), enter `Hello WasmEdge` and click **Upper case**. The browser shows `HELLO WASMEDGE` and the terminal logs `POST /upper`. Press Ctrl+C to stop the server.
+[Watch all five demos](rattle/examples/WASM.md#watch-all-five-demos) · [Download the 88-second video](https://github.com/second-state/rattle/releases/download/wasmedge-demo-v1/rattle-wasmedge-demos.mp4) · [All the examples](rattle/examples/WASM.md)
 
-<img src="rattle/examples/wasmedge/wasmedge-http.gif" width="800" alt="The Rattle HTTP server handles Upper case, Reverse, Count and Echo requests from the browser. The terminal shows each POST.">
+## What is verified
 
-[Watch all five demos](rattle/examples/WASM.md#watch-all-five-demos) · [Download the 88-second video](https://github.com/second-state/rattle/releases/download/wasmedge-demo-v1/rattle-wasmedge-demos.mp4) · [Read the HTTP server source](rattle/examples/wasi_http/src/main.rs)
+A Rattle program can be verified: its contracts are proved of its MIR, the compiler's intermediate representation, and AnTT checks the proofs. How far that reaches depends on the target.
 
-To compile your own program on Linux x86-64 with AVX2, [download the SDK and build `hello.rt`](rattle/examples/WASM.md#compile-with-the-prebuilt-sdk). It includes the compiler, libraries and sources for all five demos. The experimental SDK and the five demo builds skip proofs.
+| | x86-64 Linux | WebAssembly |
+|---|---|---|
+| The program meets its contracts, with no undefined behavior | Proved of its MIR, when Bazel builds it | The same proofs, of the same MIR. `wasm.sh` and the SDK don't check them, so check them with Bazel |
+| The compiled code does what the MIR does | Proved: [the backend's theorem](rattle/compiler/backend/refinement/README.md) carries the guarantees to the executable's bytes, for a program without foreign code | Tested. A [certificate](rattle/compiler/backend/wasm/refinement/README.md) proves it only for three small kinds of program |
+| The runtime under the program | The standard library's proofs are checked too, down to a model of Linux's system calls | `library/wasi` is tested: no proof covers it |
+| The machine | A formal model of x86 and Linux, which is tested against real ones | WasmEdge is trusted, and there is no model of it |
 
-For a proof you can run, try [Verified Hello World](rattle/examples/WASM.md#verified-hello-world) in a source checkout. AnTT checks the exact module bytes against a small MIR program that requests one write of `Hello, World!\n` to stdout and returns 0. A [second example](rattle/examples/WASM.md#retry-short-writes) checks the `write_all` contract, retries short writes and reports failure with exit status 1.
+So a verified x86-64 executable is correct with respect to its contracts, given [the trusted base](rattle/docs/THREAT_MODEL.md#what-is-trusted). A WebAssembly module is a tested translation of a program whose source can be proved. Don't call it verified, apart from the three certified kinds.
+
+Three more limits apply to both targets:
+
+- **The front end is trusted.** Proofs are about MIR, and the lowering of source to MIR has [known bugs](rattle/docs/THREAT_MODEL.md#known-bugs-in-the-front-end). A proof describes the MIR that the front end produced.
+- **A proof says what the contract says, and no more.** The calculator's proofs say nothing of whether its parser ends, or whether its sieve gives the primes.
+- **Plain Rattle has no checks at run time.** An overflow or a bad index is a proof obligation, so a `.rt` program that is compiled without its proofs can corrupt its memory. Programs in the Rust dialect abort instead.
 
 ## Overview
 

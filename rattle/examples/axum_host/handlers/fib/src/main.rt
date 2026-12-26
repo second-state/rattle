@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The handler of `GET /fib/{index}` in `axum_host`. The host starts this module once for each request, with
+//! the index as its argument. The number goes to the standard output, and the status is 1 if there is none.
+//!
+//! ```sh
+//! wasmedge fib.wasm 186
+//! ```
+//!
+//! `fibonacci` has a contract, which says what it returns in terms of `specs/Lib.antt`. Bazel builds this
+//! crate only if the contract is proved, along with the absence of overflows and of bad indices.
+
+#![targets("x86_64-linux")]
+
+use std::env;
+use std::io::{self, Write};
+
+/// The Fibonacci number at an index, or `None` if it doesn't fit in 128 bits.
+#[total]
+fn fibonacci(index: u32) -> Option<u128>
+    ensures fits { (number : ℕ) → result ≡ Some number → number ≡ specs.fib index }
+    ensures too_large { result ≡ None → 2 ^ 128 ≤ specs.fib index }
+{
+    if index == 0 {
+        return Some(0);
+    }
+    // `last` is the number at `step`, and `before` is the one before it.
+    let (mut before, mut last) = (0u128, 1u128);
+    for step in 1..index {
+        let next = before.checked_add(last)?;
+        before = last;
+        last = next;
+    }
+    Some(last)
+}
+
+/// Calls `fibonacci` with the host's argument, and writes what it returns.
+#[unconfined]
+fn main() -> u8 {
+    let Some(index) = env::args().nth(1).and_then(|it| it.parse::<u32>().ok()) else {
+        eprintln!("usage: fib INDEX");
+        return 2;
+    };
+    let Some(number) = fibonacci(index) else {
+        return 1;
+    };
+    let returned = format!("{number}").into_bytes();
+    match io::stdout().write_all(&returned) {
+        Ok(()) => 0,
+        Err(_) => 2,
+    }
+}

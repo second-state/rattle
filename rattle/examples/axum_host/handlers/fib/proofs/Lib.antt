@@ -1,0 +1,49 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.fib.crate.needs use fibonacci-returns-in_err-next-clause-too_large-goal
+from Rattle.fib.specs use fib
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Each number after the first is the sum of the two before it.
+pub fib-next : (index : ℕ) → 1 ≤ index → fib (index - 1) + fib index ≡ fib (index + 1)
+fib-next zero positive = absurd omega
+fib-next (suc before) positive =
+  let down : suc before - 1 ≡ before = omega in
+  let up : suc before + 1 ≡ suc (suc before) = omega in
+  rw (down, up) refl
+
+pub fib-grows : (index : ℕ) → fib index ≤ fib (suc index)
+fib-grows zero = omega
+fib-grows (suc before) = omega
+
+-- A later number is no smaller, so one that doesn't fit is followed by none that does.
+pub fib-ordered : (early late : ℕ) → early ≤ late → fib early ≤ fib late
+fib-ordered early zero below = let same : early ≡ 0 = omega in rw same omega
+fib-ordered early (suc late) below =
+  let cases : (early ≤ late) ⊎ (early ≡ suc late) = omega in
+  elim cases [ inl under ↦ omega (fib-ordered early late under, fib-grows late) | inr same ↦ rw same omega ]
+
+pub ruleset default_tactic = (auto, fib-next)
+
+-- The sum that doesn't fit is the number after `step`, which is at the index or before it.
+pub fibonacci-returns-in_err-next-clause-too_large {𝓁} : fibonacci-returns-in_err-next-clause-too_large-goal {𝓁}
+fibonacci-returns-in_err-next-clause-too_large known =
+  let later : fib (known.loop-step.step + 1) ≤ fib known.args.index =
+    fib-ordered (known.loop-step.step + 1) known.args.index (omega known.loop-step-test.is) in
+  let sum : fib (known.loop-step.step - 1) + fib known.loop-step.step ≡ fib (known.loop-step.step + 1) =
+    fib-next known.loop-step.step known.loop-step.invariant.0 in
+  grind (auto, later, sum, known.loop-step.invariant.1, known.loop-step.invariant.2, known.checked_add-next.ensures.value, known.in_err-next.is)
