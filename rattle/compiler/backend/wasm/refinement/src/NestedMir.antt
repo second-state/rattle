@@ -1,0 +1,137 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The caller keeps a mutable reference across a call. Its continuation
+-- loads through the original reference and compares the returned byte.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌*◌, ◌<◌
+from RattleDenotation.Denotation use run_function
+from RattleDenotation.Operations use for_frame, on_memory, reserve
+from RattleDenotation.Program use enter
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.MemoryOp use allocate_stack, free_stack, load as read, store as write
+from RattleLanguage.Syntax use
+    Function, Statement, Ty, address_of, assign, binary, call, constant, copy, deref, eq, function,
+    load, non_null, operand, raw_pointer, return, skip, store, u32, u8, unit, usize, with_storage,
+    ◌⨾◌
+from RattleLanguage.Value use Pointer, int
+from RattleMachine.Thread use Caller, Computation
+from RattleMemory.Memory use pointer_into
+from RattleTrees.Node use fault, op, ret
+from RattleTrees.Proofs.Tree use pure-bind, root-bind, root-node
+from RattleTrees.Tree use node, root
+from RattleWasm.CallSite use context
+from RattleWasm.Command use source
+from RattleWasm.Mir use entry_call
+from RattleWasm.Packed use Table, lookup
+from RattleWasm.SlotMir use
+    Top, Valid, after_alloc, after_free, after_load, after_store, bytes, exact, received, small,
+    split, typed
+from native.Bool use eqb
+from std.Bool use cond
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+pub record Test : Type 0 where
+  pub tag : ℕ
+  pub first : ℕ
+  pub value : ℕ
+  pub target : ℕ
+  pub byte : tag < 256
+  pub initial : first < 256
+  pub written : value < 256
+  pub compared : target < 256
+
+abbrev pub status : Test → ℕ
+status t = cond (eqb t.value t.target) t.tag 0
+
+pub bound : (t : Test) → status t < 256
+bound t = grind_qf only t.byte
+
+abbrev pub entry : Test → ℕ → Function
+entry t id =
+    let tag = Ty.int u8 in
+    let x = deref (copy 1) tag in
+    record {
+      generics = record { parameter_count = 0; terms = [] };
+      parameters = [];
+      result = tag;
+      variables = [ tag, non_null, non_null, tag, tag, Ty.bool, non_null, non_null, usize,
+          Ty.int u32, unit, raw_pointer, non_null, non_null ];
+      body =
+          with_storage 1 tag (
+            store x (constant tag t.tag)
+            ⨾ assign 2 (address_of x)
+            ⨾ call 3 (function id []) []
+            ⨾ assign 4 (load (deref (copy 2) tag))
+            ⨾ assign 5 (binary eq tag (copy 3) (constant tag t.target))
+            ⨾ Statement.cond (copy 5) (assign 0 (operand (copy 4)) ⨾ skip)
+                (assign 0 (operand (constant tag 0)) ⨾ skip)
+            ⨾ skip)
+          ⨾ return (copy 0)
+          ⨾ skip;
+    }
+
+abbrev after_call : Top → Caller
+after_call (op (inr _) k) = k
+after_call _ = λ _. node fault
+
+mod _ (t : Test) (id base : ℕ) where
+  abbrev tag : Pointer
+  tag = pointer_into 0 base
+
+  abbrev pub body : Computation
+  body = run_function (context (source [] 0 0).program []) (entry t id) []
+
+  abbrev pub initialize : Pointer → Computation
+  initialize = after_alloc (root body)
+
+  abbrev pub invoke : Unit {0} → Computation
+  invoke = after_store (root (initialize tag))
+
+  abbrev pub resume : Caller
+  resume = after_call (root (invoke tt))
+
+  abbrev pub decide : Bytes → Computation
+  decide = after_load (root (resume (int u8 (pos t.value))))
+
+  abbrev pub finish : Unit {0} → Computation
+  finish = after_free (root (decide (received t.tag)))
+
+  pub enters : (entries : Table) (main size : ℕ)
+      → lookup entries main ≡ some (entry t id)
+      → enter (source entries main size).program (entry_call main)
+        ≡ node (op (inl (reserve for_frame)) λ _. body)
+  enters entries main size found = rw found (simp pure-bind)
+
+  pub allocates : root body ≡ op (inl (on_memory (allocate_stack 1 1))) initialize
+  allocates = simp (pure-bind, root-bind, root-node)
+
+  pub requests : (v : Valid base)
+      → (root (initialize tag) ≡ op (inl (on_memory (write tag 1 1 (bytes t.tag)))) invoke)
+        × (root (invoke tt) ≡ op (inr (entry_call id)) resume)
+        × (root (resume (int u8 (pos t.value))) ≡ op (inl (on_memory (read tag 1 1))) decide)
+  requests v =
+      simp (pure-bind, root-bind, root-node, v.0, v.1, small t.tag t.byte, typed t.tag t.byte,
+          exact t.tag t.byte, typed t.value t.written)
+        (refl, refl, refl)
+
+  pub frees : (v : Valid base)
+      → (root (decide (received t.tag)) ≡ op (inl (on_memory (free_stack tag 1))) finish)
+        × (root (finish tt) ≡ ret (int u8 (pos (status t))))
+  frees v =
+      let reduced : t.tag % 256 + 256 * 0 ≡ t.tag = omega t.byte in
+      let plus : t.tag + 256 * 0 ≡ t.tag = omega in
+      let left : t.value + 0 ≡ t.value = omega in
+      let right : t.target + 0 ≡ t.target = omega in
+      simp (pure-bind, root-bind, root-node, v.0, v.1, small t.tag t.byte, typed t.tag t.byte,
+          exact t.tag t.byte, typed t.value t.written)
+        (rw (reduced, plus, typed t.tag t.byte)
+          (simp (pure-bind, root-bind, root-node, typed t.tag t.byte, typed t.value t.written,
+              small t.target t.compared, typed t.target t.compared)
+            (split (eqb t.value t.target)
+              (λ hit.
+                rw (left, right, hit)
+                  (simp (pure-bind, root-node, typed t.tag t.byte) (refl, refl)))
+              λ miss. rw (left, right, miss) (simp (pure-bind, root-node) (refl, refl)))))

@@ -27,33 +27,25 @@ from RattleWasm.LinearMemory use
 from RattleWasm.Machine use Image, Stack, State as Wasm, active, frame, run, run_after, sub32
 from RattleWasm.Memory use Memory, byte, fits, put, put_word, read_back, word
 from RattleWasm.Module use
-    Bytes, Code, add, align4, allocate, command_binary, const, end_block, eq, global_set, if_then,
-    load32, load8, local_get, local_set, local_tee, otherwise, return, store32, store8, unreachable
+    Bytes, Code, align4, allocate, command_binary, const, load32, local_get, store32, store8
 from RattleWasm.Packed use Table, lookup
 use RattleWasm.PairMir
 from RattleWasm.PairMir use Test, bound, entry, payload, status
 from RattleWasm.Simulation use Move, Path, completed, compose, last, schedule, segment
 from RattleWasm.SlotMir use Valid, bytes, received
 use RattleWasm.StackFrame
+from RattleWasm.StackFrame use decide, read_tag
 from RattleWasm.Status use close, closing, outer
 from RattleWasm.Unary use store
 from RattleWasm.Word use encoded_word, word_effect
 from native.Bool use eqb, ltb
-from std.Bool use Bool, false, true
+from std.Bool use false, true
 from std.List use [], ◌∷◌
 from std.Option use some
 from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
-abbrev decide : Test → Code
-decide t = [ local_set 2, local_get 1, const t.target, eq, local_tee 3, if_then, local_get 2,
-    local_set 4, otherwise, const 0, local_set 4, end_block, local_get 4, local_get 0, const 16,
-    add, global_set 0, return, unreachable ]
-
-abbrev read_tag : Test → Code
-read_tag t = local_set 1 ∷ local_get 0 ∷ load8 0 ∷ decide t
-
 abbrev read_word : Test → Code
-read_word t = local_get 0 ∷ load32 4 ∷ read_tag t
+read_word t = local_get 0 ∷ load32 4 ∷ read_tag t.target
 
 abbrev save_word : ℕ → Code → Code
 save_word n tail = local_get 0 ∷ const n ∷ store32 4 ∷ tail
@@ -117,25 +109,12 @@ mod _ (size : ℕ) (room : 16 ≤ size) (limit : 1024 + size < 4294967296) (alig
   word_back = read_back initialized (base + 4) t.value ∙ omega t.written
 
   abbrev loaded : Wasm
-  loaded =
-      let f = frame (decide t) [ base, word result (base + 4), 0, 0, 0 ] true in
-      active (store base 1024 [] result) (record f { stack = [ byte result base ] }) [ outer ]
+  loaded = StackFrame.loaded base result (word result (base + 4)) t.target
 
-  -- Both branches take three instructions to reach the join.
   returns : run (image t) 15 loaded ≡ closing top result (status t)
-  returns = branch (eqb t.value t.target) refl
-    where
-      restored : (base + 16) % 4294967296 ≡ top
-      restored = omega only (room, limit)
-
-      valid : ltb t.target 4294967296 ≡ true
-      valid = grind_qf only t.compared
-
-      branch : (b : Bool)
-          → eqb t.value t.target ≡ b
-          → run (image t) 15 loaded ≡ closing top result (status t)
-      branch true hit = rw (word_back, tag_back, valid, hit, restored) refl
-      branch false miss = rw (word_back, tag_back, valid, miss, restored) refl
+  returns =
+      StackFrame.returns_tag size room limit (image t) result (word result (base + 4)) t.value
+        t.target t.tag word_back tag_back t.compared
 
   tag_ok : ltb t.tag 4294967296 ≡ true
   tag_ok = grind_qf only t.byte
@@ -324,7 +303,7 @@ mod _ (size : ℕ) (room : 16 ≤ size) (limit : 1024 + size < 4294967296) (alig
       → Path p (image t) (resumed (PairMir.load_word t base tt) [ pure ] changed) (
           active
             (store base 1024 [] result)
-            (record (frame (load32 4 ∷ read_tag t) (locals 0) true) { stack = [ base ] })
+            (record (frame (load32 4 ∷ read_tag t.target) (locals 0) true) { stack = [ base ] })
             [ outer ])
   read_both p memory =
       let requests = PairMir.requests t base valid_tag valid_slot in
@@ -334,14 +313,14 @@ mod _ (size : ℕ) (room : 16 ≤ size) (limit : 1024 + size < 4294967296) (alig
           slot_inside in
       let first =
         read (four align4) p (image t) changed s slot 4 base 4 memory current refl alignment refl
-          [ pure ] (frame (read_tag t) (locals 0) true) [ outer ] (PairMir.load_tag t base) fetch.0
-          fetch.1 in
+          [ pure ] (frame (read_tag t.target) (locals 0) true) [ outer ] (PairMir.load_tag t base)
+          fetch.0 fetch.1 in
       rw requests.3 (
         prepend_access first.1 2 λ after.
           let original =
             pointer_image fetched.memory result tag 1 after.image 0 marked_block refl refl refl
               tag_inside in
-          let f = frame (decide t) (locals (word result (base + 4))) true in
+          let f = frame (decide t.target) (locals (word result (base + 4))) true in
           let second =
             read one p (image t) fetched s tag 1 base 0 after original refl grind_qf omega [ pure ]
               f [ outer ] (PairMir.decide t base) check_tag.0 check_tag.1 in

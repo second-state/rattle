@@ -575,12 +575,51 @@ def check_accesses(theory):
                      "i32.const 0x89abcdef i32.eq", 1)
 
 
+def nested_steps(stack, expected):
+    # Check the precise boundary on concrete builds independently of the
+    # symbolic upper bound. Both guard traps and proc_exit(134) are distinct.
+    if stack < 32:
+        steps = 8 if stack < 16 else 23
+        end = "trap"
+    else:
+        steps = 82 if expected == 0 else 79
+        end = f"(Status.expected {1024 + stack} {expected})"
+    return f"""
+before_exit : outcome (run (image test) {steps - 1} (initial (image test) 4 {stack})) ≡ none
+before_exit = refl
+
+exact_exit : outcome (run (image test) {steps} (initial (image test) 4 {stack})) ≡ some {end}
+exact_exit = refl
+"""
+
+
 def frame_claim(module, table, stack, model, arguments, rule, expected, definitions=""):
-    main, = table
+    entry, evidence = arguments, "mir_main"
+    if model == "Nested":
+        main, inner = table
+        entry += f" {inner}"
+        rule += f" {inner}"
+        evidence += " mir_inner"
+        root, fuel, minimum = 4, 23, 32
+        definitions = f"""from RattleWasm.Nested use binary as command_binary
+use RattleWasm.SlotMir
+use RattleWasm.Status
+from std.Option use none
+{definitions}
+"""
+        helper = f"""
+mir_inner : lookup entries {inner} ≡ some (SlotMir.entry test.first test.value)
+mir_inner = refl
+"""
+    else:
+        main, = table
+        root, fuel, minimum = 3, 8, 16
+        definitions = f"from RattleWasm.Module use command_binary\n{definitions}"
+        helper = ""
     text = reference.IMPORTS + f"""from RattleWasm.Command use initial
 from RattleWasm.Execution use outcome, trap
 from RattleWasm.Machine use run
-from RattleWasm.Module use Bytes, command_binary
+from RattleWasm.Module use Bytes
 from RattleWasm.Packed use lookup
 from RattleWasm.{model} use Certificate, image, prove, short
 from RattleWasm.{model}Mir use entry
@@ -596,23 +635,26 @@ file = {reference.literal(module.read_bytes())}
 abbrev crate : Bytes
 crate = {reference.literal(module.stem.encode())}
 
-mir_main : lookup entries {main} ≡ some (entry {arguments})
+mir_main : lookup entries {main} ≡ some (entry {entry})
 mir_main = refl
+{helper}
 
 encoded : file ≡ command_binary crate {1024 + stack} (image {arguments})
 encoded = refl
 
 """
-    if stack < 16:
+    if model == "Nested":
+        text += nested_steps(stack, expected)
+    if stack < minimum:
         return text + f"""
-guard_trap : outcome (run (image {arguments}) 8 (initial (image {arguments}) 3 {stack})) ≡ some trap
+guard_trap : outcome (run (image {arguments}) {fuel} (initial (image {arguments}) {root} {stack})) ≡ some trap
 guard_trap = short {stack} {arguments} omega
 """
     return text + f"""
 certificate : Certificate file crate (source entries {main} {stack}) {stack} {arguments}
 certificate =
     subst (λ src. Certificate file crate src {stack} {arguments}) (same_source entries {main} {stack} aligned)
-      (prove {stack} omega omega {rule} file crate entries {main} mir_main encoded)
+      (prove {stack} omega omega {rule} file crate entries {main} {evidence} encoded)
 
 sample : certificate.refines.code ≡ {expected}
 sample = certificate.status
@@ -623,8 +665,8 @@ def slot_claim(module, table, a, b, stack):
     return frame_claim(module, table, stack, "Slot", f"{a} {b}", f"{a} {b} omega omega", b)
 
 
-def pair_claim(module, table, stack, tag, first, value, target):
-    definitions = f"""from RattleWasm.PairMir use Test
+def tag_claim(model, module, table, stack, tag, first, value, target):
+    definitions = f"""from RattleWasm.{model}Mir use Test
 
 abbrev test : Test
 test = record {{
@@ -633,7 +675,8 @@ test = record {{
 }}
 """
     expected = tag if value == target else 0
-    return frame_claim(module, table, stack, "Pair", "test", "omega test", expected, definitions)
+    rule = "omega test" if model == "Pair" else "test"
+    return frame_claim(module, table, stack, model, "test", rule, expected, definitions)
 
 
 def check_frame(theory, module, stack, model, claim, expected):
@@ -643,8 +686,10 @@ def check_frame(theory, module, stack, model, claim, expected):
         "WasmCertificate", f"RattleWasm.{model}", f"RattleWasm.{model}Mir", "RattleWasm.StackFrame",
         "RattleWasm.ByteAccess", "RattleWasm.Simulation",
     }, declared=True)
-    trap = stack < 16
+    trap = stack < (32 if model == "Nested" else 16)
     required = {"aligned", "mir_main", "encoded"}
+    if model == "Nested":
+        required.update({"mir_inner", "before_exit", "exact_exit"})
     required.update({"guard_trap"} if trap else {"certificate", "sample"})
     missing = required - set(report["declared"]["WasmCertificate"])
     if missing:
@@ -698,7 +743,7 @@ def exercise_pair(theory, folder, stack, tag, first, value, target):
 }}
 """
     module, table = build(folder, text, stack, name="words", functions=1)
-    claim = pair_claim(module, table, stack, tag, first, value, target)
+    claim = tag_claim("Pair", module, table, stack, tag, first, value, target)
     check_frame(theory, module, stack, "Pair", claim, tag if value == target else 0)
     print(f"AnTT and WasmEdge agree on the byte and word slots, "
           f"{value:#x} vs {target:#x}, stack {stack}.")
@@ -724,15 +769,63 @@ def check_pair(theory):
         other = folder / module.name
         other.write_bytes(original.replace(store, bytes([0x36, 2, 8]), 1))
         check_modes(other, 42, trap=False)
-        (theory / "Lib.antt").write_text(pair_claim(other, table, *args))
+        (theory / "Lib.antt").write_text(tag_claim("Pair", other, table, *args))
         reference.expect_failure(theory, "encoded", "certificate", "sample")
         print("AnTT rejected the changed word offset despite the same exit in every mode.")
+
+
+def exercise_nested(theory, folder, stack, tag, first, value, target):
+    folder.mkdir()
+    text = f"""fn inner() -> u8 {{
+    let mut slot = {first}u8;
+    let ptr = &mut slot;
+    *ptr = {value};
+    *ptr
+}}
+
+fn main() -> u8 {{
+    let mut tag = {tag}u8;
+    let t = &mut tag;
+    let value = inner();
+    let result = *t;
+    if value == {target} {{ result }} else {{ 0 }}
+}}
+"""
+    module, table = build(folder, text, stack, name="nested", functions=2)
+    claim = tag_claim("Nested", module, table, stack, tag, first, value, target)
+    check_frame(theory, module, stack, "Nested", claim, tag if value == target else 0)
+    print(f"AnTT and WasmEdge agree on the caller byte {tag} across inner() -> {value}, "
+          f"target {target}, stack {stack}.")
+    return module, table
+
+
+def check_nested(theory):
+    with tempfile.TemporaryDirectory() as work:
+        folder = Path(work)
+        args = (32, 42, 7, 99, 99)
+        module, table = exercise_nested(theory, folder / "match", *args)
+        other, changed = exercise_nested(theory, folder / "changed", 32, 42, 8, 99, 99)
+        # Cross only the callee's MIR, retaining the original caller and item IDs.
+        main, inner = table
+        _, replacement = changed
+        crossed = {main: table[main], inner: changed[replacement]}
+        proof = theory / "Lib.antt"
+        proof.write_text(tag_claim("Nested", module, crossed, *args))
+        reference.expect_failure(theory, "mir_inner", "certificate", "sample")
+        proof.write_text(tag_claim("Nested", other, table, *args))
+        reference.expect_failure(theory, "encoded", "certificate", "sample")
+        print("AnTT rejected both mismatches of the callee's overwritten initializer.")
+        exercise_nested(theory, folder / "miss", 65536, 255, 7, 0, 1)
+        # A real proc_exit(134) and two guard traps have the same process exit code.
+        for size in (32, 16, 0):
+            exercise_nested(theory, folder / f"guard-{size}", size, 134, 1, 255, 255)
 
 
 def main(theory):
     check_accesses(theory)
     check_slot(theory)
     check_pair(theory)
+    check_nested(theory)
     check_chains(theory)
     for case in [(7, 32, 42), (0, 32, 0), (24, 65536, 0), (7, 0, 134), (7, 16, 134)]:
         with tempfile.TemporaryDirectory() as work:

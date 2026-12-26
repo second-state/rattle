@@ -5,13 +5,13 @@
 -- about the assumptions that a code-generation proof must discharge.
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from RattleLanguage.Bytes use Bytes, end_of, from_offset, in_range, is_inside, overwrite, range
-from RattleLanguage.MemoryOp use store
+from RattleLanguage.MemoryOp use free_stack, store
 from RattleLanguage.Options use all
 from RattleLanguage.Target use Target, address_space
 from RattleLanguage.Value use BlockId, Byte, Pointer, Provenance, byte, uninit
 from RattleMemory.Memory use
     Block, Memory as MirMemory, allocate, block_id, has_address, is_clear_of, load_bytes,
-    perform_memory, pointer_into, store_bytes
+    perform_memory, pointer_into, stack, store_bytes
 from RattleMemory.Proofs.Memory use
     Disjoint, found_has, get_after_add, get_after_set, stays_disjoint
 from RattleMemory.Result use done
@@ -584,3 +584,58 @@ pub store8_matches :
 store8_matches target mir linear pointer align value bytes state w aligned writable equal =
     store_matches target mir linear (put linear pointer.address value) pointer 1 align bytes state w
       omega aligned writable (put_effect linear pointer.address value bytes equal)
+
+-- Freeing a whole stack block invalidates its provenance. Retain the
+-- dead block at the same index and leave the linear bytes untouched.
+abbrev pub after_free : (mir : MirMemory) (linear : WasmMemory) (pointer : Pointer) {size : ℕ}
+    → PointerImage mir linear pointer size
+    → MirMemory
+after_free mir linear pointer w = set mir w.id (record w.block { live = false })
+
+pub free_matches :
+    (target : Target) (mir : MirMemory) (linear : WasmMemory) (pointer : Pointer) (size : ℕ)
+    (state : MemoryStateImage mir linear) (w : PointerImage mir linear pointer size)
+    → w.block.kind ≡ stack
+    → w.block.addresses.size ≡ size
+    → (perform_memory target (free_stack pointer size) tt mir
+        ≡ done (tt, after_free mir linear pointer w))
+      × MemoryStateImage (after_free mir linear pointer w) linear
+free_matches target mir linear pointer size state w kind whole =
+    let dead = record w.block { live = false } in
+    let same : eqb size w.block.addresses.size ≡ true = grind_qf only whole in
+    let performed : perform_memory target (free_stack pointer size) tt mir
+        ≡ done (tt, set mir w.id dead) =
+      rw (w.provenance, w.found, w.live, w.inside, w.image.no_holes, same, kind) refl in
+    let retained : BlockImage dead linear = record {
+      fits = w.image.fits;
+      no_holes = w.image.no_holes;
+      bytes = w.image.bytes;
+    } in
+    (performed,
+      record {
+        image = record {
+          page_limit = state.image.page_limit;
+          blocks =
+              set_blocks mir linear w.id w.block dead w.found linear retained
+                λ id block found live _. state.image.blocks id block found live;
+        };
+        disjoint =
+            stays_disjoint target (free_stack pointer size) tt mir (set mir w.id dead) tt performed
+              state.disjoint;
+      })
+
+-- An arbitrary subrange of a different block keeps the same provenance,
+-- bounds and bytes. No condition on the numerical pointer values is needed.
+abbrev pub pointer_after_free :
+    (mir : MirMemory) (linear : WasmMemory) (pointer other : Pointer) {size width : ℕ}
+    (released : PointerImage mir linear pointer size) (kept : PointerImage mir linear other width)
+    → eqb kept.id released.id ≡ false
+    → MemoryStateImage (after_free mir linear pointer released) linear
+    → PointerImage (after_free mir linear pointer released) linear other width
+pointer_after_free mir linear pointer other {width = width} released kept apart state =
+    let dead = record released.block { live = false } in
+    let found : get_elem? (after_free mir linear pointer released) kept.id ≡ some kept.block =
+      get_after_set mir released.id kept.id released.block dead released.found
+      ∙ rw apart kept.found in
+    pointer_image (after_free mir linear pointer released) linear other width state.image kept.id
+      kept.block kept.provenance found kept.live kept.inside

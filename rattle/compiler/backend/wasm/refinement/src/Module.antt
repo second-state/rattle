@@ -135,25 +135,23 @@ abbrev pub image : ℕ → Image
 image code = [ exit_host, defined 0 0 true (main code), defined 1 3 false finish_body,
     defined 0 0 false start ]
 
-abbrev proc_exit_name : Bytes
-proc_exit_name = sized [ 112, 114, 111, 99, 95, 101, 120, 105, 116 ]
+abbrev exit_label : Bytes
+exit_label = [ 112, 114, 111, 99, 95, 101, 120, 105, 116 ]
+
+abbrev start_label : Bytes
+start_label = [ 95, 115, 116, 97, 114, 116 ]
 
 abbrev pub start_name : Bytes
-start_name = sized [ 95, 115, 116, 97, 114, 116 ]
+start_name = sized start_label
 
-abbrev names : Bytes → Bytes
-names crate = section 0 (
-    sized [ 110, 97, 109, 101 ]
-    ++ section 1 (
-        [ 4, 0 ]
-        ++ proc_exit_name
-        ++ [ 1 ]
-        ++ sized (crate ++ [ 58, 58, 109, 97, 105, 110 ])
-        ++ [ 2 ]
-        ++ sized [ 119, 97, 115, 105, 58, 58, 115, 116, 97, 114, 116, 58, 58, 102, 105, 110, 105,
-            115, 104 ]
-        ++ [ 3 ]
-        ++ start_name))
+abbrev symbols : ℕ → List Bytes → Bytes
+symbols _ [] = []
+symbols i (name ∷ rest) = leb 4 128 i ++ sized name ++ symbols (suc i) rest
+
+abbrev pub names : List Bytes → Bytes
+names labels =
+    section 0
+      (sized [ 110, 97, 109, 101 ] ++ section 1 (leb 4 128 (length labels) ++ symbols 0 labels))
 
 -- Both scalar command formats use type 1 for the host import.
 abbrev pub envelope : (types declarations symbols : Bytes) (top root : ℕ) → Image → Bytes
@@ -164,7 +162,7 @@ envelope types declarations symbols top root functions =
         [ 1 ]
         ++ sized [ 119, 97, 115, 105, 95, 115, 110, 97, 112, 115, 104, 111, 116, 95, 112, 114, 101,
             118, 105, 101, 119, 49 ]
-        ++ proc_exit_name
+        ++ sized exit_label
         ++ [ 0, 1 ])
     ++ section 3 declarations
     ++ section 4 [ 1, 112, 1, 1, 1 ]
@@ -180,9 +178,24 @@ envelope types declarations symbols top root functions =
     ++ code_section functions
     ++ symbols
 
+-- These commands may include additional [] → i32 helpers between
+-- finish and _start. Each helper has signature zero.
+abbrev helper_types : List Bytes → Bytes
+helper_types [] = []
+helper_types (_ ∷ rest) = 0 ∷ helper_types rest
+
+abbrev pub command_with : Bytes → List Bytes → ℕ → Image → Bytes
+command_with crate helpers top =
+    let labels =
+      [ exit_label, crate ++ [ 58, 58, 109, 97, 105, 110 ], [ 119, 97, 115, 105, 58, 58, 115, 116,
+        97, 114, 116, 58, 58, 102, 105, 110, 105, 115, 104 ] ]
+      ++ helpers
+      ++ [ start_label ] in
+    envelope [ 3, 96, 0, 1, 127, 96, 1, 127, 0, 96, 0, 0 ]
+      (sized (0 ∷ 1 ∷ (helper_types helpers ++ [ 2 ]))) (names labels) top (3 + length helpers)
+
 abbrev pub command_binary : Bytes → ℕ → Image → Bytes
-command_binary crate top =
-    envelope [ 3, 96, 0, 1, 127, 96, 1, 127, 0, 96, 0, 0 ] [ 3, 0, 1, 2 ] (names crate) top 3
+command_binary crate = command_with crate []
 
 abbrev pub binary : (crate : Bytes) (top code : ℕ) → Bytes
 binary crate top code = command_binary crate top (image code)

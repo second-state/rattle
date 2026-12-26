@@ -10,20 +10,21 @@ from RattleLanguage.Bytes use is_inside, overlap, range
 from RattleLanguage.MemoryOp use free_stack, store as save
 from RattleLanguage.Value use Pointer
 from RattleMachine.History use History, record_access
-from RattleMachine.Machine use State
+from RattleMachine.Machine use State, is_asleep
+from RattleMachine.Thread use Caller
 from RattleMachine.World use World, perform
 from RattleMemory.Memory use Block, pointer_into
 from RattleMemory.Proofs.Memory use Disjoint
 from RattleMemory.Result use done
 from RattleTrees.Tree use pure
-from RattleWasm.ByteAccess use access, one, prepend_access, read, requesting, write
+from RattleWasm.ByteAccess use access, one, prepend_access, read, requesting, resumed, write
 from RattleWasm.Command use initial, memory, source
 use RattleWasm.Entry
 from RattleWasm.Execution use outcome, trap
 from RattleWasm.LinearMemory use
     MemoryStateImage, PointerImage, after_store, empty_image, pointer_after_store, pointer_image,
-    reload
-from RattleWasm.Machine use Image, frame, run, sub32
+    reload, updated_block
+from RattleWasm.Machine use Frame, Image, active, frame, run, sub32
 from RattleWasm.Memory use Memory, byte, fits as in_bounds, put
 from RattleWasm.Module use
     Bytes as File, Code, add, allocate, command_binary, const, global_set, load8, local_get,
@@ -36,21 +37,22 @@ use RattleWasm.StackFrame
 from RattleWasm.Status use close, closing, outer
 from RattleWasm.Unary use store
 from native.Bool use eqb, ltb
+from native.List use get_elem?, set
 from std.Bool use false, true
-from std.List use [], ◌∷◌
+from std.List use List, [], ◌∷◌
 from std.Option use some
 from std.Path use refl, ◌≡◌
 
-abbrev leave : Code
+abbrev pub leave : Code
 leave = [ local_tee 1, local_get 0, const 16, add, global_set 0, return, unreachable ]
 
-abbrev fetch : Code
+abbrev pub fetch : Code
 fetch = local_get 0 ∷ load8 0 ∷ leave
 
-abbrev write_to : ℕ → Code → Code
+abbrev pub write_to : ℕ → Code → Code
 write_to n tail = local_get 0 ∷ const n ∷ store8 0 ∷ tail
 
-abbrev body : ℕ → ℕ → Code
+abbrev pub body : ℕ → ℕ → Code
 body a b = allocate 0 (write_to a (write_to b fetch))
 
 abbrev pub image : ℕ → ℕ → Image
@@ -66,6 +68,83 @@ pub short : (size a b : ℕ)
     → outcome (run (image a b) 8 (initial (image a b) 3 size)) ≡ some trap
 short size a b lacks =
     let guard : ltb (sub32 (1024 + size) 1024) 16 ≡ true = grind_qf in rw guard refl
+
+-- The same initialization, overwrite and load work in main and in a
+-- helper. The caller supplies the live allocation, three checked history
+-- updates and a continuation for the two machines after the load.
+abbrev pub written : (a b base id : ℕ) (w : World) (h : History) → World
+written a b base id w h =
+    let first = updated_block (StackFrame.block base) base 1 (bytes a) in
+    let second = updated_block first base 1 (bytes b) in
+    record w { memory = set (set w.memory id first) id second; history = h }
+
+pub accesses :
+    (a b base id : ℕ) (ha : a < 256) (hb : b < 256) (valid : SlotMir.Valid base) (p : Program)
+    (code : Image) (opened : World) (mem : Memory) (ks : List Caller) (callers : List Frame)
+    (allocated : MemoryStateImage opened.memory mem)
+    → get_elem? opened.memory id ≡ some (StackFrame.block base)
+    → is_asleep opened 0 ≡ false
+    → (first second third : History)
+    → let pointer = pointer_into id base in
+      let result = put (put mem base a) base b in
+      let after = written a b base id opened third in
+      record_access 0 (access one id pointer true) opened.history ≡ done first
+      → record_access 0 (access one id pointer true) first ≡ done second
+      → record_access 0 (access one id pointer false) second ≡ done third
+      → (MemoryStateImage after.memory result
+          → Path p code (resumed (SlotMir.release a b base id (received b)) ks after) (
+              active
+                (store base 1024 [] result)
+                (record (frame leave [ base, 0 ] true) { stack = [ byte result base ] })
+                callers))
+      → Path p code
+          (requesting (save pointer 1 1 (bytes a)) (SlotMir.overwrite a b base id) ks opened)
+          (active
+            (store base 1024 [] mem)
+            (record (frame (store8 0 ∷ write_to b fetch) [ base, 0 ] true) { stack = [ a, base ] })
+            callers)
+accesses a b base id ha hb valid p code opened mem ks callers allocated found awake first second
+      third init_ok update_ok load_ok tail =
+    let pointer = pointer_into id base in
+    let result = put (put mem base a) base b in
+    let location =
+      pointer_image opened.memory mem pointer 1 allocated.image id (StackFrame.block base) refl
+        found refl grind_qf in
+    let cb : ltb b 4294967296 ≡ true = grind_qf only hb in
+    let start = store base 1024 [] mem in
+    let f = frame (write_to b fetch) [ base, 0 ] true in
+    let low_a : a % 256 ≡ (a % 256) % 256 = omega in
+    let low_b : b % 256 ≡ (b % 256) % 256 = omega in
+    let init =
+      write one p code opened start pointer 1 base 0 allocated location awake grind_qf omega ks f
+        callers (bytes a) a (SlotMir.overwrite a b base id) first refl low_a init_ok in
+    prepend_access init 2 λ initialized.
+      let w = record opened {
+        memory = after_store opened.memory mem pointer location (bytes a);
+        history = first;
+      } in
+      let s = record start { memory = put mem base a } in
+      let current =
+        pointer_after_store opened.memory mem pointer location (bytes a) s.memory initialized in
+      let update =
+        write one p code w s pointer 1 base 0 initialized current awake grind_qf omega ks
+          (frame fetch [ base, 0 ] true) callers (bytes b) b (SlotMir.fetch a b base id) second refl
+          low_b update_ok in
+      rw (SlotMir.updates a b base id valid ha hb, cb)
+        (prepend_access update 1 λ overwritten.
+          let w2 = record w {
+            memory = after_store w.memory s.memory pointer current (bytes b);
+            history = second;
+          } in
+          let s2 = record s { memory = result } in
+          let final =
+            pointer_after_store w.memory s.memory pointer current (bytes b) result overwritten in
+          let load =
+            read one p code w2 s2 pointer 1 base 0 overwritten final awake grind_qf omega ks
+              (frame leave [ base, 0 ] true) callers (SlotMir.release a b base id) third load_ok in
+          rw (SlotMir.reads a b base id valid ha hb) (
+            prepend_access load.1 0
+              λ consistent. rw (reload base 1 (bytes b) current.block.contents) (tail consistent)))
 
 mod _ (size : ℕ) (room : 16 ≤ size) (limit : 1024 + size < 4294967296) (a b : ℕ) (ha : a < 256)
     (hb : b < 256) where
@@ -104,15 +183,15 @@ mod _ (size : ℕ) (room : 16 ≤ size) (limit : 1024 + size < 4294967296) (a b 
 
   abbrev first_request : State
   first_request =
-      requesting (save pointer 1 1 (bytes a)) (SlotMir.overwrite a b base) [ pure ] opened
+      requesting (save pointer 1 1 (bytes a)) (SlotMir.overwrite a b base 0) [ pure ] opened
 
   begin : (entries : Table) (main : ℕ)
       → lookup entries main ≡ some (entry a b)
       → Move (source entries main size).program (Entry.initial main) first_request
-  begin entries main found = rw (← SlotMir.writes a b base valid ha) (
-      StackFrame.begin size room limit entries main (SlotMir.body a b base)
-        (SlotMir.initialize a b base) (SlotMir.enters a b base entries main size found)
-        (SlotMir.allocates a b base))
+  begin entries main found = rw (← SlotMir.writes a b base 0 valid ha) (
+      StackFrame.begin size room limit entries main (SlotMir.body a b base 0)
+        (SlotMir.initialize a b base 0) (SlotMir.enters a b base 0 entries main size found)
+        (SlotMir.allocates a b base 0))
 
   abbrev result : Memory
   result = put (put mem base a) base b
@@ -139,75 +218,34 @@ mod _ (size : ℕ) (room : 16 ≤ size) (limit : 1024 + size < 4294967296) (a b 
   collides : overlap (range base 1) (range base 1) ≡ true
   collides = grind_qf
 
-  -- Each transition records its access and supplies the new memory image.
-  -- Wasm prepares the next operands in two steps, then one, then none.
-  accesses : (p : Program)
+  main_path : (p : Program)
       → Path p (image a b) first_request (run (image a b) 14 (initial (image a b) 3 size))
-  accesses p =
+  main_path p =
       let code = image a b in
       let ca : ltb a 4294967296 ≡ true = grind_qf in
-      let cb : ltb b 4294967296 ≡ true = grind_qf in
       let first : (h : History) × (record_access 0 (access one 0 pointer true) opened.history
             ≡ done h) =
         rw collides (_, refl) in
-      let start = store base 1024 [] mem in
-      let f = frame (write_to b fetch) [ base, 0 ] true in
-      let low_a : a % 256 ≡ (a % 256) % 256 = omega in
-      let low_b : b % 256 ≡ (b % 256) % 256 = omega in
-      let init =
-        write one p code opened start pointer 1 base 0 allocated location refl grind_qf omega
-          [ pure ] f [ outer ] (bytes a) a (SlotMir.overwrite a b base) first.0 refl low_a
-          first.1 in
+      let second : (h : History) × (record_access 0 (access one 0 pointer true) first.0 ≡ done h) =
+        rw collides (_, refl) in
+      let third : (h : History) × (record_access 0 (access one 0 pointer false) second.0 ≡ done h) =
+        rw collides (_, refl) in
       rw (guard, ca)
-        (prepend_access init 2 λ initialized.
-          let w = record opened {
-            memory = after_store [ slot ] mem pointer location (bytes a);
-            history = first.0;
-          } in
-          let s = record start { memory = put mem base a } in
-          let current =
-            pointer_after_store [ slot ] mem pointer location (bytes a) s.memory initialized in
-          let second : (h : History) × (record_access 0 (access one 0 pointer true) w.history
-                ≡ done h) =
-            rw collides (_, refl) in
-          let update =
-            write one p code w s pointer 1 base 0 initialized current refl grind_qf omega [ pure ]
-              (frame fetch [ base, 0 ] true) [ outer ] (bytes b) b (SlotMir.fetch a b base) second.0
-              refl low_b second.1 in
-          rw (SlotMir.updates a b base valid ha hb, cb)
-            (prepend_access update 1 λ overwritten.
-              let w2 = record w {
-                memory = after_store w.memory s.memory pointer current (bytes b);
-                history = second.0;
-              } in
-              let s2 = record s { memory = result } in
-              let final =
-                pointer_after_store w.memory s.memory pointer current (bytes b) result
-                  overwritten in
-              let third : (h : History) × (record_access 0 (access one 0 pointer false) w2.history
-                    ≡ done h) =
-                rw collides (_, refl) in
-              let load =
-                read one p code w2 s2 pointer 1 base 0 overwritten final refl grind_qf omega
-                  [ pure ] (frame leave [ base, 0 ] true) [ outer ] (SlotMir.release a b base)
-                  third.0 third.1 in
-              rw (SlotMir.reads a b base valid ha hb) (
-                prepend_access load.1 0 λ consistent.
-                  let w3 = record w2 { history = third.0 } in
-                  let freed : (w4 : World) × (perform p.declarations.target 0
-                          (plain (free_stack pointer 1)) tt w3
-                        ≡ done (tt, w4)) =
-                    rw (inside, collides) (_, refl) in
-                  let end =
-                    StackFrame.end_main size room limit p w3 freed.0
-                      (SlotMir.release a b base (received b)) (SlotMir.finish a b base) b
-                      (SlotMir.frees a b base valid ha hb) (SlotMir.returns a b base valid ha hb)
-                      refl refl refl freed.1 in
-                  let exit = close code top result refl refl omega omega b in
-                  let answer = reload base 1 (bytes b) current.block.contents in
-                  rw answer (
-                    segment {after = last b} consistent end 28
-                      (rw (back, restored) (completed hb exit.0))))))
+        (accesses a b base 0 ha hb valid p code opened mem [ pure ] [ outer ] allocated refl refl
+          first.0 second.0 third.0 first.1 second.1 third.1
+          λ consistent.
+            let w3 = written a b base 0 opened third.0 in
+            let freed : (w4 : World) × (perform p.declarations.target 0
+                    (plain (free_stack pointer 1)) tt w3
+                  ≡ done (tt, w4)) =
+              rw (inside, collides) (_, refl) in
+            let end =
+              StackFrame.end_main size room limit p w3 freed.0
+                (SlotMir.release a b base 0 (received b)) (SlotMir.finish a b base 0) b
+                (SlotMir.frees a b base 0 valid ha hb) (SlotMir.returns a b base 0 valid ha hb) refl
+                refl refl freed.1 in
+            let exit = close code top result refl refl omega omega b in
+            segment {after = last b} consistent end 28 (rw (back, restored) (completed hb exit.0)))
 
   -- Enter and reserve through the first 14 Wasm steps. The three
   -- accesses and their operands take 6 more, then 6 to return and
@@ -222,6 +260,6 @@ mod _ (size : ℕ) (room : 16 ≤ size) (limit : 1024 + size < 4294967296) (a b 
       let start = initial code 3 size in
       let path : Path src.program code (Entry.initial main) start =
         segment {after = first_request} (empty_image mem omega) (begin entries main found) 13
-          (accesses src.program) in
+          (main_path src.program) in
       StackFrame.certify size room limit file crate entries main 2 (body a b) result 26 b hb encoded
         path closes

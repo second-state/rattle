@@ -5,11 +5,10 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
 from RattleLanguage.Options use ◌>>=◌
 from RattleWasm.Command use Refines
-from RattleWasm.Module use Bytes, Function, Image, defined, envelope, exit_host, leb, section, sized
+from RattleWasm.Module use Bytes, Function, Image, defined, envelope, exit_host, names, sized
 from RattleWasm.Packed use Table
-from native.List use length
 from std.Bool use false, true
-from std.List use List, [], ◌++◌, ◌∷◌
+from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
 
@@ -29,15 +28,6 @@ index _ = none
 abbrev declarations : Image → Option Bytes
 declarations [] = some []
 declarations (f ∷ rest) = do i ← index f; tail ← declarations rest; some (i ∷ tail)
-
-abbrev symbols : ℕ → List Bytes → Bytes
-symbols _ [] = []
-symbols i (name ∷ rest) = leb 4 128 i ++ sized name ++ symbols (suc i) rest
-
-abbrev names : List Bytes → Bytes
-names labels =
-    section 0
-      (sized [ 110, 97, 109, 101 ] ++ section 1 (leb 4 128 (length labels) ++ symbols 0 labels))
 
 abbrev pub binary : Image → (root stack : ℕ) → List Bytes → Option Bytes
 binary (exit_host ∷ body) root stack labels = do

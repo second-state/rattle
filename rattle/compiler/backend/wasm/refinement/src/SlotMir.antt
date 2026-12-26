@@ -24,11 +24,11 @@ from RattleWasm.Command use source
 from RattleWasm.Mir use entry_call
 from RattleWasm.Packed use Table, lookup
 from native.Bool use leb, ltb
-from std.Bool use true
+from std.Bool use Bool, false, true
 from std.List use [], ◌∷◌
 from std.Logic use inl
 from std.Option use some
-from std.Path use ◌≡◌
+from std.Path use refl, ◌≡◌
 
 abbrev pub entry : ℕ → ℕ → Function
 entry a b =
@@ -52,7 +52,7 @@ entry a b =
           ⨾ skip;
     }
 
-abbrev Top : Type 0
+abbrev pub Top : Type 0
 Top = Node (Op ⊕ Call) Value Computation
 
 abbrev pub after_alloc : Top → Pointer → Computation
@@ -89,9 +89,13 @@ typed n ok = grind_qf
 pub exact : (n : ℕ) → n < 256 → to_bits u8 (pos n) ≡ n
 exact n ok = omega
 
-mod _ (a b base : ℕ) where
+pub split : {A : Type 0} (b : Bool) → (b ≡ true → A) → (b ≡ false → A) → A
+split true hit _ = hit refl
+split false _ miss = miss refl
+
+mod _ (a b base id : ℕ) where
   abbrev pointer : Pointer
-  pointer = pointer_into 0 base
+  pointer = pointer_into id base
 
   -- The closed context has the same declarations for every table, entry ID and stack size.
   abbrev pub body : Computation

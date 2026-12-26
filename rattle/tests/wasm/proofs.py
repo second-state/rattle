@@ -95,7 +95,8 @@ def reject_change(theory, module, before, after, lemma, *, diagnostic="TypeMisma
 def main():
     required = REFINEMENT | SCALAR | {"RattleWasm.Checks", "RattleWasm.ByteAccess", "RattleWasm.Word",
                                       "RattleWasm.Slot", "RattleWasm.SlotMir", "RattleWasm.StackFrame",
-                                      "RattleWasm.Pair", "RattleWasm.PairMir"}
+                                      "RattleWasm.Pair", "RattleWasm.PairMir",
+                                      "RattleWasm.Nested", "RattleWasm.NestedMir"}
     report = check(THEORY / "src", required, ROOT / "build/wasm/proofs/refinement.json")
     print(f"AnTT accepted {report['sums']['admitted']} declarations without holes or axioms.")
     check_reference()
@@ -124,6 +125,12 @@ def main():
     reject_change("machine", "Pair", "after.image 0 marked_block", "after.image 1 marked_block",
                   "read_both")
     reject_change("machine", "Pair", "const n ∷ store32 4", "const n ∷ store32 8", "prepare")
+    reject_change("machine", "Nested", "state.image 0 marked_block", "state.image 1 marked_block",
+                  "caller_load")
+    reject_change("machine", "Nested", "record contents { live = false }",
+                  "record contents { live = true }", "leave_child")
+    reject_change("machine", "NestedMir", "call 3 (function id [])", "call 3 (function 0 [])",
+                  "requests")
     reject_change("machine", "Invariant", "MemoryStateImage world.memory store.memory",
                   "MemoryStateImage world.memory (record store.memory { pages = 65537 })", "prove")
     reject_change("machine", "Machine", "{ locals = set f.locals i x }", "{ locals = f.locals }",

@@ -16,6 +16,8 @@ The general path targets the output of [ordinary codegen](../src/lib.rt). Both t
 
 For any positive access size, `store_matches` proves that MIR's `perform_memory` succeeds and preserves the state image given a matching Wasm `StoreEffect`. That effect specifies the new bytes, the unchanged bytes outside the interval and the unchanged page count. Disjointness protects neighboring live blocks. MIR's `stays_disjoint` proves the updated memory still has that property. `pointer_after_store` recovers the pointer for a subsequent access.
 
+For a pointer spanning a whole live stack block, `free_matches` proves that MIR releases it and preserves the state image with unchanged Wasm memory. MIR keeps the dead block at its original index. Given a pointer into any other block, `pointer_after_free` preserves its provenance, bounds and byte relation across this release.
+
 [Word.antt](src/Word.antt) proves the four-byte effect of Wasm's `put_word`. `WordImage` relates each MIR byte to the corresponding little-endian digit. `encoded_word` establishes this relation for MIR's `number_bytes` with any provenance. `load32_matches` recovers the relation for the bytes returned by a load. If all four are initialized and in range, `decoded_load32` proves that MIR's little-endian `read_number` returns the exact Wasm word.
 
 The machine assumes a validated, instantiated module with i32 parameters and mutable i32 globals, zero or one i32 function result, and empty block signatures. The only modeled host call here is a terminating `proc_exit`. It distinguishes a live state, an invalid step, a trap, a normal return and a host exit. A finite evaluation budget can leave a live state. The model does not validate arbitrary binary input or model engine resource limits.
@@ -103,7 +105,7 @@ fn main() -> u8 {
 
 Each MIR memory operation passes the history check. The certificate proves progress within 49 steps and explains every successful exit. With less than 16 bytes, a separate Wasm proof reaches the guard trap in eight steps. The test checks the minimum stack, two memory pages and a trap with a would-be return value of 134. It also pairs MIR and Wasm from builds with different initializers. Both builds return 42, yet both mismatches must be rejected.
 
-[StackFrame.antt](src/StackFrame.antt) supplies the common entry, first allocation, final release and certificate for this case and the two-slot case below. The command layout fixes the indices and signatures of `proc_exit`, `main`, `finish` and `_start`. Only the local count and body of `main` vary. Both tests generate their certificates locally. The public verification commands still cover the fragments listed below.
+[StackFrame.antt](src/StackFrame.antt) supplies the common entry, first allocation, final release and execution proof for the stack examples. These commands share the indices and signatures of `proc_exit`, `main` and `finish`. Additional helpers precede `_start`. The tests generate certificates locally. The public verification commands still cover the fragments listed below.
 
 ### Checking two live stack slots
 
@@ -128,7 +130,43 @@ fn main() -> u8 {
 
 The two loads complete by step 26. Either branch restores the stack pointer and returns to `_start` by step 41. The certificate gives a bound of 64 steps including WASI termination, and explains every successful exit with a fair MIR run. A separate proof covers the guard trap below 16 bytes.
 
-The tests compare values differing only in the highest bit, exercise `0xffffffff`, and redirect the overwritten initializer from offset 4 to 8. The changed file still validates and returns 42 in all three WasmEdge modes. AnTT rejects its encoding. The proofs cover these fixed frame offsets. Computed addresses, 64-bit pointer conversions and preserving a live caller frame across a nested call remain open.
+The tests compare values differing only in the highest bit, exercise `0xffffffff`, and redirect the overwritten initializer from offset 4 to 8. The changed file still validates and returns 42 in all three WasmEdge modes. AnTT rejects its encoding.
+
+### Keeping a caller pointer across a nested call
+
+```rattle
+fn inner() -> u8 {
+    let mut slot = 7u8;
+    let ptr = &mut slot;
+    *ptr = 99;
+    *ptr
+}
+
+fn main() -> u8 {
+    let mut tag = 42u8;
+    let t = &mut tag;
+    let value = inner();
+    let result = *t;
+    if value == 99 { result } else { 0 }
+}
+```
+
+[NestedMir.antt](src/NestedMir.antt) follows the caller's MIR through the actual call and return continuation. The four literals can vary independently over `u8`. [Nested.antt](src/Nested.antt) checks both functions in the packed table and the entire five-function Wasm image. It uses the same [slot access proof](src/Slot.antt) for `inner` as for a standalone entry, with a different block ID, history and caller stack.
+
+With `32 ≤ stack` and `1024 + stack < 2^32`, the two 16-byte frames fit. Block 0 holds the tag at `top - 16` and block 1 holds the callee byte at `top - 32`. The proof checks disjointness and the MIR access history, releases block 1, restores the caller's stack pointer and uses the original reference to load block 0. The callee's bytes can remain in linear memory after release.
+
+The caller reloads the tag by step 44 and returns to `_start` by step 59. The bound including WASI termination is 82 steps. Equality returns the caller's tag and a mismatch returns zero. Every successful exit has a matching fair MIR run. A separate Wasm proof covers a trap within 23 steps when the stack is too small for either frame.
+
+The [machine test](../../../../tests/wasm/machine.py) independently evaluates each concrete image one step before termination and at termination. This distinguishes `proc_exit(134)` from the two guard traps even though WasmEdge reports status 134 in all three cases.
+
+| Guest stack | First terminal step | Outcome in the test |
+|---:|---:|---|
+| 0 bytes | 8 | Trap in `main` |
+| 16 bytes | 23 | Trap in `inner` |
+| 32 bytes | 79 | Host exit with the caller's byte, 42 or 134 |
+| 65,536 bytes | 82 | Normal return after a comparison mismatch |
+
+Swapping the callee's packed MIR or the Wasm file between two builds with different overwritten initializers must break the proof even though both return 42. The command proof covers one direct call with fixed frame offsets. Arbitrary call trees, computed addresses and 64-bit pointer conversions remain open.
 
 ### Checking a complete scalar command
 
@@ -251,9 +289,11 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] Match one-byte and four-byte MIR stores and loads with [Wasm instruction steps](src/ByteAccess.antt), including the access history, little-endian word decoding and preservation of unaffected bytes.
 - [x] [Derive the memory requests from a compiled entry with a mutable byte](#checking-a-compiled-stack-slot). Prove allocation at the frame base, both stores, the load, release and return from the initial machine states.
 - [x] [Check two live slots in one compiled frame](#checking-two-live-stack-slots), including four-byte stores and a load at offset 4, preservation of a neighboring byte and both outcomes of a full-word comparison.
-- [ ] Preserve the caller's live blocks and their contents across a nested call that allocates and releases its own frame.
+- [x] [Preserve a live caller byte and its pointer](#keeping-a-caller-pointer-across-a-nested-call) across a direct call that allocates, overwrites, reads and releases a separate stack block.
+- [ ] Generalize the frame proof to multiple caller blocks and arbitrary nested calls.
+- [ ] Relate computed addresses to Wasm effective addresses and prove when wrapping a 64-bit MIR pointer to memory32 preserves the access.
 - [ ] Allow independently computed operands, branching between calls and computed exit bytes.
-- [ ] Connect heap allocation, data segments and 64-bit pointer lowering to ordinary compiled commands. Prove that wrapping a valid MIR address for memory32 preserves the access.
+- [ ] Connect heap allocation and data segments to ordinary compiled commands.
 - [ ] Link the general function list to the full binary.
 - [ ] Define how traps, resource refusals, divergence and scheduling relate to MIR. Restrict claims to supported programs until the serial scheduler can justify the required progress properties.
 

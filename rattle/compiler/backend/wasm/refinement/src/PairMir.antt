@@ -24,9 +24,10 @@ from RattleWasm.Command use source
 from RattleWasm.Mir use entry_call
 from RattleWasm.Packed use Table, lookup
 from RattleWasm.SlotMir use
-    Valid, after_alloc, after_free, after_load, after_store, bytes, exact, received, small, typed
+    Valid, after_alloc, after_free, after_load, after_store, bytes, exact, received, small, split,
+    typed
 from native.Bool use eqb, ltb
-from std.Bool use Bool, cond, false, true
+from std.Bool use cond, true
 from std.List use [], ◌∷◌
 from std.Logic use inl
 from std.Option use some
@@ -104,10 +105,6 @@ decoded : (n : ℕ)
               + 256 * (n / 256 / 256 % 256 + 256 * (n / 256 / 256 / 256 % 256 + 256 * 0)))
       ≡ n
 decoded n ok = omega
-
-split : {A : Type 0} (b : Bool) → (b ≡ true → A) → (b ≡ false → A) → A
-split true hit _ = hit refl
-split false _ miss = miss refl
 
 mod _ (t : Test) (base : ℕ) where
   abbrev tag : Pointer
