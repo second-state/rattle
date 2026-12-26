@@ -47,6 +47,14 @@ pub record MemoryImage (mir : MirMemory) (linear : WasmMemory) : Type 0 where
       → block.live ≡ true
       → BlockImage block linear
 
+-- The state-level memory witness also carries MIR's global non-overlap
+-- invariant.  Keeping it beside MemoryImage lets scalar callers remain on
+-- the smaller relation while memory-aware simulations obtain unchanged-block
+-- obligations from one witness.
+pub record MemoryStateImage (mir : MirMemory) (linear : WasmMemory) : Type 0 where
+  pub image : MemoryImage mir linear
+  pub disjoint : Disjoint mir
+
 -- A MIR pointer can be erased to a Wasm address only after its provenance
 -- identifies a live block and its complete access fits the linear memory.
 pub record PointerImage (mir : MirMemory) (linear : WasmMemory) (pointer : Pointer) (size : ℕ)
@@ -371,6 +379,26 @@ memory_image_after_put mir linear id old new address value image found live new_
   blocks = λ other block found_after live_after.
     set_blocks mir linear id old new found (put linear address value) new_image unchanged
       other block found_after live_after;
+}
+
+pub memory_state_image_after_put :
+    (mir : MirMemory) (linear : WasmMemory) (id : BlockId) (old new : Block)
+    (address value : ℕ) (state : MemoryStateImage mir linear)
+    → get_elem? mir id ≡ some old
+    → new.live ≡ true
+    → BlockImage new (put linear address value)
+    → ((other : BlockId) (block : Block)
+        → get_elem? mir other ≡ some block
+        → block.live ≡ true
+        → eqb other id ≡ false
+        → BlockImage block (put linear address value))
+    → Disjoint (set mir id new)
+    → MemoryStateImage (set mir id new) (put linear address value)
+memory_state_image_after_put mir linear id old new address value state found live new_image
+    unchanged after_disjoint = record {
+  image = memory_image_after_put mir linear id old new address value state.image found live
+    new_image unchanged;
+  disjoint = after_disjoint;
 }
 
 load8_byte :

@@ -5,7 +5,7 @@
 -- only needs its initial witness and the source state from which it starts.
 from RattleBehavior.Behavior use Source, StartsIn
 from RattleMachine.Machine use State, running
-from RattleWasm.LinearMemory use MemoryImage
+from RattleWasm.LinearMemory use MemoryStateImage
 from RattleWasm.Machine use State as Wasm
 from RattleWasm.Machine use active
 from RattleWasm.Module use Image
@@ -16,7 +16,7 @@ Relation = State → Wasm → Type 0
 -- Active pairs carry the concrete MIR/Wasm memory relation. Terminal pairs
 -- have no MIR world field, so their memory obligation is the unit type.
 abbrev pub MemoryRelation : State → Wasm → Type 0
-MemoryRelation (running _ world) (active store _ _) = MemoryImage world.memory store.memory
+MemoryRelation (running _ world) (active store _ _) = MemoryStateImage world.memory store.memory
 MemoryRelation _ _ = Unit {0}
 
 pub record StateInvariant (source : Source) (image : Image) (entry : Wasm) : Type 1 where

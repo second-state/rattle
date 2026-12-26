@@ -17,10 +17,11 @@ from RattleMemory.Memory use
 from RattleMemory.Proofs.Memory use Disjoint
 from RattleMemory.Result use done
 from RattleWasm.LinearMemory use
-    AllocationImage, BlockImage, ByteImage, MemoryImage, PointerImage, allocate_matches,
+    AllocationImage, BlockImage, ByteImage, MemoryImage, MemoryStateImage, PointerImage,
+    allocate_matches,
     byte_after_put, load8_matches, load_bytes_matches, put_initialized_matches,
-    put_uninit_matches, memory_image_after_put, block_image_after_put_disjoint,
-    store_bytes_matches, word_after_put_word, word_matches
+    put_uninit_matches, memory_image_after_put, memory_state_image_after_put,
+    block_image_after_put_disjoint, store_bytes_matches, word_after_put_word, word_matches
 from RattleWasm.Invariant use MemoryRelation
 from RattleWasm.Locals use
     Agrees, Layout, Prefix, assign_local, bit, combine, equality, is_word, literal, load, local,
@@ -217,11 +218,14 @@ base_memory_image = record {
 memory_disjoint : Disjoint mir_memory
 memory_disjoint i j address has_i has_j = grind_qf only (has_i, has_j)
 
+base_memory_state_image : MemoryStateImage mir_memory linear_memory
+base_memory_state_image = record { image = base_memory_image; disjoint = memory_disjoint }
+
 memory_state_relation :
     MemoryRelation
       (running [] (record { memory = mir_memory; history = empty_history; sleepers = []; trace = [] }))
       (active (record { globals = []; memory = linear_memory }) (frame [] [] false) [])
-memory_state_relation = base_memory_image
+memory_state_relation = base_memory_state_image
 
 abbrev allocation_block : Block
 allocation_block = new_block pages (range 4 4) λ _. byte 0 no_provenance
@@ -319,6 +323,33 @@ stored_memory_image =
         let inside : is_inside (range 0 1) memory_block.addresses ≡ true = grind_qf in
         block_image_after_put_disjoint mir_memory linear_memory 0 7 0 other memory_block block
           memory_disjoint refl found (grind_qf) live block_image image apart inside)
+
+stored_memory_disjoint :
+    Disjoint
+      (set mir_memory 0 (record memory_block {
+        contents = overwrite (range 0 1) (λ _. byte 7 no_provenance) memory_block.contents;
+      }))
+stored_memory_disjoint i j address has_i has_j = grind_qf only (has_i, has_j)
+
+stored_memory_state_image :
+    MemoryStateImage
+      (set mir_memory 0 (record memory_block {
+        contents = overwrite (range 0 1) (λ _. byte 7 no_provenance) memory_block.contents;
+      }))
+      (put linear_memory 0 7)
+stored_memory_state_image =
+    let updated : Block = record memory_block {
+      contents = overwrite (range 0 1) (λ _. byte 7 no_provenance) memory_block.contents;
+    } in
+    let live : updated.live ≡ true = grind_qf in
+    memory_state_image_after_put mir_memory linear_memory 0 memory_block updated 0 7
+      base_memory_state_image refl live stored_initialized_image
+      (λ other block found live apart.
+        let image = base_memory_image.blocks other block found live in
+        let inside : is_inside (range 0 1) memory_block.addresses ≡ true = grind_qf in
+        block_image_after_put_disjoint mir_memory linear_memory 0 7 0 other memory_block block
+          memory_disjoint refl found (grind_qf) live block_image image apart inside)
+      stored_memory_disjoint
 
 two_assignments : (c : Context) (scratch a b : ℕ)
     → a < 4294967296
