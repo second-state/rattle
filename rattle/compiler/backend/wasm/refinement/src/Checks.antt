@@ -9,13 +9,16 @@ from RattleLanguage.Syntax use
     Statement, Ty, assign, binary, constant, copy, eq as equal, operand, skip, u32, ◌⨾◌
 from RattleLanguage.Value use Pointer, bool, byte, no_provenance
 from RattleMemory.Memory use Block, Memory as MirMemory, new_block, pages, pointer_into
-from RattleWasm.LinearMemory use BlockImage, MemoryImage, PointerImage, byte_after_put
+from RattleWasm.LinearMemory use
+    BlockImage, ByteImage, MemoryImage, PointerImage, byte_after_put, load8_matches,
+    word_after_put_word, word_matches
 from RattleWasm.Locals use
     Agrees, Layout, Prefix, assign_local, bit, combine, equality, is_word, literal, load, local,
     sequence, single
 from RattleWasm.Machine use
     State, Store, active, frame, invalid, launch, returned, run, stopped, trapped
-from RattleWasm.Memory use Memory as WasmMemory, empty, put, put_word
+from RattleWasm.Memory use
+    Memory as WasmMemory, byte as wasm_byte, empty, put, put_word, word as wasm_word
 from RattleWasm.Module use
     Bytes, Code, add, block, br, br_if, call, const, defined, discard, encode, end_block, eq,
     global_set, if_then, load32, load8, local_get, local_set, loop, otherwise, return, store32,
@@ -179,8 +182,21 @@ empty_memory_image = record {
   blocks = λ id block absent live. absurd (none-ne-some block absent);
 }
 
+loaded_byte :
+    ByteImage
+      (memory_block.contents wasm_pointer.address)
+      (wasm_byte linear_memory wasm_pointer.address)
+unfolding pointer_image
+loaded_byte = load8_matches mir_memory linear_memory wasm_pointer 4 pointer_image omega
+
+loaded_word : wasm_word linear_memory 0 ≡ 0
+loaded_word = word_matches linear_memory 0 0 0 0 0 refl refl refl refl
+
 stored_byte : (put linear_memory 0 0).contents 0 ≡ 0 % 256
 stored_byte = byte_after_put linear_memory 0 0 refl
+
+stored_word : wasm_word (put_word linear_memory 0 0) 0 ≡ 0 % 4294967296
+stored_word = word_after_put_word linear_memory 0 0
 
 two_assignments : (c : Context) (scratch a b : ℕ)
     → a < 4294967296

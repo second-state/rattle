@@ -3,17 +3,18 @@
 -- The boundary between Rattle's provenance-aware memory and Wasm's
 -- byte-addressed linear memory.  The relation is intentionally explicit
 -- about the assumptions that a code-generation proof must discharge.
-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
 from RattleLanguage.Bytes use is_inside, range
 from RattleLanguage.Value use BlockId, Byte, Pointer, byte, uninit
 from RattleMemory.Memory use Block, Memory as MirMemory, block_id
-from RattleWasm.Memory use Memory as WasmMemory, fits, put
+from RattleWasm.Memory use
+    Memory as WasmMemory, byte as wasm_byte, fits, put, put_word, read_back, word
 from native.Bool use eqb
 from native.List use get_elem?
 from std.Bool use true
 from std.List use []
 from std.Option use some
-from std.Path use refl, ◌≡◌
+from std.Path use refl, subst, ◌≡◌
 
 -- Uninitialized MIR bytes carry no observable numeric value.  Initialized
 -- bytes are compared with the low eight bits stored in linear memory.
@@ -68,3 +69,31 @@ pub byte_after_put : (linear : WasmMemory) (address value : ℕ)
     → (put linear address value).contents address ≡ value % 256
 byte_after_put linear address value _ =
     let same : eqb address address ≡ true = grind_qf in rw same refl
+
+load8_byte :
+    (source : Byte) (actual : ℕ) → ByteImage source actual → ByteImage source (actual % 256)
+load8_byte uninit _ _ = tt
+load8_byte (byte number _) actual same = omega
+
+pub load8_matches :
+    (mir : MirMemory) (linear : WasmMemory) (pointer : Pointer) (size : ℕ)
+    (witness : PointerImage mir linear pointer size)
+    → 1 ≤ size
+    → ByteImage (witness.block.contents pointer.address) (wasm_byte linear pointer.address)
+load8_matches mir linear pointer size witness enough =
+    let same : pointer.address + 0 ≡ pointer.address = omega in
+    subst (λ address. ByteImage (witness.block.contents address) (wasm_byte linear address)) same
+      (load8_byte (witness.block.contents (pointer.address + 0))
+        (linear.contents (pointer.address + 0)) (witness.bytes 0 (omega enough)))
+
+pub word_matches : (linear : WasmMemory) (address a b c d : ℕ)
+    → linear.contents address ≡ a
+    → linear.contents (address + 1) ≡ b
+    → linear.contents (address + 2) ≡ c
+    → linear.contents (address + 3) ≡ d
+    → word linear address ≡ a % 256 + 256 * (b % 256) + 65536 * (c % 256) + 16777216 * (d % 256)
+word_matches linear address a b c d first second third fourth = omega
+
+pub word_after_put_word : (linear : WasmMemory) (address value : ℕ)
+    → word (put_word linear address value) address ≡ value % 4294967296
+word_after_put_word = read_back
