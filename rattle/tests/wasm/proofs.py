@@ -120,6 +120,9 @@ def main():
     reject_change("machine", "Machine", "(a + b) % 4294967296", "(a * b) % 4294967296", "addition")
     reject_change("machine", "Machine", "(a + b) % 18446744073709551616",
                   "(a * b) % 18446744073709551616", "dynamic_execution")
+    reject_change("machine", "WideWord",
+                  "wide_zero_effect = wide_word_effect (empty 1) 0 42",
+                  "wide_zero_effect = wide_word_effect (empty 1) 0 43", "wide_zero_effect")
     reject_change("machine", "Machine", "ltb a b", "ltb b a", "less")
     reject_change("machine", "Machine", "write 1 put (a + offset) x xs",
                   "write 1 put (a + offset) (x + 1) xs", "write_step")
