@@ -9,9 +9,9 @@ from RattleLanguage.Options use all
 from RattleLanguage.Target use Target, address_space
 from RattleLanguage.Value use BlockId, Byte, Pointer, Provenance, byte, uninit
 from RattleMemory.Memory use
-    Block, Memory as MirMemory, allocate, block_id, is_clear_of, load_bytes, pointer_into,
-    store_bytes
-from RattleMemory.Proofs.Memory use get_after_add, get_after_set
+    Block, Memory as MirMemory, allocate, block_id, has_address, is_clear_of, load_bytes,
+    pointer_into, store_bytes
+from RattleMemory.Proofs.Memory use Disjoint, found_has, get_after_add, get_after_set
 from RattleMemory.Result use done
 from RattleWasm.Memory use
     Memory as WasmMemory, byte as wasm_byte, fits, put, put_word, read_back, word
@@ -20,7 +20,7 @@ from native.List use get_elem?, length, set
 from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use [], ◌++◌, ◌∷◌
 from std.Option use some
-from std.Path use refl, subst, sym, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- Uninitialized MIR bytes carry no observable numeric value.  Initialized
 -- bytes are compared with the low eight bits stored in linear memory.
@@ -252,6 +252,76 @@ put_uninit_matches block linear address value image inside = record {
   fits = image.fits;
   no_holes = image.no_holes;
   bytes = λ offset small. put_uninit_at block linear address value image offset small;
+}
+
+byte_transport :
+    (source : Byte) (actual next : ℕ)
+    → actual ≡ next
+    → ByteImage source actual
+    → ByteImage source next
+byte_transport uninit _ _ _ _ = tt
+byte_transport (byte number _) actual next same observed = sym same ∙ observed
+
+put_unchanged_for_disjoint :
+    (mir : MirMemory) (linear : WasmMemory) (address value : ℕ)
+    (id other : BlockId) (old block : Block)
+    (disjoint : Disjoint mir)
+    (found_old : get_elem? mir id ≡ some old)
+    (found_block : get_elem? mir other ≡ some block)
+    (old_live : old.live ≡ true) (block_live : block.live ≡ true)
+    (old_image : BlockImage old linear) (block_image : BlockImage block linear)
+    → eqb other id ≡ false
+    → is_inside (range address 1) old.addresses ≡ true
+    → (offset : ℕ)
+    → offset < block.addresses.size
+    → ByteImage (block.contents (block.addresses.start + offset))
+        ((put linear address value).contents (block.addresses.start + offset))
+put_unchanged_for_disjoint mir linear address value id other old block disjoint found_old
+    found_block old_live block_live old_image block_image apart inside offset small =
+    go (eqb address (block.addresses.start + offset)) refl
+  where
+    go : (choice : Bool) → eqb address (block.addresses.start + offset) ≡ choice
+        → ByteImage (block.contents (block.addresses.start + offset))
+            ((put linear address value).contents (block.addresses.start + offset))
+    go false selected =
+      let unchanged :
+          (put linear address value).contents (block.addresses.start + offset)
+            ≡ linear.contents (block.addresses.start + offset) = rw selected refl in
+      byte_transport (block.contents (block.addresses.start + offset))
+        (linear.contents (block.addresses.start + offset))
+        ((put linear address value).contents (block.addresses.start + offset))
+        (sym unchanged) (block_image.bytes offset small)
+    go true selected =
+      let old_has : has_address old address ≡ true =
+        grind_qf only (old_live, old_image.no_holes, inside) in
+      let block_has : has_address block (block.addresses.start + offset) ≡ true =
+        grind_qf only (block_live, block_image.no_holes, small) in
+      let same : id ≡ other =
+        disjoint id other address
+          (ap (λ found. found_has found address) found_old ∙ old_has)
+          (ap (λ found. found_has found address) found_block ∙
+            (subst (λ address. has_address block address ≡ true)
+              (grind_qf only selected) block_has)) in
+      absurd (grind_qf only (apart, same))
+
+pub block_image_after_put_disjoint :
+    (mir : MirMemory) (linear : WasmMemory) (address value : ℕ)
+    (id other : BlockId) (old block : Block)
+    (disjoint : Disjoint mir)
+    (found_old : get_elem? mir id ≡ some old)
+    (found_block : get_elem? mir other ≡ some block)
+    (old_live : old.live ≡ true) (block_live : block.live ≡ true)
+    (old_image : BlockImage old linear) (block_image : BlockImage block linear)
+    → eqb other id ≡ false
+    → is_inside (range address 1) old.addresses ≡ true
+    → BlockImage block (put linear address value)
+block_image_after_put_disjoint mir linear address value id other old block disjoint found_old
+    found_block old_live block_live old_image block_image apart inside = record {
+  fits = block_image.fits;
+  no_holes = block_image.no_holes;
+  bytes = λ offset small.
+    put_unchanged_for_disjoint mir linear address value id other old block disjoint found_old
+      found_block old_live block_live old_image block_image apart inside offset small;
 }
 
 set_blocks :

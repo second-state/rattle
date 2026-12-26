@@ -14,12 +14,13 @@ from RattleMachine.History use empty_history
 from RattleMachine.Machine use running
 from RattleMemory.Memory use
     Block, Memory as MirMemory, is_clear_of, load_bytes, new_block, pages, pointer_into, store_bytes
+from RattleMemory.Proofs.Memory use Disjoint
 from RattleMemory.Result use done
 from RattleWasm.LinearMemory use
     AllocationImage, BlockImage, ByteImage, MemoryImage, PointerImage, allocate_matches,
     byte_after_put, load8_matches, load_bytes_matches, put_initialized_matches,
-    put_uninit_matches, memory_image_after_put, store_bytes_matches, word_after_put_word,
-    word_matches
+    put_uninit_matches, memory_image_after_put, block_image_after_put_disjoint,
+    store_bytes_matches, word_after_put_word, word_matches
 from RattleWasm.Invariant use MemoryRelation
 from RattleWasm.Locals use
     Agrees, Layout, Prefix, assign_local, bit, combine, equality, is_word, literal, load, local,
@@ -213,6 +214,9 @@ base_memory_image = record {
     subst (λ b. BlockImage b linear_memory) (sym same) block_image;
 }
 
+memory_disjoint : Disjoint mir_memory
+memory_disjoint i j address has_i has_j = grind_qf only (has_i, has_j)
+
 memory_state_relation :
     MemoryRelation
       (running [] (record { memory = mir_memory; history = empty_history; sleepers = []; trace = [] }))
@@ -311,8 +315,10 @@ stored_memory_image =
       })
       0 7 base_memory_image refl live stored_initialized_image
       (λ other block found live apart.
-        let same : other ≡ 0 = grind_qf only found in
-        absurd (grind_qf only (apart, same)))
+        let image = base_memory_image.blocks other block found live in
+        let inside : is_inside (range 0 1) memory_block.addresses ≡ true = grind_qf in
+        block_image_after_put_disjoint mir_memory linear_memory 0 7 0 other memory_block block
+          memory_disjoint refl found (grind_qf) live block_image image apart inside)
 
 two_assignments : (c : Context) (scratch a b : ℕ)
     → a < 4294967296
