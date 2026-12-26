@@ -4,7 +4,8 @@
 from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌
 from RattleDenotation.Context use Context
 from RattleDenotation.Expressions use update
-from RattleLanguage.Syntax use Ty, assign, binary, constant, copy, eq as equal, operand, u32, ◌⨾◌
+from RattleLanguage.Syntax use
+    Statement, Ty, assign, binary, constant, copy, eq as equal, operand, skip, u32, ◌⨾◌
 from RattleLanguage.Value use bool
 from RattleWasm.Locals use
     Agrees, Layout, Prefix, assign_local, bit, combine, equality, is_word, literal, load, local,
@@ -13,14 +14,15 @@ from RattleWasm.Machine use
     State, Store, active, frame, invalid, launch, returned, run, stopped, trapped
 from RattleWasm.Memory use empty, put, put_word
 from RattleWasm.Module use
-    Code, add, block, br, br_if, call, const, defined, discard, encode, end_block, eq, global_set,
-    if_then, load32, load8, local_get, local_set, loop, otherwise, return, store32, store8,
-    unreachable
+    Bytes, Code, add, block, br, br_if, call, const, defined, discard, encode, end_block, eq,
+    global_set, if_then, load32, load8, local_get, local_set, loop, otherwise, return, store32,
+    store8, unreachable
+from RattleWasm.Packed use decode
 from RattleWasm.Scalar use value
 from native.Bool use eqb
 from std.Bool use false, true
-from std.List use [], ◌∷◌
-from std.Option use none
+from std.List use [], ◌++◌, ◌∷◌
+from std.Option use none, some
 from std.Path use refl, ◌≡◌
 
 abbrev store : Store
@@ -104,6 +106,38 @@ shifted = record { slot = suc; distinct = λ i j apart e. apart (omega only e) }
 
 abbrev unsigned : Ty
 unsigned = Ty.int u32
+
+-- One u32 parameter, a u32 result, no variables, and return (copy 0).
+-- Independently check the two length fields and the end of the payload.
+abbrev identity : ℕ → ℕ → ℕ → Bytes
+identity size entry body_size =
+    [ size, 0, 0, 0, 0, 0, 2, 2, 0, 0, 0, 6, 2, 6, 2, 0, entry, 2, body_size, 0, 0, 0, 13, 0, 0 ]
+
+packed :
+    decode (identity 21 0 3)
+    ≡ some (record {
+      generics = record { parameter_count = 0; terms = [] };
+      parameters = [ unsigned ];
+      result = unsigned;
+      variables = [];
+      body = Statement.return (copy 0) ⨾ skip;
+    })
+packed = refl
+
+bad_size : decode (identity 20 0 3) ≡ none
+bad_size = refl
+
+bad_body_size : decode (identity 21 0 4) ≡ none
+bad_body_size = refl
+
+bad_entry : decode (identity 21 1 3) ≡ none
+bad_entry = refl
+
+trailing : decode (identity 21 0 3 ++ [ 0 ]) ≡ none
+trailing = refl
+
+truncated : decode [ 7, 0, 0, 0, 0, 0, 0, 0, 0, 0 ] ≡ none
+truncated = refl
 
 two_assignments : (c : Context) (scratch a b : ℕ)
     → a < 4294967296

@@ -12,8 +12,8 @@ from RattleLanguage.Value use bool
 from RattleTrees.Proofs.Tree use pure-bind
 from RattleTrees.Tree use ◌>>=◌
 from RattleWasm.Locals use
-    Agrees, Assignment, Compares, Input, Layout, assign_local, bit, combine, continues, direct,
-    literal, local
+    Agrees, Assignment, Compares, Input, Layout, assign_local, bit, combine, continues, literal,
+    local
 from RattleWasm.Machine use
     Frame, Image, Stack, Store, active, after, alternative, run, run_after, seek, step
 from RattleWasm.Module use Code, Instruction, const, defined, if_then, local_get, local_tee
@@ -121,19 +121,23 @@ at image id pc = elim (get_elem? image id) [ some (defined _ _ _ code) ↦ drop 
 -- A local compared to an immediate. Once the site and delimiters have
 -- been identified, the same result holds on every visit to the guard.
 abbrev pub AtGuard :
-    Image → (id pc src dst rhs : ℕ) → BinaryOp → (ℕ → ℕ → Bool) → (left right rest : Code) → Type 0
-AtGuard image id pc src dst rhs op test left right rest =
+    Image
+    → Layout
+    → (id pc src dst rhs : ℕ) → BinaryOp
+    → (ℕ → ℕ → Bool)
+    → (left right rest : Code) → Type 0
+AtGuard image layout id pc src dst rhs op test left right rest =
     (c : Context) (types : List Ty) (m : Locals) (ws : Stack) (x : ℕ)
-    → Agrees direct m ws
+    → Agrees layout m ws
     → m src ≡ some (value x)
     → x < 4294967296
     → get_elem? types dst ≡ some Ty.bool
-    → dst < length ws
+    → layout.slot dst < length ws
     → let b = test x rhs in
       let out = update m dst (bool b) in
-      let result = set ws dst (bit b) in
+      let result = set ws (layout.slot dst) (bit b) in
       let r = binary op (Ty.int u32) (copy src) (constant (Ty.int u32) rhs) in
-      Agrees direct out result
+      Agrees layout out result
       × ((t e tail : Body)
           → run_body c types (assign dst r ⨾ Statement.cond (copy dst) t e ⨾ tail) m
             ≡ (run_body c types (cond b t e) out >>= and_then (run_body c types tail)))
@@ -142,18 +146,20 @@ AtGuard image id pc src dst rhs op test left right rest =
             ≡ active s (enter (record f { locals = result }) (cond b left right) rest) back)
 
 pub at_guard :
-    (image : Image) (id pc src dst rhs : ℕ) {op : BinaryOp} {k : Instruction} {test : ℕ → ℕ → Bool}
+    (image : Image) (layout : Layout) (id pc src dst rhs : ℕ) {op : BinaryOp} {k : Instruction}
+    {test : ℕ → ℕ → Bool}
     → Compares op k test
     → rhs < 4294967296
     → (left right rest : Code)
-    → at image id pc ≡ local_get src ∷ const rhs ∷ k ∷ local_tee dst ∷ if_then ∷ left
+    → at image id pc
+      ≡ local_get (layout.slot src) ∷ const rhs ∷ k ∷ local_tee (layout.slot dst) ∷ if_then ∷ left
     → Split left right rest
-    → AtGuard image id pc src dst rhs op test left right rest
-at_guard image id pc src dst rhs {op} {k} {test} rule small left right rest code split c types m ws
-      x agree reads bound typed room =
-    let first = local direct c m ws src x agree reads bound in
+    → AtGuard image layout id pc src dst rhs op test left right rest
+at_guard image layout id pc src dst rhs {op} {k} {test} rule small left right rest code split c
+      types m ws x agree reads bound typed room =
+    let first = local layout c m ws src x agree reads bound in
     let second = literal c m ws rhs small in
     let proof =
-      compare direct types dst {k = k} {op = op} {test = test} first second rule agree typed room in
+      compare layout types dst {k = k} {op = op} {test = test} first second rule agree typed room in
     (proof.preserved, proof.source,
       λ s f back. rw code (proof.executes left right rest split image s f back))

@@ -17,7 +17,7 @@ from RattleTrees.Proofs.Tree use bind_assoc
 from RattleTrees.Tree use root, ◌>>=◌
 from RattleWasm.CallSite use thread
 from RattleWasm.Guard use AtGuard, at, enter
-from RattleWasm.Locals use Agrees, bit, different, direct
+from RattleWasm.Locals use Agrees, Layout, bit, different
 from RattleWasm.Loop use Control, arm, head, header, next
 from RattleWasm.Machine use Frame, Image, Stack, State, Store, active, run, run_after
 from RattleWasm.Module use Code
@@ -47,9 +47,10 @@ pub record Site (image : Image) : Type 0 where
   pub stop : Code
   pub jump : Code
   pub rest : Code
+  pub layout : Layout
   pub src : ℕ
   pub flag : ℕ
-  pub guard : AtGuard image id pc src flag 0 ne different inside stop jump
+  pub guard : AtGuard image layout id pc src flag 0 ne different inside stop jump
   pub control : Control image start (at image id pc) edge stop jump rest
 
 abbrev pub test : {image : Image} → Site image → Body → Body
@@ -65,14 +66,16 @@ pub record Rule (p : Program) (image : Image) (site : Site image) (c : Context) 
   pub typed : get_elem? types site.flag ≡ some Ty.bool
   pub ready : (n : ℕ) (m : Locals) (ws : Stack)
       → inv n m ws
-      → Agrees direct m ws
+      → Agrees site.layout m ws
         × (m site.src ≡ some (value n))
         × (n < 4294967296)
-        × (site.flag < length ws)
+        × (site.layout.slot site.flag < length ws)
   pub marked : (n : ℕ) (m : Locals) (ws : Stack) (b : Bool)
       → inv n m ws
-      → Agrees direct (update m site.flag (bool b)) (set ws site.flag (bit b))
-      → inv n (update m site.flag (bool b)) (set ws site.flag (bit b))
+      → Agrees site.layout
+          (update m site.flag (bool b))
+          (set ws (site.layout.slot site.flag) (bit b))
+      → inv n (update m site.flag (bool b)) (set ws (site.layout.slot site.flag) (bit b))
   pub advance : (n : ℕ) (m : Locals) (ws : Stack)
       → inv (suc n) m ws
       → (w : World) → is_asleep w 0 ≡ false
@@ -113,7 +116,7 @@ mod _ (p : Program) (image : Image) (site : Site image) (c : Context) (types : L
       → inv n m ws
       → (b : Bool) → different n 0 ≡ b
       → let out = update m site.flag (bool b) in
-        let slots = set ws site.flag (bit b) in
+        let slots = set ws (site.layout.slot site.flag) (bit b) in
         inv n out slots
         × (head c types turn tail done m ks
             ≡ thread branch c types (cond b body (exit 1 ⨾ skip)) out ks)
@@ -143,7 +146,7 @@ mod _ (p : Program) (image : Image) (site : Site image) (c : Context) (types : L
   visit zero m ws holds =
       let g = choose 0 m ws holds false refl in
       let out = update m site.flag (bool false) in
-      let slots = set ws site.flag 0 in
+      let slots = set ws (site.layout.slot site.flag) 0 in
       let leave =
         site.control.breaks c types turn tail done out ks s (record f { locals = slots }) back in
       (out, slots, g.0, rw (g.1, leave.0) λ _ prior. prior,
@@ -152,7 +155,7 @@ mod _ (p : Program) (image : Image) (site : Site image) (c : Context) (types : L
       let nz : eqb (suc n) 0 ≡ false = grind_qf in
       let g = choose (suc n) m ws holds true (rw nz refl) in
       let out = update m site.flag (bool true) in
-      let slots = set ws site.flag 1 in
+      let slots = set ws (site.layout.slot site.flag) 1 in
       let middle =
         rule.advance n out slots g.0 w awake branch ks s (enter (top slots) site.edge site.jump)
           back in

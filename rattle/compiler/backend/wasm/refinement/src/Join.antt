@@ -20,7 +20,7 @@ from RattleTrees.Tree use root, ◌>>=◌
 from RattleWasm.CallSite use RefinesSite, body, changed, context, saved, thread
 from RattleWasm.Guard use AtGuard, at, enter
 from RattleWasm.Leaf use function
-from RattleWasm.Locals use Agrees, bit, direct
+from RattleWasm.Locals use Agrees, Layout, bit
 from RattleWasm.Machine use Frame, Image, Stack, Store, active, run, step
 from RattleWasm.Module use Code, end_block, otherwise
 from RattleWasm.Scalar use value
@@ -61,8 +61,8 @@ pub record Arm : Type 0 where
   pub right : Operand
   pub code : Code
 
-abbrev pub Implements : Image → Arm → Type 0
-Implements image a = RefinesSite a.how image direct a.tmp a.dst a.left a.right a.code
+abbrev pub Implements : Image → Layout → Arm → Type 0
+Implements image layout a = RefinesSite a.how image layout a.tmp a.dst a.left a.right a.code
 
 abbrev source : Arm → ℕ → Body
 source a id = body id a.tmp a.dst a.left a.right skip
@@ -70,8 +70,8 @@ source a id = body id a.tmp a.dst a.left a.right skip
 abbrev unsigned : Ty
 unsigned = Ty.int u32
 
-pub record Ready (p : Program) (env : Environment) (types : List Ty) (m : Locals) (ws : Stack)
-    (arm : Arm) (id : ℕ) : Type 0 where
+pub record Ready (layout : Layout) (p : Program) (env : Environment) (types : List Ty) (m : Locals)
+    (ws : Stack) (arm : Arm) (id : ℕ) : Type 0 where
   pub lookup : p.functions id ≡ some (function arm.how unsigned)
   pub a : ℕ
   pub b : ℕ
@@ -81,8 +81,8 @@ pub record Ready (p : Program) (env : Environment) (types : List Ty) (m : Locals
   pub small_b : b < 4294967296
   pub tmp_type : get_elem? types arm.tmp ≡ some unsigned
   pub dst_type : get_elem? types arm.dst ≡ some unsigned
-  pub tmp_room : arm.tmp < length ws
-  pub dst_room : arm.dst < length ws
+  pub tmp_room : layout.slot arm.tmp < length ws
+  pub dst_room : layout.slot arm.dst < length ws
 
 chosen : (b : Bool) (t e : Arm) (on_true on_false : ℕ)
     → cond b (source t on_true) (source e on_false) ≡ source (cond b t e) (cond b on_true on_false)
@@ -96,60 +96,60 @@ aligned true _ _ _ _ _ = refl
 aligned false _ _ _ _ same = same
 
 abbrev pub RefinesIf :
-    Image → (id pc src dst rhs : ℕ) → BinaryOp → (ℕ → ℕ → Bool) → Arm → Arm → Code → Type 0
-RefinesIf image id pc src dst rhs op test t e rest =
+    Image → Layout → (id pc src dst rhs : ℕ) → BinaryOp → (ℕ → ℕ → Bool) → Arm → Arm → Code → Type 0
+RefinesIf image layout id pc src dst rhs op test t e rest =
     (p : Program) (env : Environment) (types : List Ty) (m : Locals) (ws : Stack)
     (x on_true on_false : ℕ)
-    → Agrees direct m ws
+    → Agrees layout m ws
     → m src ≡ some (value x)
     → x < 4294967296
     → get_elem? types dst ≡ some Ty.bool
-    → dst < length ws
+    → layout.slot dst < length ws
     → let b = test x rhs in
       let arm = cond b t e in
       let out = update m dst (bool b) in
-      let slots = set ws dst (bit b) in
+      let slots = set ws (layout.slot dst) (bit b) in
       let c = context p env in
       let r = binary op unsigned (copy src) (constant unsigned rhs) in
-      (args : Ready p env types out slots arm (cond b on_true on_false)) (w : World)
+      (args : Ready layout p env types out slots arm (cond b on_true on_false)) (w : World)
       → is_asleep w 0 ≡ false
       → (done : Flow → Computation) (tail : Body) (ks : List Caller) (s : Store) (f : Frame)
         (back : List Frame)
       → (n : ℕ) × (n < 4294967296)
         × (binary_value arm.how (value args.a) (value args.b) ≡ some (value n))
         × let after = changed out arm.tmp arm.dst n in
-          let result = saved direct slots arm.tmp arm.dst n in
+          let result = saved layout slots arm.tmp arm.dst n in
           let branch = Statement.cond (copy dst) (source t on_true) (source e on_false) in
-          Agrees direct after result
+          Agrees layout after result
           × Move p (running [ thread done c types (assign dst r ⨾ branch ⨾ tail) m ks ] w)
               (running [ thread done c types tail after ks ] w)
           × (run image 16 (active s (record f { code = at image id pc; locals = ws }) back)
               ≡ active s (record f { code = rest; locals = result }) back)
 
-pick : (image : Image) (b : Bool) (t e : Arm)
-    → Implements image t
-    → Implements image e
-    → Implements image (cond b t e)
-pick _ true _ _ on_true _ = on_true
-pick _ false _ _ _ on_false = on_false
+pick : (image : Image) (layout : Layout) (b : Bool) (t e : Arm)
+    → Implements image layout t
+    → Implements image layout e
+    → Implements image layout (cond b t e)
+pick _ _ true _ _ on_true _ = on_true
+pick _ _ false _ _ _ on_false = on_false
 
 -- Five steps to select an arm, ten for the call site and one to close
 -- the label. The only MIR scheduling steps are those of the selected call.
 pub join :
-    (image : Image) (id pc src dst rhs : ℕ) {op : BinaryOp} {test : ℕ → ℕ → Bool} (t e : Arm)
-    (rest : Code)
+    (image : Image) (layout : Layout) (id pc src dst rhs : ℕ) {op : BinaryOp} {test : ℕ → ℕ → Bool}
+    (t e : Arm) (rest : Code)
     → let right = e.code ++ (end_block ∷ rest) in
-      AtGuard image id pc src dst rhs op test (t.code ++ (otherwise ∷ right)) right rest
-      → Implements image t
-      → Implements image e
-      → RefinesIf image id pc src dst rhs op test t e rest
-join image id pc src dst rhs {op} {test} t e rest guard left right p env types m ws x on_true
+      AtGuard image layout id pc src dst rhs op test (t.code ++ (otherwise ∷ right)) right rest
+      → Implements image layout t
+      → Implements image layout e
+      → RefinesIf image layout id pc src dst rhs op test t e rest
+join image layout id pc src dst rhs {op} {test} t e rest guard left right p env types m ws x on_true
       on_false agree reads small typed room args w awake done tail ks s f back =
     let c = context p env in
     let b = test x rhs in
     let arm = cond b t e in
     let out = update m dst (bool b) in
-    let slots = set ws dst (bit b) in
+    let slots = set ws (layout.slot dst) (bit b) in
     let other = e.code ++ (end_block ∷ rest) in
     let first = guard c types m ws x agree reads small typed room in
     let next = resume c types tail done in
@@ -162,12 +162,12 @@ join image id pc src dst rhs {op} {test} t e rest guard left right p env types m
       ∙ ap (λ tree. at_node (root tree) ks)
           (bind_assoc (run_body c types selected out) (and_then (run_body c types tail)) done) in
     let middle =
-      pick image b t e left right p (cond b on_true on_false) args.lookup env types out slots args.a
-        args.b first.0 args.first args.second args.small_a args.small_b args.tmp_type args.dst_type
-        args.tmp_room args.dst_room w awake next skip ks s (enter f (delimiter b other rest) rest)
-        back in
+      pick image layout b t e left right p (cond b on_true on_false) args.lookup env types out slots
+        args.a args.b first.0 args.first args.second args.small_a args.small_b args.tmp_type
+        args.dst_type args.tmp_room args.dst_room w awake next skip ks s
+        (enter f (delimiter b other rest) rest) back in
     let after = changed out arm.tmp arm.dst middle.0 in
-    let result = saved direct slots arm.tmp arm.dst middle.0 in
+    let result = saved layout slots arm.tmp arm.dst middle.0 in
     let entry =
       first.2 s f back
       ∙ ap (λ code. active s (enter (record f { locals = slots }) code rest) back)

@@ -42,12 +42,13 @@ from RattleLanguage.Syntax use
     u32, wrapping
 from RattleWasm.Call use RefinesCall, refine
 from RattleWasm.CallSite use RefinesSite, direct_call, from_local, immediate
-from RattleWasm.CountCall use Call, example, linked, refine as refine_count
+from RattleWasm.Count use Names, increase as add_arm, layout, triple as mul_arm
+from RattleWasm.CountCall use Call, function as count_function, refine as refine_count
 from RattleWasm.Execution use normal, outcome, proc_exit, trap
 from RattleWasm.Guard use AtGuard, at, at_guard
 from RattleWasm.Join use Arm, Implements, RefinesIf, join
-from RattleWasm.Leaf use ArithmeticCall, wrapping_call
-from RattleWasm.Locals use different, direct, inequality, less
+from RattleWasm.Leaf use ArithmeticCall, function as helper, wrapping_call
+from RattleWasm.Locals use different, inequality, less
 from RattleWasm.Loop use Control, control
 from RattleWasm.Machine use Store, after, alternative, launch, run, seek
 from RattleWasm.Memory use empty
@@ -55,6 +56,7 @@ from RattleWasm.Module use
     Code, Image, add, block, br, br_if, call, code_section, const, defined, discard, end_block, eq,
     eqz, exit_host, global_get, global_set, if_then, local_get, local_set, local_tee, loop,
     lt_u, mul, ne, nop, otherwise, return, sub, unreachable
+from RattleWasm.Packed use Table, lookup, projected
 from RattleWasm.Scalar use ImplementsCall, addition, apply_helper, multiplication, subtraction
 from native.Bool use ltb
 from native.List use take
@@ -90,16 +92,57 @@ def guard(name, index, pc, dst, rhs, op, test, instruction, proof):
 abbrev {name}_arm : Code
 {name}_arm = at program {index} {pc + 5}
 
-{name}_guard : AtGuard program {index} {pc} 0 {dst} {rhs} {op} {test}
+{name}_guard : AtGuard program layout {index} {pc} 0 {dst} {rhs} {op} {test}
     {name}_arm (right {name}_arm) (rest {name}_arm)
-{name}_guard = at_guard program {index} {pc} 0 {dst} {rhs}
+{name}_guard = at_guard program layout {index} {pc} 0 {dst} {rhs}
     {{op = {op}}} {{k = {instruction}}} {{test = {test}}} {proof} omega
     {name}_arm (right {name}_arm) (rest {name}_arm) refl
     (record {{ end = refl; middle = refl; finish = refl }})
 """
 
 
-def model(module, expected):
+def projection(output):
+    """Only numeric data from the compiler can enter a proof."""
+    table = {}
+    for line in output.splitlines():
+        row = json.loads(line)
+        if not isinstance(row, list) or len(row) != 2:
+            raise ValueError("invalid MIR projection row")
+        key, payload = row
+        if type(key) is not int or not 0 <= key < 2**64 or key in table:
+            raise ValueError("invalid or duplicate MIR item ID")
+        if (not isinstance(payload, list) or not 4 <= len(payload) <= 4096
+                or any(type(b) is not int or not 0 <= b < 256 for b in payload)):
+            raise ValueError("invalid packed MIR")
+        table[key] = bytes(payload)
+    return table
+
+
+def mir_table(table):
+    # Discovery order supplies candidates only. The actual calls in the
+    # decoded root must target precisely these IDs in these positions.
+    root, add, mul, sub = table
+    entries = ",\n    ".join(f"({key}, [ {', '.join(map(str, data))} ])"
+                             for key, data in table.items())
+    text = f"""
+abbrev entries : Table
+entries = [ {entries} ]
+
+abbrev names : Names
+names = record {{ plus = {add}; times = {mul}; minus = {sub} }}
+
+mir_root : lookup entries {root} ≡ some (count_function names)
+mir_root = refl
+"""
+    for op, (mir, _) in HELPERS.items():
+        text += f"""
+mir_{op} : lookup entries names.{mir} ≡ some (helper ({mir} wrapping) (Ty.int u32))
+mir_{op} = refl
+"""
+    return text
+
+
+def model(module, expected, table):
     if module_imports(module, "wasi_snapshot_preview1") != {"proc_exit"}:
         raise ValueError("unexpected host interface")
     wat = subprocess.check_output(["wasm2wat", "--no-debug-names", module], text=True)
@@ -133,7 +176,8 @@ def model(module, expected):
         raise ValueError("missing loop or wrapping arithmetic helpers")
 
     end = {0: f"(normal {top})", 42: "(proc_exit 42)", 134: "trap"}[expected]
-    text = PRELUDE + f"""
+    root = next(iter(table))
+    text = PRELUDE + mir_table(table) + f"""
 abbrev program : Image
 program = [ {', '.join(functions)} ]
 
@@ -158,40 +202,34 @@ function_{op} = wrapping_call {{op = {mir} wrapping}} {proof} refl program {inde
 move_{op} : RefinesCall ({mir} wrapping) program {index}
 move_{op} = refine {{op = {mir} wrapping}} {{image = program}} {{index = {index}}} function_{op}
 """
-    text += guard("outer", count, loop, 2, 0, "not_equal", "different", "ne", "inequality")
-    text += guard("inner", count, loop + 5, 3, 3, "less_than", "ltb", "lt_u", "less")
+    text += guard("outer", count, loop, 3, 0, "not_equal", "different", "ne", "inequality")
+    text += guard("inner", count, loop + 5, 4, 3, "less_than", "ltb", "lt_u", "less")
     # Each call site has two operand loads, a call, a tee and a set. Use the
     # actual five instructions at each position, including the callee index.
     text += f"""
 abbrev increase : Arm
-increase = record {{
-  how = plus wrapping; tmp = 4; dst = 1; left = copy 1; right = copy 0;
-  code = take 5 (at program {count} {loop + 10});
-}}
+increase = add_arm (take 5 (at program {count} {loop + 10}))
 
-site_add : Implements program increase
+site_add : Implements program layout increase
 site_add = direct_call {{how = plus wrapping}} {{image = program}} {{index = {helpers["add"]}}}
-    move_add direct 4 1 (from_local direct 1) (from_local direct 0)
+    move_add layout 5 2 (from_local layout 2) (from_local layout 0)
 
 abbrev triple : Arm
-triple = record {{
-  how = times wrapping; tmp = 5; dst = 1; left = copy 1; right = constant (Ty.int u32) 3;
-  code = take 5 (at program {count} {loop + 16});
-}}
+triple = mul_arm (take 5 (at program {count} {loop + 16}))
 
-site_mul : Implements program triple
+site_mul : Implements program layout triple
 site_mul = direct_call {{how = times wrapping}} {{image = program}} {{index = {helpers["mul"]}}}
-    move_mul direct 5 1 (from_local direct 1) (immediate direct 3 omega)
+    move_mul layout 6 2 (from_local layout 2) (immediate layout 3 omega)
 
-inner_join : RefinesIf program {count} {loop + 5} 0 3 3 less_than ltb increase triple
+inner_join : RefinesIf program layout {count} {loop + 5} 0 4 3 less_than ltb increase triple
     (at program {count} {loop + 22})
-inner_join = join program {count} {loop + 5} 0 3 3 {{op = less_than}} {{test = ltb}}
+inner_join = join program layout {count} {loop + 5} 0 4 3 {{op = less_than}} {{test = ltb}}
     increase triple (at program {count} {loop + 22}) inner_guard site_add site_mul
 
-site_sub : RefinesSite (minus wrapping) program direct 6 0 (copy 0) (constant (Ty.int u32) 1)
+site_sub : RefinesSite (minus wrapping) program layout 7 0 (copy 0) (constant (Ty.int u32) 1)
     (take 5 (at program {count} {loop + 22}))
 site_sub = direct_call {{how = minus wrapping}} {{image = program}} {{index = {helpers["sub"]}}}
-    move_sub direct 6 0 (from_local direct 0) (immediate direct 1 omega)
+    move_sub layout 7 0 (from_local layout 0) (immediate layout 1 omega)
 
 loop_control : Control program (at program {count} {loop - 2}) (at program {count} {loop})
     (at program {count} {loop + 27}) (right outer_arm) (rest outer_arm)
@@ -200,47 +238,57 @@ loop_control = control program (at program {count} {loop - 2}) (at program {coun
     (at program {count} {loop + 27}) (right outer_arm) (rest outer_arm)
     (at program {count} {loop + 33}) refl refl refl refl refl
 
-count_call : (p : Program) → Call program {count} (example p) 0
-count_call = linked program {count} (refine_count program (record {{
+count_call : (p : Program) → Call program {count} (projected entries p) {root}
+count_call p = refine_count program (record {{
   id = {count}; pc = {loop};
   start = at program {count} {loop - 2}; edge = at program {count} {loop + 27};
   stop = right outer_arm; jump = rest outer_arm; rest = at program {count} {loop + 33};
   plus = increase.code; times = triple.code; minus = take 5 (at program {count} {loop + 22});
   guard = outer_guard; control = loop_control; join = inner_join; decrement = site_sub;
-}}) refl refl)
+}}) refl refl (projected entries p) (record {{
+    names = names; addition = mir_add; multiplication = mir_mul; subtraction = mir_sub;
+}}) {root} mir_root
 """
     return text
 
 
-def exercise(folder, x, stack, expected):
+def build(folder, text, stack):
     source, module = folder / "loops.rt", folder / "loops.wasm"
-    source.write_text(SOURCE.replace("INPUT", str(x)))
-    subprocess.run(["./wasm.sh", source, module, "--stack-size", str(stack)], cwd=ROOT, check=True)
-    check(project(folder, model(module, expected)), SCALAR | {"WasmCertificate"})
+    source.write_text(text)
+    options = ["--stack-size", str(stack)]
+    output = subprocess.check_output(["./wasm.sh", source, module, *options, "--project-mir", "count"],
+                                     cwd=ROOT, text=True)
+    table = projection(output)
+    if len(table) != 4:
+        raise ValueError("expected count and its three callees")
+    return module, table
+
+
+def exercise(folder, x, stack, expected):
+    module, table = build(folder, SOURCE.replace("INPUT", str(x)), stack)
+    ordinary = folder / "ordinary.wasm"
+    output = subprocess.check_output(["./wasm.sh", folder / "loops.rt", ordinary,
+                                      "--stack-size", str(stack)], cwd=ROOT)
+    if output or ordinary.read_bytes() != module.read_bytes():
+        raise SystemExit("projecting MIR changed ordinary codegen")
+    check(project(folder, model(module, expected, table)), SCALAR | {"WasmCertificate"})
     for mode, result in run_modes(module):
         log = result.stdout + result.stderr
         diagnostic = b"execution failed: unreachable" in log if expected == 134 else not log
         if result.returncode != expected or not diagnostic:
             raise SystemExit(f"unexpected {mode} outcome: {result}")
     print(f"Ordinary codegen, AnTT and WasmEdge agree for count({x}), stack {stack}, exit {expected}.")
+    return module, table
 
 
-def reject_changed_site(before, after, lemma, *dependent):
-    # All edits preserve the sample exit. Require the precise proof failure
-    # and check its dependents, through the whole-function theorem.
+def reject(module, table, change, lemma, *dependent):
+    # The byte equality and bounded execution must still check. Require
+    # the exact failure and its dependents through the call theorem.
     with tempfile.TemporaryDirectory() as work:
-        folder = Path(work)
-        source, module = folder / "loops.rt", folder / "loops.wasm"
-        if SOURCE.count(before) != 1:
-            raise ValueError(f"ambiguous change to {before}")
-        source.write_text(SOURCE.replace("INPUT", "2").replace(before, after))
-        subprocess.run(["./wasm.sh", source, module, "--stack-size", "32"], cwd=ROOT, check=True)
-        theory = project(folder, model(module, 0))
+        theory = project(Path(work), model(module, 0, table))
         result = subprocess.run([ANTT, "report", "--no-cache", theory], stdout=subprocess.PIPE)
         report = json.loads(result.stdout)
         proof = next(m for m in report["modules"] if m["name"] == "WasmCertificate")
-        # All other declarations, including the byte equality and the bounded
-        # execution, must still check.
         failures = {d["name"]: (d["status"], [e["kind"] for e in d["errors"]],
                                 d["depends_on_unadmitted"])
                     for d in proof["declaration_reports"] if d["status"] in ("rejected", "skipped")}
@@ -250,14 +298,65 @@ def reject_changed_site(before, after, lemma, *dependent):
         if (result.returncode != 1 or report["verdict"] != "rejected:user"
                 or report["sums"]["not_admitted"] != len(expected) or failures != expected):
             raise SystemExit(f"expected {expected}, got {failures}")
-        print(f"AnTT rejected {after} at {lemma} despite the matching sample exit.")
+        print(f"AnTT rejected {change} at {lemma} despite the matching sample exit.")
+
+
+def reject_changed_site(module, table, before, after, lemma, *dependent):
+    # Each source edit preserves the sample exit. Cross the two builds
+    # to isolate the MIR check from the instruction proof and vice versa.
+    with tempfile.TemporaryDirectory() as work:
+        if SOURCE.count(before) != 1:
+            raise ValueError(f"ambiguous change to {before}")
+        changed = SOURCE.replace("INPUT", "2").replace(before, after)
+        other, mir = build(Path(work), changed, 32)
+        reject(other, table, f"Wasm for {after}", lemma, *dependent)
+        reject(module, mir, f"MIR for {after}", "mir_root", "count_call")
+
+
+def reject_changed_mir(module, table):
+    root, add, mul, sub = table
+    # Keep the byte lengths and syntax valid. Even an unused variable or
+    # an internal type term must match before the call theorem is usable.
+    for key, before, after, change, lemma in [
+        (root, add.to_bytes(8, "little"), mul.to_bytes(8, "little"), "call target", "mir_root"),
+        (root, bytes([5, 5, 2, 6, 2]), bytes([4, 5, 2, 6, 2]), "scratch local", "mir_root"),
+        (add, bytes([0, 6, 2, 3, 4]), bytes([0, 6, 0, 3, 4]), "type term", "mir_add"),
+        (sub, bytes([2, 2, 1, 1, 6]), bytes([2, 2, 0, 1, 6]), "operator", "mir_sub"),
+    ]:
+        if table[key].count(before) != 1:
+            raise ValueError(f"ambiguous MIR change to {change}")
+        changed = {**table, key: table[key].replace(before, after)}
+        reject(module, changed, change, lemma, "count_call")
+
+
+def check_options(folder, table):
+    source, output = folder / "loops.rt", folder / "failed.wasm"
+    for args, message in [
+        ([source, output, "--project-mir"], "needs a function's name"),
+        ([source, output, "--project-mir", "count", "--project-mir", "main"], "allowed once"),
+        ([source, output, "--project-mir", "missing"], "no function"),
+        (["verify-mir", source, output], "unsupported MIR"),
+    ]:
+        result = subprocess.run(["./wasm.sh", *args], cwd=ROOT, capture_output=True, text=True)
+        if not result.returncode or message not in result.stderr or result.stdout or output.exists():
+            raise SystemExit(f"unexpected result for {args}: {result}")
+    # Starting at the caller should discover the same transitive callees.
+    rows = subprocess.check_output(["./wasm.sh", source, folder / "main.wasm",
+                                    "--project-mir", "main"], cwd=ROOT, text=True)
+    if list(projection(rows).items())[1:] != list(table.items()):
+        raise SystemExit("projecting main did not reach count and its three helpers")
 
 
 if __name__ == "__main__":
-    for case in [(7, 32, 42), (2, 32, 0), (0, 32, 0), (7, 16, 134)]:
+    for case in [(7, 32, 42), (0, 32, 0), (7, 16, 134)]:
         with tempfile.TemporaryDirectory() as work:
             exercise(Path(work), *case)
-    reject_changed_site("x < 3", "x < 4", "inner_guard", "inner_join", "count_call")
-    reject_changed_site("wrapping_mul(3)", "wrapping_mul(4)", "site_mul", "inner_join", "count_call")
-    reject_changed_site("wrapping_sub(1)", "wrapping_sub(2)", "site_sub", "count_call")
-    reject_changed_site("total = 1u32", "total = 2u32", "count_call")
+    with tempfile.TemporaryDirectory() as work:
+        baseline = exercise(Path(work), 2, 32, 0)
+        check_options(Path(work), baseline[1])
+        reject_changed_site(*baseline, "x < 3", "x < 4", "inner_guard", "inner_join", "count_call")
+        reject_changed_site(*baseline, "wrapping_mul(3)", "wrapping_mul(4)",
+                            "site_mul", "inner_join", "count_call")
+        reject_changed_site(*baseline, "wrapping_sub(1)", "wrapping_sub(2)", "site_sub", "count_call")
+        reject_changed_site(*baseline, "total = 1u32", "total = 2u32", "count_call")
+        reject_changed_mir(*baseline)

@@ -5,7 +5,7 @@
 from Prim.Native.Nat use ℕ, ◌<◌
 from RattleDenotation.Context use Context
 from RattleDenotation.Denotation use aborting, check_result, goes_on, or_fault, run_function
-from RattleDenotation.Operations use Invocation, call, for_frame, reserve
+from RattleDenotation.Operations use Invocation, call, for_frame, for_tables, reserve
 from RattleDenotation.Program use Program, enter
 from RattleLanguage.Operators use binary_value
 from RattleLanguage.Syntax use BinaryOp, Ty, type_overflow, u32
@@ -36,15 +36,18 @@ abbrev pub site : (id a b : ℕ) → Invocation
 site id a b = call (record { id = id; generic_args = [] }) [ value a, value b ] (scalar unsigned)
 
 abbrev plain : Program → Context
-plain p = record { declarations = p.declarations; environment = [] }
+plain p = record { declarations = p.declarations; environment = [ some (scalar unsigned) ] }
 
-abbrev frame : Value → Computation
-frame v = node (request (inl (reserve for_frame)) λ _. pure v)
+-- The wrapping helpers have one type term even though they have no
+-- generic parameters. The denotation therefore also reserves table space.
+abbrev prologue : Computation → Computation
+prologue t =
+    node (request (inl (reserve for_frame)) λ _. node (request (inl (reserve for_tables)) λ _. t))
 
 pub enters : (p : Program) (id a b : ℕ) (op : BinaryOp) (v : Value)
     → p.functions id ≡ some (function op unsigned)
     → run_function (plain p) (function op unsigned) [ value a, value b ] ≡ pure v
-    → enter p (site id a b) ≡ frame v
+    → enter p (site id a b) ≡ prologue (pure v)
 enters p id a b op v lookup body =
     let f = function op unsigned in
     let args = [ value a, value b ] in
@@ -53,9 +56,7 @@ enters p id a b op v lookup body =
       cond (goes_on ctx f args (scalar unsigned))
         (or_fault (check_result ctx f (scalar unsigned)) >>= λ _. run_function ctx f args)
         (aborting type_overflow) in
-    rw lookup (
-      ap (λ t. node (request (inl (reserve for_frame)) λ _. t))
-        (pure-bind c tail ∙ pure-bind tt (λ _. run_function c f args) ∙ body))
+    rw lookup (ap prologue (pure-bind c tail ∙ pure-bind tt (λ _. run_function c f args) ∙ body))
 
 abbrev pub calling : Invocation → Caller → List Caller → Thread
 calling fn k ks = at_node (request (inr fn) k) ks
@@ -63,25 +64,31 @@ calling fn k ks = at_node (request (inr fn) k) ks
 abbrev pub resumed : Value → Caller → List Caller → Thread
 resumed v k ks = at_node (root (k v)) ks
 
--- Call, reserve one frame, return. No pause, event, or memory operation
+-- Call, reserve the frame and tables, return. No pause, event, or memory operation
 -- occurs in between. The rest of the thread can be an arbitrary computation.
 pub advance : (p : Program) (fn : Invocation) (v : Value)
-    → enter p fn ≡ frame v
+    → enter p fn ≡ prologue (pure v)
     → (w : World) → is_asleep w 0 ≡ false
     → (k : Caller) (ks : List Caller)
     → Move p (running [ calling fn k ks ] w) (running [ resumed v k ks ] w)
 advance p fn v tree w awake k ks =
-    let room = request (inl (reserve for_frame)) λ (_ : Unit {0}). pure v in
+    let tables = request (inl (reserve for_tables)) λ (_ : Unit {0}). pure v in
+    let room = request (inl (reserve for_frame)) λ (_ : Unit {0}). node tables in
     let body = at_node room (k ∷ ks) in
+    let pending = at_node tables (k ∷ ks) in
     let result = at_node (ret v) (k ∷ ks) in
     let first : ThreadStep p (calling fn k ks) body =
       subst (λ n. ThreadStep p (calling fn k ks) (at_node n (k ∷ ks)))
         (ap root tree ∙ root-node room) (calls fn k ks) in
-    let second : ThreadStep p body result =
-      subst (λ n. ThreadStep p body (at_node n (k ∷ ks))) (root-node (ret v))
-        (reserves for_frame (λ _. pure v) (k ∷ ks)) in
-    compose (schedule awake (moves first))
-      (compose (schedule awake (moves second)) (schedule awake (moves (returns v k ks))))
+    let second : ThreadStep p body pending =
+      subst (λ n. ThreadStep p body (at_node n (k ∷ ks))) (root-node tables)
+        (reserves for_frame (λ _. node tables) (k ∷ ks)) in
+    let third : ThreadStep p pending result =
+      subst (λ n. ThreadStep p pending (at_node n (k ∷ ks))) (root-node (ret v))
+        (reserves for_tables (λ _. pure v) (k ∷ ks)) in
+    compose (schedule awake (moves first)) (
+      compose (schedule awake (moves second))
+        (compose (schedule awake (moves third)) (schedule awake (moves (returns v k ks)))))
 
 -- A reusable synchronization point for a caller. The witness for the next
 -- point is allowed to depend on the result, including its u32 bound.

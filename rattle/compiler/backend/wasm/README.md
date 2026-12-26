@@ -90,7 +90,7 @@ WasmEdge has no per-call `MSG_DONTWAIT`. On a blocking socket the runtime sets t
 2. **Close compatibility gaps.** Track stack limits, scheduling, descriptors and sockets against the [known failures](../../../tests/wasm/unsupported.txt). Keep unsupported behavior and skipped cases visible in regression reports.
 3. **Keep the SDK reproducible.** Rebuild the compiler, run the five demos in all three modes and reproduce their modules from the unpacked SDK before publishing a release.
 
-The [Wasm machine and MIR simulation](refinement/README.md#wasm-machine-and-mir-simulation) cover the ordinary constant-return build. A separate [integration test](../../../tests/wasm/machine.py) applies the [counted loop rule](refinement/README.md#counted-loops-and-a-complete-function-call) to a complete call of `loops::count` for every `u32` input. It checks ordinary Wasm code against a hand-written MIR function table. Checking the compiler's actual MIR and the enclosing command remains open. The set of MIR programs accepted by the public verification commands is unchanged.
+The [Wasm machine and MIR simulation](refinement/README.md#wasm-machine-and-mir-simulation) cover the ordinary constant-return build. A separate [integration test](../../../tests/wasm/machine.py) applies the [counted loop rule](refinement/README.md#counted-loops-and-a-complete-function-call) to a complete call of `loops::count` for every `u32` input with at least 16 bytes of guest stack available. AnTT decodes the four packed MIR functions from the same build and checks the Wasm code section. The enclosing `main`, `_start` and the rest of the binary still need a proof. The public verification commands accept the same programs as before.
 
 ## What is missing
 

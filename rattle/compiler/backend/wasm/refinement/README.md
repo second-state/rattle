@@ -36,7 +36,7 @@ The following rules apply to any matching instruction sequence and MIR fragment.
 | Fragment | Wasm steps | MIR correspondence |
 |---|---:|---|
 | [Guard](src/Guard.antt) | 5 | Read a local and an immediate, compare with `eq`, `ne` or `lt_u`, assign a boolean and enter the selected arm. The label points past the matching end, including for nested conditionals. |
-| [Arithmetic helper](src/Leaf.antt) and [call](src/Call.antt) | 6 | Check the two parameters, assignment and return with `run_function`. The caller takes three MIR scheduling steps to call, reserve a frame and return. |
+| [Arithmetic helper](src/Leaf.antt) and [call](src/Call.antt) | 6 | Check the two parameters, assignment and return with `run_function`. The helper carries one internal type term. MIR takes four scheduling steps to call, reserve a frame, reserve table space and return. |
 | [Direct call site](src/CallSite.antt) | 10 | Fetch both operands, call the helper, store its result in a temporary and copy it to the destination. The destination can overwrite an input. |
 | [Conditional with a call in each arm](src/Join.antt) | 16 | Combine the guard, selected call site and closing delimiter. Both paths restore the enclosing stack and labels and resume the same MIR continuation with the selected result. |
 | [Loop control](src/Loop.antt) | 2 to enter, 3 to repeat, 1 to break | Unfold the MIR loop once. On normal completion, crossing `else`, branching to depth 0 and reopening the loop match the silent scheduling step of `iterate`. In the other arm, `br 2` crosses the Wasm conditional, loop and block for a MIR `exit 1`. |
@@ -49,9 +49,15 @@ The following rules apply to any matching instruction sequence and MIR fragment.
 
 [CountCall.antt](src/CountCall.antt) starts at the caller's `call` instruction. For every `u32` input `n`, the model returns to the caller in `34 * n + 29` steps. The fixed cost covers 14 steps through initialization, 2 to open the block and loop, 6 for the last test and break, and 7 for the epilogue. A matching MIR `Move` resumes the caller with the same value. The Wasm caller recovers its operand stack with that value on top, and the original globals and memory are restored. The theorem requires one awake MIR thread and at least 16 bytes of guest stack at the call.
 
-The [machine test](../../../../tests/wasm/machine.py) compiles the program with ordinary codegen. WABT supplies function signatures, names, globals, memory size, entry index and disassembly. AnTT checks the complete code section against the file and applies the call theorem at the actual function index. Separately, bounded evaluation of the command and WasmEdge interpreter, JIT and AOT executions must agree for inputs 0, 2 and 7 and for the stack guard trap. Changing the comparison threshold, multiplier, decrement or initial accumulator preserves the sample exit for `count(2)` but breaks the proof.
+### From packed MIR to the call theorem
 
-The test reifies a four-function MIR table for `count` and its helpers independently of the compiler's MIR. AnTT discharges all four lookups in this table. Checking the compiler's actual MIR, simulating the enclosing `main` and `_start`, and linking the whole file remain open. This test cannot issue a program certificate.
+The [machine test](../../../../tests/wasm/machine.py) passes `--project-mir count` to an ordinary build. The [compiler](../../../cli/wasm/src/projection.rt) walks direct calls from that root in the same MIR units it passes to codegen. It prints one JSON array per function with its 64-bit item ID and the bytes of `encoding::to_payload` for its `PackedFunction`. The option adds no export. The test compares the resulting module byte for byte with a second build without the option.
+
+[Packed.antt](src/Packed.antt) decodes these bytes into the function table used by the MIR machine. The test proposes the three helper IDs in discovery order. AnTT checks every lookup, including the IDs embedded in the calls, the entry, type terms, parameters, result, all local types and the complete nested bodies. The injective layout for `count` maps MIR local 0 to Wasm local 0, return local 1 to slot 7 and locals 2 through 7 to slots 1 through 6. The unused scratch locals remain uninitialized. Wasm slot 8 holds the saved stack pointer.
+
+WABT supplies function signatures, names, globals, memory size, entry index and disassembly. AnTT checks the complete code section against the file and applies the call theorem at the actual Wasm function index. Bounded execution of the command and WasmEdge interpreter, JIT and AOT runs must agree for inputs 0, 2 and 7 and for the stack guard trap. Changing the comparison threshold, multiplier, decrement or initial accumulator preserves the sample exit for `count(2)`. Pairing either changed artifact with the original on the other side must break the proof. The test also changes a call target, an unused local type, a helper type term and an operator in the packed MIR alone.
+
+This diagnostic limits the projection to 32 functions with at most 4096 payload bytes each. The decoder accepts a scalar subset with direct calls, `Entry::Start`, no generic parameters and at most 16 nested body levels including the outermost body. Unsupported tags, malformed lengths and trailing bytes fail the lookup. We trust the selection and extraction of the packed items, the correspondence of this decoder to the compiler's [MIR format](../../../mir/src/packed.rt), and the WABT metadata. The test does not issue a program certificate. Simulating the enclosing `main` and `_start`, and linking the whole file remain open.
 
 ## Check Hello World
 
@@ -139,7 +145,7 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] Relate scalar assignments and unsigned comparisons to stack and local operations. Compose a guard with two direct arithmetic call sites through their join.
 - [x] Relate block and loop entry, a normal back-edge and a break through a conditional to the MIR loop continuation.
 - [x] Prove the [counted loop invariant](#counted-loops-and-a-complete-function-call) across both guards, the selected call, the decrement and the next visit. Connect initialization and the final return to a simulation of the complete `count` call.
-- [ ] Check the actual MIR against the reified bodies, local layout and function table used by the instruction rules.
+- [x] [Decode the compiler's packed MIR](#from-packed-mir-to-the-call-theorem) for `count` and its three callees. Check the bodies, local layout and function table used by the instruction rules.
 - [ ] Compose the `count` call with the caller, entry and exit paths and prove the observed command result.
 - [ ] Relate MIR allocations, provenance and 64-bit pointers to Wasm32 linear memory. Prove the loader and link the general function list to the full binary.
 - [ ] Define how traps, resource refusals, divergence and scheduling relate to MIR. Restrict claims to supported programs until the serial scheduler can justify the required progress properties.

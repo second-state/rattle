@@ -9,7 +9,8 @@ from RattleDenotation.Denotation use
 from RattleDenotation.Expressions use Locals
 from RattleLanguage.Operators use binary_mode, binary_value
 from RattleLanguage.Syntax use
-    BinaryOp, Function, Ty, assign, binary, copy, local_types, return, skip, u32, wrapping, ◌⨾◌
+    BinaryOp, Function, Ty, assign, binary, copy, local_types, non_null, raw_pointer, return, skip,
+    type_term, u32, unit, usize, wrapping, ◌⨾◌
 from RattleLanguage.Value use Value
 from RattleTrees.Proofs.Tree use pure-bind
 from RattleTrees.Tree use pure, ◌>>=◌
@@ -21,16 +22,20 @@ from RattleWasm.Scalar use Implements, helper, value
 from native.Bool use leb
 from native.List use get_elem?, length
 from std.Bool use true
-from std.List use List, [], ◌∷◌
+from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use some
 from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
+-- The frontend appends these variables even when the body never reads them.
+abbrev pub scratch : List Ty
+scratch = [ non_null, non_null, usize, Ty.int u32, unit, raw_pointer, non_null, non_null ]
+
 abbrev pub function : BinaryOp → Ty → Function
 function op ty = record {
-  generics = record { parameter_count = 0; terms = [] };
+  generics = record { parameter_count = 0; terms = [ type_term (Ty.int u32) ] };
   parameters = [ Ty.int u32, Ty.int u32 ];
   result = ty;
-  variables = [ ty ];
+  variables = [ ty ] ++ scratch;
   body = assign 2 (binary op (Ty.int u32) (copy 0) (copy 1)) ⨾ return (copy 2) ⨾ skip;
 }
 

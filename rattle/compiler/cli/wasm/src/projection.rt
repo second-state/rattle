@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Supply the same packed MIR that ordinary codegen sees. AnTT decodes the
+//! payloads and checks the actual call targets, signatures and bodies.
+
+use base::ItemId;
+use codegen::Unit;
+use mir::{AllStatements, FunctionRef, Statement};
+
+/// Root first, then direct callees in order of discovery. Bound the work
+/// for this diagnostic even for recursive or unexpectedly large programs.
+pub fn functions(units: &[Unit], root: ItemId) -> Result<Vec<(u64, Vec<u8>)>, String> {
+    let mut ids = vec![root];
+    let mut result = Vec::new();
+    while result.len() < ids.len() {
+        let id = ids[result.len()];
+        let mut found = None;
+        for unit in units {
+            for it in unit.functions() {
+                if it.id() == id {
+                    if found.is_some() {
+                        return Err(String::from("error: duplicate MIR function in projection"));
+                    }
+                    found = Some(it.item());
+                }
+            }
+        }
+        let packed = found.ok_or_else(|| String::from("error: missing MIR function in projection"))?;
+        let bytes = encoding::to_payload(packed);
+        if bytes.len() > 4096 {
+            return Err(String::from("error: MIR function too large for projection"));
+        }
+        for statement in AllStatements::new(packed.get().body) {
+            if let Statement::Call(_, target, _) = statement {
+                let FunctionRef::Function(next, args) = target else {
+                    return Err(String::from("error: expected direct calls in MIR projection"));
+                };
+                if args.len() != 0 {
+                    return Err(String::from("error: unexpected generic arguments in MIR projection"));
+                }
+                if !ids.contains(&next) {
+                    if ids.len() >= 32 {
+                        return Err(String::from("error: too many MIR functions in projection"));
+                    }
+                    ids.push(next);
+                }
+            }
+        }
+        result.push((id.to_bits(), bytes));
+    }
+    Ok(result)
+}

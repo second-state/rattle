@@ -11,8 +11,8 @@ from RattleDenotation.Expressions use Locals, update
 from RattleDenotation.Operations use Invocation, call, for_frame, reserve
 from RattleDenotation.Program use Program, enter
 from RattleLanguage.Syntax use
-    Body, Function, Statement, Ty, add as plus, assign, binary, block, constant, copy, exit, loop,
-    mul as times, ne, operand, return, skip, sub as minus, type_overflow, u32, wrapping, ◌⨾◌
+    Body, Function, Statement, Ty, assign, binary, block, constant, copy, exit, loop, ne, operand,
+    return, skip, type_overflow, u32, ◌⨾◌
 from RattleLanguage.Types use scalar
 from RattleMachine.Machine use is_asleep, moves, running
 from RattleMachine.Thread use Caller, Computation, ThreadStep, at_node, calls, reserves, returns
@@ -22,11 +22,11 @@ from RattleTrees.Proofs.Tree use pure-bind, root-node
 from RattleTrees.Tree use node, root, ◌>>=◌
 from RattleWasm.Call use calling, resumed
 from RattleWasm.CallSite use context, thread
-from RattleWasm.Count use CodeSites, Helpers, Holds, Names, inside, outer, rule, types
+from RattleWasm.Count use
+    CodeSites, Helpers, Holds, Names, inside, layout, outer, rule, types, variables
 from RattleWasm.Countdown use chain, countdown, visits
-from RattleWasm.Leaf use function as helper
 from RattleWasm.Locals use
-    Agrees, assign_local, continues, direct, is_word, literal, load, local, other, word
+    Agrees, assign_local, continues, is_word, literal, load, local, other, word
 from RattleWasm.Machine use Frame, Image, Stack, Store, active, frame, run, sub32
 from RattleWasm.Memory use Memory
 from RattleWasm.Module use
@@ -46,14 +46,14 @@ abbrev unsigned : Ty
 unsigned = Ty.int u32
 
 abbrev tail : Body
-tail = assign 7 (operand (copy 1)) ⨾ return (copy 7) ⨾ skip
+tail = assign 1 (operand (copy 2)) ⨾ return (copy 1) ⨾ skip
 
 abbrev loop_body : Names → Body
 loop_body ids =
     block (
       loop (
-        assign 2 (binary ne unsigned (copy 0) (constant unsigned 0))
-        ⨾ Statement.cond (copy 2) (inside ids) (exit 1 ⨾ skip)
+        assign 3 (binary ne unsigned (copy 0) (constant unsigned 0))
+        ⨾ Statement.cond (copy 3) (inside ids) (exit 1 ⨾ skip)
         ⨾ skip)
       ⨾ skip)
     ⨾ tail
@@ -63,8 +63,8 @@ function ids = record {
   generics = record { parameter_count = 0; terms = [] };
   parameters = [ unsigned ];
   result = unsigned;
-  variables = [ unsigned, Ty.bool, Ty.bool, unsigned, unsigned, unsigned, unsigned ];
-  body = assign 1 (operand (constant unsigned 1)) ⨾ loop_body ids;
+  variables = variables;
+  body = assign 2 (operand (constant unsigned 1)) ⨾ loop_body ids;
 }
 
 abbrev pub invocation : ℕ → ℕ → Invocation
@@ -74,15 +74,16 @@ abbrev finish : Context → Flow → Computation
 finish c flow = or_fault (returned_value c unsigned flow)
 
 abbrev initial : ℕ → Locals
-initial n = update (get_elem? [ value n ]) 1 (value 1)
+initial n = update (get_elem? [ value n ]) 2 (value 1)
 
 abbrev slots : ℕ → ℕ → Stack
 slots n base = [ n, 1, 0, 0, 0, 0, 0, 0, base ]
 
-initial_agreement : (n base : ℕ) → Agrees direct (initial n) (slots n base)
+initial_agreement : (n base : ℕ) → Agrees layout (initial n) (slots n base)
 initial_agreement n base zero _ found = found
-initial_agreement n base (suc zero) _ found = found
-initial_agreement n base (suc (suc i)) _ found = absurd (grind only found)
+initial_agreement n base (suc zero) _ found = absurd (grind only found)
+initial_agreement n base (suc (suc zero)) _ found = found
+initial_agreement n base (suc (suc (suc i))) _ found = absurd (grind only found)
 
 initial_invariant : (n base : ℕ) → n < 4294967296 → Holds base n (initial n) (slots n base)
 initial_invariant n base small = record {
@@ -115,12 +116,12 @@ enters p ids id n lookup small =
         (or_fault (check_result ctx f (scalar unsigned)) >>= λ _. run_function ctx f args)
         (aborting type_overflow) in
     let init = literal c m [] 1 omega in
-    let assigned = ap (λ tree. tree >>= finish_with c types m 1) (load init).computes in
+    let assigned = ap (λ tree. tree >>= finish_with c types m 2) (load init).computes in
     let ok : run_function c f args ≡ computation p ids n = rw types_ok (
       pure-bind m (λ locals. run_body c types f.body locals >>= finish c)
       ∙ ap (λ tree. tree >>= finish c)
           (ap (λ t. t >>= and_then (run_body c types (loop_body ids)))
-              (assigned ∙ pure-bind (value 1) (finish_with c types m 1))
+              (assigned ∙ pure-bind (value 1) (finish_with c types m 2))
             ∙ pure-bind (normally (initial n)) (and_then (run_body c types (loop_body ids))))) in
     rw lookup (
       ap (λ t. node (op (inl (reserve for_frame)) λ _. t))
@@ -154,11 +155,11 @@ end_call p base m ws h w awake k ks =
     let c = context p [] in
     let v = value h.total in
     let typed = is_word c h.total h.fits in
-    let input = local direct c m ws 1 h.total h.agrees h.accumulator h.fits in
-    let store = assign_local direct types 7 unsigned (load input) h.agrees refl typed h.room in
+    let input = local layout c m ws 2 h.total h.agrees h.accumulator h.fits in
+    let store = assign_local layout types 1 unsigned (load input) h.agrees refl typed h.room in
     let same =
       ap (λ tree. tree >>= finish c)
-        (continues store (return (copy 7) ⨾ skip)
+        (continues store (return (copy 1) ⨾ skip)
           ∙ pure-bind (returning v) (and_then (run_body c types skip)))
       ∙ pure-bind (returning v) (finish c)
       ∙ (rw typed refl) in
@@ -217,7 +218,7 @@ release : (image : Image) (top bottom : ℕ)
         (active (store (sub32 top 16) bottom globals memory) (frame epilogue ws true) (f ∷ back))
       ≡ active (store top bottom globals memory) (record f { stack = h.total ∷ f.stack }) back
 release image top bottom room fits globals memory f back m ws h =
-    let result = h.agrees 1 h.total (ap word h.accumulator) in
+    let result = h.agrees 2 h.total (ap word h.accumulator) in
     let exists = get_elem?-eq-get_or ws 0 h.room in
     let saved = other ws 7 8 h.total (λ e. absurd (omega only e)) ∙ h.frame in
     let restore : (sub32 top 16 + 16) % 4294967296 ≡ top = omega in
@@ -281,26 +282,3 @@ refine image sites code end p helpers id lookup n small w awake k ks top bottom 
         chain image 14 ((2 + visits 26 n) + 7) start entry (
           chain image (2 + visits 26 n) 7 (active s here (f ∷ back))
             (middle.4 ∙ ap (λ code. active s (frame code middle.1 true) (f ∷ back)) end) exit)))
-
--- A reified four-function table for the integration test. The names on
--- this side are independent of Wasm indices and the compiler's name section.
-abbrev names : Names
-names = record { plus = 1; times = 2; minus = 3 }
-
-abbrev pub example : Program → Program
-example p = record p {
-  functions = get_elem? [ function names, helper (plus wrapping) unsigned,
-      helper (times wrapping) unsigned, helper (minus wrapping) unsigned ];
-}
-
-pub linked : (image : Image) (index : ℕ)
-    → Refines image index
-    → (p : Program) → Call image index (example p) 0
-linked image index proof p =
-    let helpers : Helpers (example p) = record {
-      names = names;
-      addition = refl;
-      multiplication = refl;
-      subtraction = refl;
-    } in
-    proof (example p) helpers 0 refl

@@ -1,0 +1,173 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Read the scalar fragment of encoding::to_payload(PackedFunction).
+-- The tags follow compiler/mir/src/{ty,rvalue,operator,body,item}.rt.
+-- Any unsupported tag, truncated field or leftover byte fails the lookup.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
+from RattleDenotation.Program use Program
+from RattleLanguage.Syntax use
+    BinaryOp, Body, Function, Operand, Rvalue, Statement, Term, Ty, add, assign, binary, block,
+    call, constant, copy, eq, exit, function, loop, lt, mul, ne, operand, return, skip, sub,
+    type_term, u32, u8, wrapping, ◌⨾◌
+from RattleWasm.Module use Bytes
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+abbrev Read : Type 0 → Type 0
+Read A = Bytes → Option (A × Bytes)
+
+infixl 10 ◌>>=◌
+abbrev ◌>>=◌ : {A B : Type 0} → Read A → (A → Read B) → Read B
+(p >>= k) input = elim (p input) [ some pair ↦ k pair.0 pair.1 | none ↦ none ]
+
+abbrev pure : {A : Type 0} → A → Read A
+pure a input = some (a, input)
+
+abbrev fail : {A : Type 0} → Read A
+fail _ = none
+
+abbrev byte : Read ℕ
+byte [] = none
+byte (n ∷ rest) = cond (ltb n 256) (some (n, rest)) none
+
+abbrev little : ℕ → Read ℕ
+little zero = pure 0
+little (suc n) = do low ← byte; high ← little n; pure (low + 256 * high)
+
+-- A long u32 starts with the escape byte 255.
+abbrev number : Read ℕ
+number = do n ← byte; cond (eqb n 255) (little 4) (pure n)
+
+abbrev expect : ℕ → Read ℕ
+expect n = do b ← byte; cond (eqb b n) (pure b) fail
+
+abbrev sized : {A : Type 0} → Read A → Read A
+sized p = do
+  size ← little 4
+  λ input. elim (p input) [
+    | none ↦ none
+    | some pair ↦ cond (eqb (length input) (size + length pair.1)) (some pair) none
+  ]
+
+abbrev many : {A : Type 0} → Read A → ℕ → Read (List A)
+many p zero = pure []
+many p (suc n) = do first ← p; rest ← many p n; pure (first ∷ rest)
+
+-- An empty list is one zero byte. A nonempty one carries both its
+-- element count plus one and its byte length (RawList.write).
+abbrev items : {A : Type 0} → Read A → Read (List A)
+items p = do count ← number; elim count [ zero ↦ pure [] | suc n ↦ sized (many p n) ]
+
+abbrev select : {A : Type 0} → ℕ → List (ℕ × Read A) → Read A
+select _ [] = fail
+select n (pair ∷ rest) = cond (eqb n pair.0) pair.1 (select n rest)
+
+abbrev tagged : {A : Type 0} → List (ℕ × Read A) → Read A
+tagged cases = byte >>= λ n. select n cases
+
+abbrev ty : Read Ty
+ty = tagged [
+  (0, pure Ty.unit),
+  (1, pure Ty.bool),
+  (2, pure Ty.usize),
+  (4, pure Ty.raw_pointer),
+  (5, pure Ty.non_null),
+  (6, tagged [ (0, pure (Ty.int u8)), (2, pure (Ty.int u32)) ]),
+]
+
+abbrev term : Read Term
+term = do _ ← expect 0; t ← ty; pure (type_term t)
+
+abbrev literal : Read Operand
+literal = do t ← ty; n ← little 8; pure (constant t n)
+
+abbrev arg : Read Operand
+arg = tagged [ (0, number >>= λ i. pure (copy i)), (1, literal) ]
+
+abbrev wraps : BinaryOp → Read BinaryOp
+wraps op = expect 1 >>= λ _. pure op
+
+abbrev operator : Read BinaryOp
+operator = tagged [
+  (0, wraps (add wrapping)),
+  (1, wraps (sub wrapping)),
+  (2, wraps (mul wrapping)),
+  (21, pure eq),
+  (22, pure ne),
+  (23, pure lt),
+]
+
+abbrev expression : Read Rvalue
+expression = do op ← operator; t ← ty; a ← arg; b ← arg; pure (binary op t a b)
+
+abbrev assignment : Read Statement
+assignment = do
+  i ← number
+  r ← tagged [ (0, arg >>= λ a. pure (operand a)), (2, expression) ]
+  pure (assign i r)
+
+abbrev direct : Read Statement
+direct = do
+  i ← number
+  _ ← expect 0
+  id ← little 8
+  _ ← expect 0
+  args ← items arg
+  pure (call i (function id []) args)
+
+abbrev branch : Read Body → Read Statement
+branch nested = do test ← arg; left ← nested; right ← nested; pure (Statement.cond test left right)
+
+abbrev statement : Read Body → Read Statement
+statement nested = tagged [
+  (0, assignment),
+  (4, direct),
+  (8, branch nested),
+  (10, nested >>= λ b. pure (block b)),
+  (11, nested >>= λ b. pure (loop b)),
+  (12, number >>= λ d. pure (exit d)),
+  (13, arg >>= λ a. pure (return a)),
+]
+
+abbrev sequence : List Statement → Body
+sequence [] = skip
+sequence (s ∷ rest) = s ⨾ sequence rest
+
+abbrev body : ℕ → Read Body
+body zero = fail
+body (suc depth) = items (statement (body depth)) >>= λ statements. pure (sequence statements)
+
+-- Only Entry::Start and functions without generic parameters. Their
+-- lists of internal type terms can still be nonempty.
+abbrev item : Read Function
+item = do
+  _ ← expect 0
+  terms ← items term
+  parameters ← items ty
+  result ← ty
+  variables ← items ty
+  _ ← expect 0
+  code ← body 16
+  pure (record {
+    generics = record { parameter_count = 0; terms = terms };
+    parameters = parameters;
+    result = result;
+    variables = variables;
+    body = code;
+  })
+
+abbrev pub decode : Bytes → Option Function
+decode bytes = elim (sized item bytes) [ some (f, []) ↦ some f | _ ↦ none ]
+
+abbrev pub Table : Type 0
+Table = List (ℕ × Bytes)
+
+abbrev pub lookup : Table → ℕ → Option Function
+lookup [] _ = none
+lookup (pair ∷ rest) id = cond (eqb id pair.0) (decode pair.1) (lookup rest id)
+
+abbrev pub projected : Table → Program → Program
+projected entries p = record p { functions = lookup entries }

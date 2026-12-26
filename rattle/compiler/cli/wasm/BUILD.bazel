@@ -14,6 +14,8 @@ rattle_binary(
         "//compiler/backend/wasm",
         "//compiler/base",
         "//compiler/cli",
+        "//compiler/encoding",
+        "//compiler/mir",
         "//compiler/pool",
         "//library/std",
     ],

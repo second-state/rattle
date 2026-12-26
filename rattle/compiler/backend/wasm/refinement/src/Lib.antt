@@ -5,6 +5,7 @@
 -- normal return as success.
 
 pub mod Module
+pub mod Packed
 pub mod Memory
 pub mod Machine
 pub mod Scalar
