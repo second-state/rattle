@@ -1,13 +1,14 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- Small steps of an instantiated i32 module. Arguments are in source
+-- Small steps of an instantiated i32/i64 module. Arguments are in source
 -- order in locals. Operand and control stacks have the top at the head.
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌
-from RattleWasm.Memory use Memory, byte, fits, put, put_word, word
+from Prim.Native.Nat use bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from RattleWasm.Memory use Memory, byte, fits, put, put_word, put_word64, word, word64
 from RattleWasm.Module use
-    Instruction, add, block, br, br_if, call, const, discard, end_block, eq, eqz, global_get,
+    Instruction, add, add64, block, br, br_if, call, const, const64, discard, end_block, eq, eqz, global_get,
     global_set, if_then, load32_with, load8, local_get, local_set, local_tee, loop, lt_u, mul, ne,
-    nop, otherwise, return, store32_with, store8, sub, unreachable
+    nop, or64, otherwise, return, shl64, store32_with, store64_with, store8, sub, unreachable,
+    extend_i32_u, wrap_i64, load64_with, defined_locals, local_count
 pub from RattleWasm.Module use Code, Function, Image, defined, exit_host
 from native.Bool use eqb, leb, ltb
 from native.List use drop, get_elem?, length, set, take
@@ -123,6 +124,11 @@ invoke store f callers (some (defined params zeros result code)) =
     let outer = record f { stack = drop params f.stack } in
     cond (leb params (length f.stack)) (active store (frame code locals result) (outer ∷ callers))
       invalid
+invoke store f callers (some (defined_locals params groups result code)) =
+    let locals = reverse (take params f.stack) ++ zeroes (local_count groups) in
+    let outer = record f { stack = drop params f.stack } in
+    cond (leb params (length f.stack)) (active store (frame code locals result) (outer ∷ callers))
+      invalid
 invoke store f _ (some exit_host) = elim f.stack [ [] ↦ invalid | x ∷ _ ↦ stopped store (exited x) ]
 invoke _ _ _ none = invalid
 
@@ -150,6 +156,7 @@ mod _ (image : Image) (store : Store) (f : Frame) (callers : List Frame) where
   dispatch unreachable _ = stopped store trapped
   dispatch nop xs = push xs
   dispatch (const n) xs = cond (ltb n 4294967296) (push (n ∷ xs)) invalid
+  dispatch (const64 n) xs = cond (ltb n 18446744073709551616) (push (n ∷ xs)) invalid
   dispatch discard (_ ∷ xs) = push xs
   dispatch (local_get i) xs = lookup f.locals i λ x. push (x ∷ xs)
   dispatch (local_set i) (x ∷ xs) =
@@ -163,14 +170,22 @@ mod _ (image : Image) (store : Store) (f : Frame) (callers : List Frame) where
   dispatch add (b ∷ a ∷ xs) = push (((a + b) % 4294967296) ∷ xs)
   dispatch sub (b ∷ a ∷ xs) = push (sub32 a b ∷ xs)
   dispatch mul (b ∷ a ∷ xs) = push (((a * b) % 4294967296) ∷ xs)
+  dispatch add64 (b ∷ a ∷ xs) = push (((a + b) % 18446744073709551616) ∷ xs)
+  dispatch shl64 (b ∷ a ∷ xs) =
+      push (((a * (2 ^ (b % 64))) % 18446744073709551616) ∷ xs)
+  dispatch or64 (b ∷ a ∷ xs) = push (bit_or a b ∷ xs)
+  dispatch extend_i32_u (a ∷ xs) = push ((a % 4294967296) ∷ xs)
+  dispatch wrap_i64 (a ∷ xs) = push ((a % 4294967296) ∷ xs)
   dispatch lt_u (b ∷ a ∷ xs) = push (cond (ltb a b) 1 0 ∷ xs)
   dispatch ne (b ∷ a ∷ xs) = push (cond (eqb a b) 0 1 ∷ xs)
   dispatch eq (b ∷ a ∷ xs) = push (cond (eqb a b) 1 0 ∷ xs)
   dispatch eqz (a ∷ xs) = push (cond (eqb a 0) 1 0 ∷ xs)
   dispatch (load8 offset) (a ∷ xs) = read 1 byte (a + offset) xs
   dispatch (load32_with _ offset) (a ∷ xs) = read 4 word (a + offset) xs
+  dispatch (load64_with _ offset) (a ∷ xs) = read 8 word64 (a + offset) xs
   dispatch (store8 offset) (x ∷ a ∷ xs) = write 1 put (a + offset) x xs
   dispatch (store32_with _ offset) (x ∷ a ∷ xs) = write 4 put_word (a + offset) x xs
+  dispatch (store64_with _ offset) (x ∷ a ∷ xs) = write 8 put_word64 (a + offset) x xs
   dispatch block _ = open_label store f callers f.code (seek false 0 f.code)
   dispatch loop _ = open_label store f callers f.code (after (loop ∷ f.code))
   dispatch if_then (x ∷ xs) =
@@ -198,6 +213,8 @@ next image store f callers (op ∷ rest) =
 abbrev pub launch : Image → Store → ℕ → State
 launch image store index = elim (get_elem? image index) [
   | some (defined zero n false body) ↦ active store (frame body (zeroes n) false) []
+  | some (defined_locals zero groups false body) ↦
+      active store (frame body (zeroes (local_count groups)) false) []
   | _ ↦ invalid
 ]
 

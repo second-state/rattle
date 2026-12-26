@@ -208,10 +208,10 @@ dynamic_payload = [
     13, 0, 0
 ]
 
-abbrev dynamic_array : Ty
+abbrev pub dynamic_array : Ty
 dynamic_array = Ty.generic 2
 
-abbrev dynamic_function : Function
+abbrev pub dynamic_function : Function
 dynamic_function = record {
   generics = record {
     parameter_count = 0;

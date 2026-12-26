@@ -16,7 +16,7 @@ from RattleWasm.Locals use
     local
 from RattleWasm.Machine use
     Frame, Image, Stack, Store, active, after, alternative, run, run_after, seek, step
-from RattleWasm.Module use Code, Instruction, const, defined, if_then, local_get, local_tee
+from RattleWasm.Module use Code, Instruction, const, defined, defined_locals, if_then, local_get, local_tee
 from RattleWasm.Scalar use value
 from native.Bool use eqb
 from native.List use drop, get_elem?, length, set
@@ -116,7 +116,11 @@ compare layout types i {a = a} {b} first second rule agree at bound =
 -- A concrete site in an instantiated image. Instruction offsets count from
 -- the beginning of a function body, after parameter and local declarations.
 abbrev pub at : Image → ℕ → ℕ → Code
-at image id pc = elim (get_elem? image id) [ some (defined _ _ _ code) ↦ drop pc code | _ ↦ [] ]
+at image id pc = elim (get_elem? image id) [
+  | some (defined _ _ _ code) ↦ drop pc code
+  | some (defined_locals _ _ _ code) ↦ drop pc code
+  | _ ↦ []
+]
 
 -- A local compared to an immediate. Once the site and delimiters have
 -- been identified, the same result holds on every visit to the guard.

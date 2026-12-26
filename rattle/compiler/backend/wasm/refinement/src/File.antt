@@ -5,7 +5,7 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
 from RattleLanguage.Options use ◌>>=◌
 from RattleWasm.Command use Refines
-from RattleWasm.Module use Bytes, Function, Image, defined, envelope, exit_host, names, sized
+from RattleWasm.Module use Bytes, Function, Image, defined, defined_locals, envelope, exit_host, names, sized
 from RattleWasm.Packed use Table
 from std.Bool use false, true
 from std.List use List, [], ◌∷◌
@@ -19,6 +19,7 @@ signatures =
 
 abbrev index : Function → Option ℕ
 index (defined zero _ true _) = some 0
+index (defined_locals zero _ true _) = some 0
 index (defined (suc zero) _ false _) = some 1
 index (defined (suc zero) _ true _) = some 2
 index (defined (suc (suc zero)) _ true _) = some 3

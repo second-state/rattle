@@ -8,7 +8,7 @@ The general path targets the output of [ordinary codegen](../src/lib.rt). Both t
 
 ### P0.1 · Machine
 
-[Module.antt](src/Module.antt) defines i32 instructions and encodes the code section from a function list. [Machine.antt](src/Machine.antt) runs that same list. A frame carries the remaining code, locals, operands and labels. A direct call saves the caller's continuation and stack tail, reverses the popped arguments into parameter order and zeroes the extra locals. A label saves the enclosing operands. Branching to a loop re-enters its opener, while branching to a block continues after its matching end.
+[Module.antt](src/Module.antt) defines the i32 instruction set plus the minimal i64 subset emitted for computed addresses, and encodes the code section from a function list. Local declarations preserve their i32/i64 runs, and the machine allocates the same number of typed locals on a call. [Machine.antt](src/Machine.antt) runs that same list. A frame carries the remaining code, locals, operands and labels. A direct call saves the caller's continuation and stack tail, reverses the popped arguments into parameter order and zeroes the extra locals. A label saves the enclosing operands. Branching to a loop re-enters its opener, while branching to a block continues after its matching end.
 
 [Memory.antt](src/Memory.antt) models a single unshared memory32. An effective address includes the offset before the bounds check. A failing store traps without changing a byte. The model proves a bound on accepted addresses and the little-endian word round trip. [Checks.antt](src/Checks.antt) exercises nested control, malformed accesses, unaligned stores, arithmetic at the page boundary and fuel exhaustion.
 
@@ -16,9 +16,9 @@ The general path targets the output of [ordinary codegen](../src/lib.rt). Both t
 
 For any positive access size, `store_matches` proves that MIR's `perform_memory` succeeds and preserves the state image given a matching Wasm `StoreEffect`. That effect specifies the new bytes, the unchanged bytes outside the interval and the unchanged page count. Disjointness protects neighboring live blocks. MIR's `stays_disjoint` proves the updated memory still has that property. `pointer_after_store` recovers the pointer for a subsequent access.
 
-`PointerOffset.antt` now covers the computed-address bridge. `offset_pointer_image` shifts a represented pointer to any in-block subrange while preserving its block ID, provenance, liveness and byte relation. `effective_address` and `offset_effective_address` show that a positive access which fits memory32 cannot wrap when the compiler lowers the exact MIR address through `i32.wrap_i64`. `ByteAccess.antt` exposes the same bridge through `computed_write` and `computed_read`, which reuse the ordinary transition rules after deriving the shifted image and exact effective address. `Checks.antt` pairs those bridges with a projected plain-Rattle array function whose packed MIR contains an independently computed index and dynamic `Element` places. Raw-pointer and general address expressions still need their own execution rules.
+`PointerOffset.antt` now covers the computed-address bridge. `offset_pointer_image` shifts a represented pointer to any in-block subrange while preserving its block ID, provenance, liveness and byte relation. `effective_address` and `offset_effective_address` show that a positive access which fits memory32 cannot wrap when the compiler lowers the exact MIR address through `i32.wrap_i64`. `ByteAccess.antt` exposes the same bridge through `computed_write` and `computed_read`, which reuse the ordinary transition rules after deriving the shifted image and exact effective address. `Wide.antt` adds machine execution for `i64.extend_i32_u`, `i64.const`, `i64.add`, `i64.shl`, `i64.or`, `i32.wrap_i64` and eight-byte loads and stores. It evaluates the complete computed-array body, including frame allocation, initialization, dynamic store and dynamic load, to the returned byte. `Checks.antt` pairs those bridges with a projected plain-Rattle array function whose packed MIR contains an independently computed index and dynamic `Element` places. Raw-pointer and general address expressions still need their own execution rules.
 
-`tests/wasm/machine.py` compiles a small plain-Rattle array program with `next = at + 1`, projects its packed MIR, checks the strict `usize` addition and two `i32.wrap_i64` conversions around the byte store and load, and runs it in interpreter, JIT and AOT modes. The payload is checked against the AnTT decoder fixture, so the projection and Wasm lowering are tied to the same source.
+`tests/wasm/machine.py` compiles a small plain-Rattle array program with `next = at + 1`, projects its packed MIR, checks the strict `usize` addition and two `i32.wrap_i64` conversions around the byte store and load, and runs it in interpreter, JIT and AOT modes. The payload is checked against the AnTT decoder fixture, so the projection and Wasm lowering are tied to the same source. `Wide.antt` now executes the corresponding body in the Wasm machine model, including its i64 address calculation and eight-byte zero initialization. The same module image can run through `_start`, `finish` and `proc_exit`, and the typed local declaration vector is checked independently.
 
 For a pointer spanning a whole live stack block, `free_matches` proves that MIR releases it and preserves the state image with unchanged Wasm memory. MIR keeps the dead block at its original index. Given a pointer into any other block, `pointer_after_free` preserves its provenance, bounds and byte relation across this release.
 
@@ -193,7 +193,7 @@ The [integration test](../../../../tests/wasm/machine.py) checks concrete execut
 | 4 | 32 | 38 | Trap before reaching the leaf |
 | 4 | 65,536 | 148 | Normal return after an intermediate miss |
 
-This command family uses nullary functions with one direct child per caller and a fixed frame layout. Branching call trees, recursive calls, computed addresses and pointer narrowing remain open.
+This command family uses nullary functions with one direct child per caller and a fixed frame layout. Branching call trees and recursive calls remain open. The computed-address fixture now has a machine execution proof, while its general MIR simulation and pointer narrowing rules remain open.
 
 ### Checking a complete scalar command
 
@@ -321,6 +321,7 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [ ] Compose multiple allocations per caller with branching call trees and recursive calls.
 - [x] Relate the dynamic array place in the projected fixture to Wasm effective addresses and prove when its in-block offset preserves the access. General computed places, raw pointers and arbitrary address expressions remain open.
 - [x] Exercise one independently computed `usize` index operand in the projected fixture.
+- [x] Execute the computed-array body in the Wasm machine model, including the minimal i64 address instruction subset.
 - [ ] Allow independently computed operands, branching between calls and computed exit bytes.
 - [ ] Connect heap allocation and data segments to ordinary compiled commands.
 - [ ] Link the general function list to the full binary.

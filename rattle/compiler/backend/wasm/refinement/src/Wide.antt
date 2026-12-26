@@ -1,0 +1,216 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Closed execution checks for the i64 subset used by computed addresses.
+-- Values share the natural-number representation of the i32 machine, while
+-- each instruction explicitly applies its Wasm width reduction.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌
+from RattleWasm.Machine use State, Store, active, exited, frame, launch, run, returned, stopped, step, zeroes
+from RattleWasm.Machine use Frame, Image, Stack
+from RattleWasm.Memory use Memory, empty, fits, put, put_word64, word64
+from RattleWasm.Module use
+    Code, Image, LocalType, add, add64, align1, const, const64, defined,
+    defined_locals, end_block, encode, exit_host, extend_i32_u, finish_body, global_get,
+    global_set, if_then, load8, load64, load64_with, local_get, local_set, local_tee, lt_u,
+    i32_local, i64_local, local_count, or64, return, shl64, start, store64, store64_with, store8, sub, typed_locals,
+    unreachable, wrap_i64, WordAlignment
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+abbrev store : Store
+store = record { globals = []; memory = empty 1 }
+
+abbrev eval : Code → State
+eval body = run [] 32 (active store (frame body [] true) [])
+
+wide_arithmetic :
+    eval [ const64 1, const64 1, add64, const64 3, shl64, const64 5, or64, wrap_i64 ]
+    ≡ stopped store (returned [ 21 ])
+wide_arithmetic = refl
+
+wide_extension :
+    eval [ const 4294967295, extend_i32_u, wrap_i64 ]
+    ≡ stopped store (returned [ 4294967295 ])
+wide_extension = refl
+
+abbrev updated : Store
+updated = record store { memory = put_word64 store.memory 2 42 }
+
+wide_memory :
+    eval [ const 2, const64 42, store64 0, const 2, load64 0, wrap_i64 ]
+    ≡ stopped updated (returned [ 42 ])
+wide_memory = refl
+
+wide_encoding :
+    encode [ const64 1, extend_i32_u, add64, shl64, or64, wrap_i64, load64 0, store64 0 ]
+    ≡ [ 66, 1, 173, 124, 134, 132, 167, 41, 3, 0, 55, 3, 0, 11 ]
+wide_encoding = refl
+
+wide_signed_encoding :
+    encode [ const64 9223372036854775808, const64 18446744073709551615 ]
+    ≡ [ 66, 128, 128, 128, 128, 128, 128, 128, 128, 127, 66, 127, 11 ]
+wide_signed_encoding = refl
+
+-- Reusable six-instruction bridge used by a computed Element place.  The
+-- source base is i32, the index is accumulated in i64 and the final address
+-- is narrowed to Wasm32.  The theorem keeps the surrounding continuation,
+-- caller chain, labels and all unrelated locals abstract.
+pub address_prefix :
+    (image : Image) (memory_store : Store) (f : Frame) (back : List Frame)
+    (base index left right spare saved : ℕ) (xs : Stack)
+    → run image 6
+        (active memory_store (record f {
+          code = local_get 0 ∷ extend_i32_u ∷ local_get 3 ∷ add64 ∷ local_tee 4 ∷ wrap_i64 ∷ f.code;
+          stack = xs;
+          locals = [ base, left, right, index, spare, saved, 0 ];
+        }) back)
+      ≡ active memory_store (record f {
+          stack = (((base % 4294967296 + index) % 18446744073709551616) % 4294967296) ∷ xs;
+          locals = [ base, left, right, index,
+            (base % 4294967296 + index) % 18446744073709551616, saved, 0 ];
+        }) back
+address_prefix image memory_store f back base index left right spare saved xs = refl
+
+pub address_prefix_exact :
+    (base offset : ℕ) → base + offset < 4294967296
+    → ((base + offset) % 18446744073709551616) % 4294967296 ≡ base + offset
+address_prefix_exact base offset bound = omega
+
+abbrev dynamic_address_tail : Code
+dynamic_address_tail = [
+    const 42, store8 0,
+    local_get 2, local_set 5,
+    local_get 0, extend_i32_u, local_get 5, add64, local_tee 4, wrap_i64,
+    load8 0, local_tee 6,
+    local_get 0, const 16, add, global_set 0, return, unreachable
+]
+
+abbrev dynamic_initial : Store
+dynamic_initial = record { globals = [ 1088, 1024 ]; memory = empty 1 }
+
+abbrev dynamic_locals : List (ℕ × LocalType)
+dynamic_locals = [ (1, i32_local), (5, i64_local), (1, i32_local) ]
+
+dynamic_local_count : local_count dynamic_locals ≡ 7
+dynamic_local_count = refl
+
+dynamic_local_bytes :
+    typed_locals dynamic_locals ≡ [ 3, 1, 127, 5, 126, 1, 127 ]
+dynamic_local_bytes = refl
+
+dynamic_address_prefix :
+    run [] 6 (active dynamic_initial
+      (frame (local_get 0 ∷ extend_i32_u ∷ local_get 3 ∷ add64 ∷ local_tee 4 ∷ wrap_i64 ∷
+        dynamic_address_tail) [ 1072, 0, 0, 2, 0, 0, 0 ] true) [])
+    ≡ active dynamic_initial
+      (record (frame dynamic_address_tail (zeroes 7) true) {
+        stack = [ 1074 ];
+        locals = [ 1072, 0, 0, 2, 1074, 0, 0 ];
+      }) []
+dynamic_address_prefix = address_prefix [] dynamic_initial
+  (frame dynamic_address_tail (zeroes 7) true) [] 1072 2 0 0 0 0 []
+
+dynamic_address_exact :
+    ((1072 + 2) % 18446744073709551616) % 4294967296 ≡ 1074
+dynamic_address_exact = address_prefix_exact 1072 2 omega
+
+pub add64_step :
+    (image : Image) (memory_store : Store) (f : Frame) (back : List Frame)
+    (a b : ℕ) (xs : Stack)
+    → step image (active memory_store
+        (record f { code = add64 ∷ f.code; stack = b ∷ a ∷ xs }) back)
+      ≡ active memory_store
+        (record f { stack = ((a + b) % 18446744073709551616) ∷ xs }) back
+add64_step image memory_store f back a b xs = refl
+
+pub extend_i32_step :
+    (image : Image) (memory_store : Store) (f : Frame) (back : List Frame)
+    (a : ℕ) (xs : Stack)
+    → step image (active memory_store
+        (record f { code = extend_i32_u ∷ f.code; stack = a ∷ xs }) back)
+      ≡ active memory_store
+        (record f { stack = (a % 4294967296) ∷ xs }) back
+extend_i32_step image memory_store f back a xs = refl
+
+pub wrap_i64_step :
+    (image : Image) (memory_store : Store) (f : Frame) (back : List Frame)
+    (a : ℕ) (xs : Stack)
+    → step image (active memory_store
+        (record f { code = wrap_i64 ∷ f.code; stack = a ∷ xs }) back)
+      ≡ active memory_store
+        (record f { stack = (a % 4294967296) ∷ xs }) back
+wrap_i64_step image memory_store f back a xs = refl
+
+pub wide_load_step :
+    (image : Image) (memory_store : Store) (f : Frame) (back : List Frame)
+    (hint : WordAlignment) (offset address : ℕ) (xs : Stack)
+    → fits memory_store.memory (address + offset) 8 ≡ true
+    → step image (active memory_store
+        (record f { code = load64_with hint offset ∷ f.code; stack = address ∷ xs }) back)
+      ≡ active memory_store
+        (record f { stack = word64 memory_store.memory (address + offset) ∷ xs }) back
+wide_load_step image memory_store f back hint offset address xs bound = rw bound refl
+
+pub wide_store_step :
+    (image : Image) (memory_store : Store) (f : Frame) (back : List Frame)
+    (hint : WordAlignment) (offset address value : ℕ) (xs : Stack)
+    → fits memory_store.memory (address + offset) 8 ≡ true
+    → step image (active memory_store
+        (record f {
+          code = store64_with hint offset ∷ f.code;
+          stack = value ∷ address ∷ xs;
+        }) back)
+      ≡ active (record memory_store {
+          memory = put_word64 memory_store.memory (address + offset) value;
+        }) (record f { stack = xs }) back
+wide_store_step image memory_store f back hint offset address value xs bound = rw bound refl
+
+-- This is the compiler's computed-Element body after the ordinary frame
+-- prologue.  It includes the i64 array initialization, the two computed
+-- pointer bridges and the byte store/load, so this is an execution check of
+-- the same wide path that the WasmEdge fixture exercises.
+abbrev dynamic_body : Code
+dynamic_body = [
+    global_get 0, global_get 1, sub, const 16, lt_u, if_then, unreachable, end_block,
+    global_get 0, const 16, sub, local_tee 0, global_set 0,
+    const 0, extend_i32_u,
+    const 0, extend_i32_u, const64 8, shl64, or64,
+    const 0, extend_i32_u, const64 16, shl64, or64,
+    const 0, extend_i32_u, const64 24, shl64, or64,
+    const 0, extend_i32_u, const64 32, shl64, or64,
+    const 0, extend_i32_u, const64 40, shl64, or64,
+    const 0, extend_i32_u, const64 48, shl64, or64,
+    const 0, extend_i32_u, const64 56, shl64, or64,
+    local_set 1,
+    local_get 0, local_get 1, store64_with align1 0,
+    const64 1, const64 1, add64, local_tee 2, local_set 3,
+    local_get 0, extend_i32_u, local_get 3, add64, local_tee 4, wrap_i64,
+    const 42, store8 0,
+    local_get 2, local_set 5,
+    local_get 0, extend_i32_u, local_get 5, add64, local_tee 4, wrap_i64,
+    load8 0, local_tee 6,
+    local_get 0, const 16, add, global_set 0, return, unreachable
+]
+
+abbrev dynamic_image : Image
+dynamic_image = [ exit_host, defined_locals 0 dynamic_locals true dynamic_body,
+    defined 1 3 false finish_body, defined 0 0 false start ]
+
+abbrev dynamic_memory : Memory
+dynamic_memory = put (put_word64 (empty 1) 1072 0) 1074 42
+
+abbrev dynamic_final : Store
+dynamic_final = record { globals = [ 1088, 1024 ]; memory = dynamic_memory }
+
+abbrev dynamic_command_final : Store
+dynamic_command_final = record { globals = [ 1072, 1024 ]; memory = dynamic_memory }
+
+dynamic_execution :
+    run [] 100 (active dynamic_initial (frame dynamic_body (zeroes 7) true) [])
+    ≡ stopped dynamic_final (returned [ 42 ])
+dynamic_execution = refl
+
+dynamic_command_execution :
+    run dynamic_image 160 (launch dynamic_image dynamic_initial 3)
+    ≡ stopped dynamic_command_final (exited 42)
+dynamic_command_execution = refl

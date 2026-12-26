@@ -25,19 +25,46 @@ section id bytes = id ∷ sized bytes
 -- A memory32 word instruction may specify a smaller alignment than its
 -- natural width. The hint is encoded as log2(bytes).
 pub data WordAlignment : Type 0 where
-  align1 align2 align4 : WordAlignment
+  align1 align2 align4 align8 : WordAlignment
 
 abbrev exponent : WordAlignment → ℕ
 exponent align1 = 0
 exponent align2 = 1
 exponent align4 = 2
+exponent align8 = 3
+
+-- Locals are grouped by their Wasm value type. The ordinary command encoder
+-- uses only i32 locals, while computed pointer lowering needs i64 temporaries.
+pub data LocalType : Type 0 where
+  i32_local i64_local : LocalType
+
+abbrev local_byte : LocalType → ℕ
+local_byte i32_local = 127
+local_byte i64_local = 126
+
+abbrev pub local_count : List (ℕ × LocalType) → ℕ
+local_count [] = 0
+local_count ((count, _) ∷ rest) = count + local_count rest
+
+abbrev local_entries : List (ℕ × LocalType) → Bytes
+local_entries [] = []
+local_entries ((count, kind) ∷ rest) = leb 4 128 count ++ [ local_byte kind ] ++ local_entries rest
+
+abbrev pub typed_locals : List (ℕ × LocalType) → Bytes
+typed_locals groups = leb 4 128 (length groups) ++ local_entries groups
 
 pub data Instruction : Type 0 where
   discard unreachable nop block loop if_then otherwise end_block return : Instruction
   sub add mul lt_u ne eq eqz : Instruction
   br br_if call local_get local_set local_tee global_get global_set const : ℕ → Instruction
+  -- The compiler keeps pointer values in i64 until the final Wasm32
+  -- conversion.  These constructors are the minimal wide subset needed by
+  -- computed Element places and by their eight-byte initialization stores.
+  const64 : ℕ → Instruction
+  add64 shl64 or64 extend_i32_u wrap_i64 : Instruction
   load8 store8 : (offset : ℕ) → Instruction
   load32_with store32_with : WordAlignment → (offset : ℕ) → Instruction
+  load64_with store64_with : WordAlignment → (offset : ℕ) → Instruction
 
 abbrev pub load32 : ℕ → Instruction
 load32 = load32_with align4
@@ -45,16 +72,30 @@ load32 = load32_with align4
 abbrev pub store32 : ℕ → Instruction
 store32 = store32_with align4
 
+abbrev pub load64 : ℕ → Instruction
+load64 = load64_with align8
+
+abbrev pub store64 : ℕ → Instruction
+store64 = store64_with align8
+
 -- A negative i32 uses the shortest signed encoding of its bit pattern.
 abbrev negative : (more n : ℕ) → Bytes
 negative zero n = [ 127 - n ]
 negative (suc more) n = cond (ltb n 64) [ 127 - n ] ((255 - n % 128) ∷ negative more (n / 128))
+
+-- Signed LEB128 for an i64 bit pattern.  The 9-byte budget is enough for
+-- every 64-bit value, including the sign bit at 2^63.
+abbrev negative64 : (more n : ℕ) → Bytes
+negative64 zero _ = [ 127 ]
+negative64 (suc more) n = cond (ltb n 64) [ 127 - n ]
+  ((255 - n % 128) ∷ negative64 more (n / 128))
 
 abbrev pub Code : Type 0
 Code = List Instruction
 
 pub data Function : Type 0 where
   defined : (params zeros : ℕ) (result : Bool) → Code → Function
+  defined_locals : (params : ℕ) (locals : List (ℕ × LocalType)) (result : Bool) → Code → Function
   exit_host : Function
 
 abbrev pub Image : Type 0
@@ -78,10 +119,19 @@ opcode (local_set n) = 33 ∷ leb 4 128 n
 opcode (local_tee n) = 34 ∷ leb 4 128 n
 opcode (global_get n) = 35 ∷ leb 4 128 n
 opcode (global_set n) = 36 ∷ leb 4 128 n
+opcode (const64 n) = 66 ∷ cond (ltb n 9223372036854775808)
+  (leb 9 64 n) (negative64 8 (18446744073709551615 - n))
+opcode add64 = [ 124 ]
+opcode shl64 = [ 134 ]
+opcode or64 = [ 132 ]
+opcode extend_i32_u = [ 173 ]
+opcode wrap_i64 = [ 167 ]
 opcode (load32_with hint n) = 40 ∷ exponent hint ∷ leb 4 128 n
 opcode (load8 n) = 45 ∷ 0 ∷ leb 4 128 n
 opcode (store32_with hint n) = 54 ∷ exponent hint ∷ leb 4 128 n
 opcode (store8 n) = 58 ∷ 0 ∷ leb 4 128 n
+opcode (load64_with hint n) = 41 ∷ exponent hint ∷ leb 4 128 n
+opcode (store64_with hint n) = 55 ∷ exponent hint ∷ leb 4 128 n
 opcode (const n) = 65 ∷ cond (ltb n 2147483648) (leb 4 64 n) (negative 4 (4294967295 - n))
 opcode eqz = [ 69 ]
 opcode eq = [ 70 ]
@@ -100,10 +150,11 @@ abbrev locals : ℕ → Bytes
 locals zero = [ 0 ]
 locals (suc n) = 1 ∷ (leb 4 128 (suc n) ++ [ 127 ])
 
-abbrev bodies : Image → List Bytes
+abbrev pub bodies : Image → List Bytes
 bodies [] = []
 bodies (exit_host ∷ rest) = bodies rest
 bodies (defined _ n _ body ∷ rest) = sized (locals n ++ encode body) ∷ bodies rest
+bodies (defined_locals _ groups _ body ∷ rest) = sized (typed_locals groups ++ encode body) ∷ bodies rest
 
 abbrev concatenate : List Bytes → Bytes
 concatenate [] = []

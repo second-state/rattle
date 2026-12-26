@@ -1,0 +1,59 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Denotational request skeleton for the projected computed-index fixture.
+-- This keeps the pure index calculations between the two memory requests
+-- explicit, so the machine execution certificate can be joined to the MIR
+-- request path instead of remaining a codegen-only check.
+from RattleDenotation.Denotation use run_function
+from RattleDenotation.Context use Context
+from RattleDenotation.Operations use Call, Op, on_memory, on_world, plain
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.MemoryOp use allocate_stack, load as read, store as write
+from RattleLanguage.Syntax use Ty, u8
+from RattleLanguage.Types use a_const, array_of, scalar
+from RattleLanguage.Value use Pointer, Value
+from RattleMachine.Thread use Computation
+from RattleTrees.Node use Node, fault, op, ◌⊕◌
+from RattleTrees.Proofs.Tree use pure-bind, root-bind, root-node
+from RattleTrees.Tree use node, root
+from RattleWasm.CallSite use context
+from RattleWasm.Checks use dynamic_function
+from RattleWasm.Command use source
+from std.List use [], ◌∷◌
+from std.Logic use inl
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub Top : Type 0
+Top = Node (Op ⊕ Call) Value Computation
+
+-- The packed fixture is generic.  Instantiate its type and const terms before
+-- running the denotation, otherwise the unresolved array local correctly
+-- faults during `with_storage` instead of producing the allocation request.
+abbrev dynamic_context : Context
+dynamic_context = context (source [] 0 0).program [
+    some (scalar (Ty.int u8)),
+    some (a_const 8),
+    some (array_of (scalar (Ty.int u8)) 8)
+]
+
+abbrev pub body : Computation
+body = run_function dynamic_context dynamic_function []
+
+abbrev pub after_alloc : Top → Pointer → Computation
+after_alloc (op (inl (on_world (plain (allocate_stack _ _)))) k) = k
+after_alloc _ = λ _. node fault
+
+abbrev pub after_store : Top → Unit {0} → Computation
+after_store (op (inl (on_world (plain (write _ _ _ _)))) k) = k
+after_store _ = λ _. node fault
+
+abbrev pub after_load : Top → Bytes → Computation
+after_load (op (inl (on_world (plain (read _ _ _)))) k) = k
+after_load _ = λ _. node fault
+
+abbrev pub reserve_array : Pointer → Computation
+reserve_array = after_alloc (root body)
+
+pub allocates : root body ≡ op (inl (on_memory (allocate_stack 8 1))) reserve_array
+allocates = simp (pure-bind, root-bind, root-node)

@@ -45,6 +45,8 @@ pub mod Nested
 pub mod Execution
 pub mod Mir
 pub mod Checks
+pub mod Wide
+pub mod DynamicMir
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
 from RattleBehavior.Behavior use Allows, Shows, Status as ExitStatus, crashed, exited, has_returned
 from RattleDenotation.Platform use Event, calls_in

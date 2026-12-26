@@ -28,6 +28,13 @@ byte mem p = mem.contents p % 256
 abbrev pub word : Memory → ℕ → ℕ
 word m p = byte m p + 256 * byte m (p + 1) + 65536 * byte m (p + 2) + 16777216 * byte m (p + 3)
 
+abbrev pub word64 : Memory → ℕ → ℕ
+word64 m p =
+    byte m p + 256 * byte m (p + 1) + 65536 * byte m (p + 2) +
+    16777216 * byte m (p + 3) + 4294967296 * byte m (p + 4) +
+    1099511627776 * byte m (p + 5) + 281474976710656 * byte m (p + 6) +
+    72057594037927936 * byte m (p + 7)
+
 abbrev pub put : Memory → (address value : ℕ) → Memory
 put m p v = record m { contents = λ q. cond (eqb p q) (v % 256) (m.contents q) }
 
@@ -35,11 +42,33 @@ abbrev pub put_word : Memory → (address value : ℕ) → Memory
 put_word m p v =
     put (put (put (put m p v) (p + 1) (v / 256)) (p + 2) (v / 65536)) (p + 3) (v / 16777216)
 
+abbrev pub put_word64 : Memory → (address value : ℕ) → Memory
+put_word64 m p v =
+    put (put (put (put (put (put (put (put m p v) (p + 1) (v / 256))
+      (p + 2) (v / 65536)) (p + 3) (v / 16777216))
+      (p + 4) (v / 4294967296)) (p + 5) (v / 1099511627776))
+      (p + 6) (v / 281474976710656)) (p + 7) (v / 72057594037927936)
+
 pub read_back : (m : Memory) (p v : ℕ) → word (put_word m p v) p ≡ v % 4294967296
 read_back m p v =
     let just : (i j : ℕ) → eqb (p + i) (p + j) ≡ eqb i j = λ i j. grind_qf in
     let at : (i : ℕ) → eqb (p + i) p ≡ eqb i 0 = λ i. grind_qf in
     rw (just 3 3, just 3 2, just 3 1, just 2 2, just 2 1, just 1 1, at 3, at 2, at 1, show_same p)
+      omega
+  where
+    show_same : (i : ℕ) → eqb i i ≡ true
+    show_same i = grind_qf
+
+pub read_back64 : (m : Memory) (p v : ℕ) → word64 (put_word64 m p v) p ≡ v % 18446744073709551616
+read_back64 m p v =
+    let just : (i j : ℕ) → eqb (p + i) (p + j) ≡ eqb i j = λ i j. grind_qf in
+    let at : (i : ℕ) → eqb (p + i) p ≡ eqb i 0 = λ i. grind_qf in
+    rw (just 7 7, just 7 6, just 7 5, just 7 4, just 7 3, just 7 2, just 7 1,
+      just 6 6, just 6 5, just 6 4, just 6 3, just 6 2, just 6 1,
+      just 5 5, just 5 4, just 5 3, just 5 2, just 5 1,
+      just 4 4, just 4 3, just 4 2, just 4 1,
+      just 3 3, just 3 2, just 3 1, just 2 2, just 2 1, just 1 1,
+      at 7, at 6, at 5, at 4, at 3, at 2, at 1, show_same p)
       omega
   where
     show_same : (i : ℕ) → eqb i i ≡ true
