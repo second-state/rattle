@@ -949,7 +949,7 @@ def verify_refusals(theory, module, table, stack, expected, sizes, *, budget, so
         required.add("timeline")
         claim = ("from native.Bool use eqb\nfrom RattleBehavior.Budget use mapped_bytes, unmappings\n"
                  + claim + timeline)
-    modules = STATIC_MODULES | {"RattleWasm.Refusal", "RattleWasm.Timeline"}
+    modules = STATIC_MODULES | {"RattleWasm.Refusal", "RattleWasm.Timeline", "RattleWasm.ReplayRange"}
     check_claim(theory, module, stack, claim, modules, required, source)
     check_modes(module, expected, trap=False)
     print(f"AnTT and WasmEdge agree for {source.stem}, exit {expected}. "
@@ -1026,6 +1026,24 @@ timeline = (refl, refl, refl, refl, refl, refl, refl, refl)
         reject_replay(theory, claim, "growth beyond the current MIR allowance", "audited")
 
 
+def check_full_page(theory):
+    source = ROOT / "tests/wasm/replay_fullpage.rt"
+    with tempfile.TemporaryDirectory() as work:
+        module = Path(work) / "fullpage.wasm"
+        table = compile_projected(source, module, 512)
+        verify_refusals(theory, module, table, 512, 42, [], growth=65536, budget=932, source=source)
+        # Only the last slice sees this byte. The main result, the addresses,
+        # the lengths and the growth ledger are unchanged.
+        original = module.read_bytes()
+        before = bytes.fromhex("41 29 3a 00 00")
+        if original.count(before) != 1:
+            raise SystemExit("missing last-byte store in the full-page command")
+        module.write_bytes(original.replace(before, bytes.fromhex("41 28 3a 00 00")))
+        check_modes(module, 42, trap=False)
+        changed = refusal_claim(module, table, 512, 42, [], growth=65536, budget=932)
+        reject_replay(theory, changed, "a different unread byte at offset 65535")
+
+
 def check_remapping(theory):
     for name, steps, bases in [
             ("remap", 1077, [65536, 65536]),
@@ -1066,6 +1084,7 @@ def check_remapping(theory):
 
 def check_replays(theory):
     check_refusals(theory)
+    check_full_page(theory)
     check_mappings(theory)
     check_partial_release(theory)
     check_remapping(theory)

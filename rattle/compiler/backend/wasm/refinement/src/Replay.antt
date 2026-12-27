@@ -41,12 +41,12 @@ represents : (b : Byte) (x : ℕ) → matches b x ≡ true → ByteImage b x
 represents uninit _ _ = tt
 represents (byte _ _) _ ok = grind_qf
 
-abbrev same_byte : Memory → Block → ℕ → Bool
+abbrev pub same_byte : Memory → Block → ℕ → Bool
 same_byte mem b i =
     let q = b.addresses.start + i in
     cond (released b.holes q) true (matches (b.contents q) (mem.contents q))
 
-abbrev present : Memory → Block → Bool
+abbrev pub present : Memory → Block → Bool
 present mem b =
     cond b.live
       (fits mem b.addresses.start b.addresses.size && all_below b.addresses.size (same_byte mem b))
@@ -102,11 +102,18 @@ action _ _ _ _ _ _ _ = reject
 pub data Cursor : Type 0 where
   cursor : Transfer → Bases → State → Cursor
 
+abbrev pub Guard : Type 0
+Guard = State → Memory → Bool
+
+abbrev pub guarded :
+    Guard → (ℕ → State → Option State) → Bool → Bases → State → Wasm → Action → Option Cursor
+guarded _ _ true bases m _ (wait pending) = some (cursor pending bases m)
+guarded check take _ _ m (active st _ _) (move base rest pending) =
+    bind (only_if (check m st.memory) tt) λ _. bind (take base m) λ x. some (cursor pending rest x)
+guarded _ _ _ _ _ _ _ = none
+
 abbrev follow : (ℕ → State → Option State) → Bool → Bases → State → Wasm → Action → Option Cursor
-follow _ true bases m _ (wait pending) = some (cursor pending bases m)
-follow take _ _ m (active st _ _) (move base rest pending) =
-    bind (only_if (sync m st.memory) tt) λ _. bind (take base m) λ x. some (cursor pending rest x)
-follow _ _ _ _ _ _ = none
+follow = guarded sync
 
 -- Expose the next node once before passing the state to the event,
 -- allocation and memory checks. Otherwise each copy of an unresolved
@@ -137,6 +144,25 @@ forced _ _ = refl
 
 -- Only a previous segment can pay for a delay. At the initial state the
 -- first Wasm step must coincide with the first real MIR scheduling step.
+abbrev pub scan : {mode : TraceMode} {p : Program}
+    → Guard
+    → PolicyFor mode p
+    → Table
+    → Image
+    → ℕ
+    → Bool
+    → Wasm
+    → Cursor
+    → Option State
+scan _ _ _ _ zero _ _ (cursor idle infer m) = some m
+scan _ _ _ _ zero _ _ (cursor idle (supplied []) m) = some m
+scan _ _ _ _ zero _ _ _ = none
+scan check policy entries code (suc n) delay st (cursor pending bases m) = force st λ s.
+    let tick = expose m λ current.
+      guarded check policy.take delay bases current s
+        (action entries code n bases current s pending) in
+    bind tick (scan check policy entries code n true (step code s))
+
 abbrev walk : {mode : TraceMode} {p : Program}
     → PolicyFor mode p
     → Table
@@ -146,13 +172,7 @@ abbrev walk : {mode : TraceMode} {p : Program}
     → Wasm
     → Cursor
     → Option State
-walk _ _ _ zero _ _ (cursor idle infer m) = some m
-walk _ _ _ zero _ _ (cursor idle (supplied []) m) = some m
-walk _ _ _ zero _ _ _ = none
-walk policy entries code (suc n) delay st (cursor pending bases m) = force st λ s.
-    let tick = expose m λ current.
-      follow policy.take delay bases current s (action entries code n bases current s pending) in
-    bind tick (walk policy entries code n true (step code s))
+walk = scan sync
 
 abbrev replay_from : {mode : TraceMode} {p : Program}
     → PolicyFor mode p

@@ -57,6 +57,7 @@ pub mod DynamicMir
 pub mod ReplayMir
 pub mod ReplayEvent
 pub mod Replay
+pub mod ReplayRange
 pub mod Summary
 pub mod SummaryCall
 pub mod SummaryGuard

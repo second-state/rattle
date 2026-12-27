@@ -387,11 +387,28 @@ stable = same_end program {budget} launch
 """
 
 
+def mapping_check(args, expected, growth):
+    """Keep the per-tactic work bounded for repeated checks of a full host page."""
+    tactic = "simp (pure-bind, root-bind, root-node, root-generate) steps 32000000"
+    if not growth:
+        return tactic
+    # These are offsets within each block. The last proof always covers
+    # the whole suffix, even for blocks larger than the requested growth.
+    cuts = [16384, 32768, 49152]
+    proof = tactic
+    for _ in cuts:
+        proof = f"({tactic},\n        {proof})"
+    return f"""ReplayRange.checked (tracing (Statics.src {args}).program) entries program ticks false infer
+    (Statics.first {args}) launch (Refusal.last {expected} sizes) {reference.literal(cuts)}
+    {proof}"""
+
+
 def refusal_claim(module, table, stack, expected, sizes, *, growth=0, statics=None, budget=512, binary=None):
     entry, main, _, header, pages, loaded = static_input(
         module, table, statics or {}, stack, binary=binary, watch_maps=True)
     args = f"entries {main} {stack} items"
     return """use RattleWasm.Refusal
+use RattleWasm.ReplayRange
 from RattleWasm.ReplayMir use tracing
 from RattleWasm.ReplayEvent use idle
 """ + header + duration_input(budget) + f"""
@@ -404,7 +421,7 @@ sizes = {reference.literal(sizes)}
 checked : replay_with (tracing (Statics.src {args}).program) entries program ticks false infer
     (Statics.first {args}) launch ≡ some (Refusal.last {expected} sizes)
 unfolding RattleTrees.Tree.iterate
-checked = simp (pure-bind, root-bind, root-node, root-generate) steps 32000000
+checked = {mapping_check(args, expected, growth)}
 
 before_exit : outcome (run program (duration - 1) launch) ≡ none
 before_exit = refl
@@ -801,7 +818,7 @@ def certify(candidate, module, stack, options):
                               growth=args.growth_bytes, statics=statics, budget=args.fuel, binary=module)
         modules.update(STATIC_MODULES)
         required.update(STATIC_CHECKS)
-        modules.update({"RattleWasm.Refusal", "RattleWasm.Timeline"})
+        modules.update({"RattleWasm.Refusal", "RattleWasm.Timeline", "RattleWasm.ReplayRange"})
         required.update({"measured", "audited"})
         details["refused_map_bytes"] = args.refused_map
         details["memory_grow_bytes"] = args.growth_bytes

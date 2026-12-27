@@ -171,6 +171,19 @@ The report records `memory_grow_bytes`, the sum of the actual page operands time
 
 The budget check is stricter than ordinary memory replay. [A 4 KiB mapping](../../../../tests/wasm/replay_pages.rt) returns 42 in all three WasmEdge modes and satisfies the memory relation. The runtime requests a full 64 KiB page. With `--growth-bytes 65536` the independent meter agrees, but the proof of `audited` fails because only 4 KiB is available at that point. The proof never rounds that allowance up to a Wasm page.
 
+### Splitting the memory checks
+
+[The full-page example](../../../../tests/wasm/replay_fullpage.rt) writes 41 to the last byte of a 64 KiB mapping and returns 42 from the first byte. It exits after 932 instructions with a 512-byte stack.
+
+```sh
+./wasm.sh verify-mir tests/wasm/replay_fullpage.rt build/fullpage.wasm --stack-size 512 \
+  --expect 42 --growth-bytes 65536 --fuel 932
+```
+
+Repeated checks of a live page can exceed the work limit of one AnTT simplification. [ReplayRange.antt](src/ReplayRange.antt) proves that a list of separate checks implies the original `replay_with` equation. Every pass uses the same placements, scheduling policy, fuel and Wasm image. A memory check may reject a move. It cannot change the next state or select a different path.
+
+For positive `--growth-bytes`, the checker splits each block at offsets 16,384, 32,768 and 49,152. Each pass checks the full address bounds and the live bytes of its interval. The last pass extends through the end of the block, whatever its size. Large blocks and long executions can still exceed the proof budget. Changing the unread byte at offset 65,535 preserves the exit and growth totals in all WasmEdge modes but fails the last pass.
+
 ### Counted loops and a complete function call
 
 [Countdown.antt](src/Countdown.antt) proves a loop rule by induction on the `u32` local read by a nonzero guard. Supply an invariant, show that the guard's boolean assignment preserves it and prove that the body reestablishes it with the counter decreased by one. The body has a fixed step count and must make MIR scheduling progress. The zero case exits after the guard and break. It extends an incoming MIR move without adding an artificial pause.
@@ -616,6 +629,7 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] [Release part of a mapping](#releasing-part-of-a-mapping) and preserve the original provenance of remaining pages through reuse.
 - [x] [Account for observable capacity refusals](#checking-memory32-capacity-refusals) before host growth, including multiple requests and static operands.
 - [x] [Check host growth against MIR usage](#checking-host-growth-against-mir-usage) at every running snapshot, including successful mappings between refusals.
+- [x] [Combine separate byte range checks](#splitting-the-memory-checks) into a full replay proof for a live Wasm page.
 - [ ] Resolve the 4 KiB and 64 KiB budget difference, cover growth during remapping and verify the higher-level heap allocator.
 - [x] [Observe the whole pure execution](#observing-the-full-execution) through one fair MIR run for every nondecreasing, unbounded sampling of the Wasm machine.
 - [x] [Prove silent divergence](#proving-silent-divergence) for productive serial invariants, including replayed cycles with branching, calls and live memory.

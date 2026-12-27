@@ -121,7 +121,7 @@ def main():
                                       "RattleWasm.Recursion", "RattleWasm.Descend",
                                       "RattleWasm.Summary", "RattleWasm.SummaryCall", "RattleWasm.SummaryGuard",
                                       "RattleWasm.Cycle", "RattleWasm.Observation", "RattleWasm.Refusal",
-                                      "RattleWasm.Timeline"}
+                                      "RattleWasm.Timeline", "RattleWasm.ReplayRange"}
     report = check(THEORY / "src", required, ROOT / "build/wasm/proofs/refinement.json")
     print(f"AnTT accepted {report['sums']['admitted']} declarations without holes or axioms.")
     check_reference()

@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use core::operations;
+
+fn main() -> u8 {
+    unsafe {
+        let p = operations::map_pages(65536);
+        if p as usize == 0 {
+            return 1;
+        }
+        // Keep the last byte live even though main only reads the first.
+        (*(p as *mut [u8; 65536]))[65535] = 41;
+        *p = 42;
+        *p
+    }
+}

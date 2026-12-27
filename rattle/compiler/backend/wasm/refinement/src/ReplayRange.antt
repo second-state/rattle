@@ -1,0 +1,166 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Divide memory checks into smaller proofs without changing any step
+-- of replay. Each pass still follows the complete execution.
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌
+from RattleDenotation.Program use Program
+from RattleLanguage.Options use all, bind, only_if
+from RattleMachine.Machine use State, running
+from RattleMemory.Memory use Block
+from RattleWasm.Machine use Image, State as Wasm, active, step
+from RattleWasm.Memory use Memory, fits
+from RattleWasm.Packed use Table
+from RattleWasm.Placement use Bases, infer, supplied
+from RattleWasm.Replay use
+    Cursor, Guard, action, cursor, exposed, forced, guarded, present, replay_with, same_byte, scan,
+    sync
+from RattleWasm.ReplayEvent use Action, idle, move, wait
+from RattleWasm.ReplayMir use PolicyFor
+from RattleWasm.Serial use TraceMode
+from native.Bool use all_below, all_below_of_forall, leb, of_all_below
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use fun_ext, refl, ◌≡◌
+
+abbrev width : ℕ → Option ℕ → ℕ → ℕ
+width lo none size = size - lo
+width lo (some hi) size = min size hi - lo
+
+abbrev chunk : ℕ → Option ℕ → Memory → Block → Bool
+chunk lo hi mem b =
+    cond b.live
+      (fits mem b.addresses.start b.addresses.size
+        && all_below (width lo hi b.addresses.size) λ i. same_byte mem b (i + lo))
+      true
+
+whole : (mem : Memory) (b : Block) → chunk 0 none mem b ≡ present mem b
+whole mem b =
+    let diff : b.addresses.size - 0 ≡ b.addresses.size = omega in
+    let same : (i : ℕ) → i + 0 ≡ i = λ i. omega in rw diff (simp same)
+
+join_bytes : (lo mid size : ℕ) (p : ℕ → Bool)
+    → all_below (min size mid - lo) (λ i. p (i + lo)) ≡ true
+    → all_below (size - mid) (λ i. p (i + mid)) ≡ true
+    → all_below (size - lo) (λ i. p (i + lo)) ≡ true
+join_bytes lo mid size p earlier later =
+    all_below_of_forall (size - lo) (λ i. p (i + lo))
+      λ i small. split i small (leb mid (i + lo)) refl
+  where
+    split : (i : ℕ) → i < size - lo → (b : Bool) → leb mid (i + lo) ≡ b → p (i + lo) ≡ true
+    split i small false left =
+        of_all_below (min size mid - lo) (λ j. p (j + lo)) earlier i (grind_qf only (small, left))
+    split i small true right =
+        let same : i + lo ≡ i + lo - mid + mid = grind_qf only right in
+        let bound : i + lo - mid < size - mid = grind_qf only (small, right) in
+        rw same (of_all_below (size - mid) (λ j. p (j + mid)) later (i + lo - mid) bound)
+
+abbrev section : ℕ → Option ℕ → Guard
+section lo hi (running _ w) mem = leb mem.pages 65536 && all (chunk lo hi mem) w.memory
+section _ _ _ _ = false
+
+complete : section 0 none ≡ sync
+complete = fun_ext λ m. fun_ext λ mem. good m mem
+  where
+    good : (m : State) (mem : Memory) → section 0 none m mem ≡ sync m mem
+    good (running _ w) mem = rw (fun_ext (whole mem)) refl
+    good _ _ = refl
+
+abbrev Combine : Guard → Guard → Guard → Type 0
+Combine a b c = (m : State) (mem : Memory) → a m mem ≡ true → b m mem ≡ true → c m mem ≡ true
+
+mod _ (lo mid : ℕ) (mem : Memory) where
+  merge : (b : Block)
+      → chunk lo (some mid) mem b ≡ true
+      → chunk mid none mem b ≡ true
+      → chunk lo none mem b ≡ true
+  merge b x y =
+      let part = join_bytes lo mid b.addresses.size (same_byte mem b) in grind_qf only (x, y, part)
+
+  merge_all : (bs : List Block)
+      → all (chunk lo (some mid) mem) bs ≡ true
+      → all (chunk mid none mem) bs ≡ true
+      → all (chunk lo none mem) bs ≡ true
+  merge_all [] _ _ = refl
+  merge_all (b ∷ bs) x y =
+      let first = merge b (grind_qf only x) (grind_qf only y) in
+      let more = merge_all bs (grind_qf only x) (grind_qf only y) in rw (first, more) refl
+
+combined : (lo mid : ℕ) → Combine (section lo (some mid)) (section mid none) (section lo none)
+combined lo mid (running _ w) mem x y =
+    let all_good = merge_all lo mid mem w.memory (grind_qf only x) (grind_qf only y) in
+    grind_qf only (x, all_good)
+combined _ _ _ _ bad _ = absurd (false≢true bad)
+
+mod _ {a b c : Guard} (unite : Combine a b c) (end : State) where
+  -- The guard can reject a move. It cannot change the base, the
+  -- remaining transfer or either machine's next state.
+  agree :
+      (take : ℕ → State → Option State) (delay : Bool) (bases : Bases) (m : State) (s : Wasm)
+      (plan : Action) (x y z : Cursor → Option State)
+      → ((at : Cursor) → x at ≡ some end → y at ≡ some end → z at ≡ some end)
+      → bind (guarded a take delay bases m s plan) x ≡ some end
+      → bind (guarded b take delay bases m s plan) y ≡ some end
+      → bind (guarded c take delay bases m s plan) z ≡ some end
+  agree _ true bases m _ (wait rest) _ _ _ rec left right = rec (cursor rest bases m) left right
+  agree take delay bases m (active st f back) (move base rest pending) x y z rec left right =
+      let go = λ (r : Bool).
+        bind (only_if r tt) λ _. bind (take base m) λ u. some (cursor pending rest u) in
+      let l = accepted go refl (a m st.memory) x left in
+      let r = accepted go refl (b m st.memory) y right in
+      rw (unite m st.memory l r) (identical (go true) (rw l at left) (rw r at right))
+    where
+      accepted : (go : Bool → Option Cursor)
+          → go false ≡ none
+          → (q : Bool) (next : Cursor → Option State) → bind (go q) next ≡ some end
+          → q ≡ true
+      accepted _ _ true _ _ = refl
+      accepted _ denied false _ bad = absurd (none-ne-some end (rw denied at bad))
+
+      identical : (cur : Option Cursor)
+          → bind cur x ≡ some end
+          → bind cur y ≡ some end
+          → bind cur z ≡ some end
+      identical none bad _ = absurd (none-ne-some end bad)
+      identical (some at) l r = rec at l r
+  agree _ _ _ _ _ _ _ _ _ _ bad _ = absurd (none-ne-some end bad)
+
+  mod _ {mode : TraceMode} {p : Program} (policy : PolicyFor mode p) (entries : Table)
+      (code : Image) where
+    join : (ticks : ℕ) (delay : Bool) (s : Wasm) (cur : Cursor)
+        → scan a policy entries code ticks delay s cur ≡ some end
+        → scan b policy entries code ticks delay s cur ≡ some end
+        → scan c policy entries code ticks delay s cur ≡ some end
+    join zero _ _ (cursor idle infer _) ok _ = ok
+    join zero _ _ (cursor idle (supplied []) _) ok _ = ok
+    join zero _ _ _ bad _ = absurd (none-ne-some end bad)
+    join (suc n) delay s (cursor pending bases m) x y =
+        let next = λ (g : Guard). scan g policy entries code n true (step code s) in
+        let plan = action entries code n bases m s pending in
+        rw (forced s _, exposed m _)
+          (agree policy.take delay bases m s plan (next a) (next b) (next c)
+            (join n true (step code s)) (rw (forced s _, exposed m _) at x)
+            (rw (forced s _, exposed m _) at y))
+
+mod _ {mode : TraceMode} {p : Program} (policy : PolicyFor mode p) (entries : Table) (code : Image)
+    (ticks : ℕ) (delay : Bool) (bases : Bases) (m : State) (s : Wasm) (end : State) where
+  abbrev Pass : ℕ → Option ℕ → Type 0
+  Pass lo hi =
+      scan (section lo hi) policy entries code ticks delay s (cursor idle bases m) ≡ some end
+
+  -- A final suffix always covers the rest, including any unexpected
+  -- block larger than the last proposed cut.
+  abbrev pub Slices : ℕ → List ℕ → Type 0
+  Slices lo [] = Pass lo none
+  Slices lo (mid ∷ more) = Pass lo (some mid) × Slices mid more
+
+  collect : (lo : ℕ) (cuts : List ℕ) → Slices lo cuts → Pass lo none
+  collect lo [] proof = proof
+  collect lo (mid ∷ more) proof =
+      join (combined lo mid) end policy entries code ticks delay s (cursor idle bases m) proof.0
+        (collect mid more proof.1)
+
+  pub checked : (cuts : List ℕ)
+      → Slices 0 cuts
+      → replay_with policy entries code ticks delay bases m s ≡ some end
+  checked cuts pieces = rw complete at (collect 0 cuts pieces)
