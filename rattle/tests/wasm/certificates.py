@@ -196,6 +196,13 @@ def exercise_replay(folder):
          ["--expect", "42", "--fuel", "72"],
          {"exit_status": 42, "stack": 512, "fuel": 72, "projected_thread_locals": 2,
           "projected_functions": 2, "projected_types": 1, "projected_statics": 1}),
+        ("tests/wasm/replay_function.rt", ["--stack-size", "512"], "exited",
+         ["--expect", "42", "--fuel", "118"],
+         {"exit_status": 42, "stack": 512, "fuel": 118, "projected_functions": 4}),
+        ("tests/wasm/replay_cold_function.rt", ["--stack-size", "512"], "exited",
+         ["--expect", "42", "--fuel", "50"],
+         {"exit_status": 42, "stack": 512, "fuel": 50, "projected_functions": 4,
+          "projected_statics": 1}),
         ("tests/wasm/replay_copy.rt", [], "exited", ["--expect", "42"],
          {"exit_status": 42, "stack": 8388608, "fuel": 512}),
     ]:

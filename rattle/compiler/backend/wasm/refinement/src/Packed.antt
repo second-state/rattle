@@ -197,6 +197,21 @@ unary_op = tagged [
 abbrev conversion : (Ty → Ty → Operand → Rvalue) → Read Rvalue
 conversion op = do source ← ty; target ← ty; value ← arg; pure (op source target value)
 
+abbrev generic_arg : Read GenericArg
+generic_arg = tagged [ (0, number >>= λ i. pure (known i)) ]
+
+abbrev target : Read FunctionRef
+target = tagged [
+  (0, do id ← little 8; args ← items generic_arg; pure (function id args)),
+  (1,
+      do
+        witness ← generic_arg
+        trait ← little 8
+        index ← number
+        args ← items generic_arg
+        pure (method witness trait index args)),
+]
+
 abbrev expression : Read Rvalue
 expression = tagged [
   (0, arg >>= λ a. pure (operand a)),
@@ -215,6 +230,7 @@ expression = tagged [
   (16, ty >>= λ t. pure (size_of t)),
   (17, ty >>= λ t. pure (align_of t)),
   (20, number >>= λ i. pure (Rvalue.const_value i)),
+  (22, target >>= λ fn. pure (Rvalue.function_pointer fn)),
   (25, little 8 >>= λ id. pure (static_pointer id)),
   (26, little 8 >>= λ id. pure (Rvalue.thread_local_pointer id)),
   (27, do op ← intrinsic_value; args ← items arg; pure (Rvalue.intrinsic op args)),
@@ -228,21 +244,6 @@ write = do p ← place; a ← arg; pure (store p a)
 
 abbrev storage : Read Body → Read Statement
 storage nested = do i ← number; t ← ty; b ← nested; pure (with_storage i t b)
-
-abbrev generic_arg : Read GenericArg
-generic_arg = tagged [ (0, number >>= λ i. pure (known i)) ]
-
-abbrev target : Read FunctionRef
-target = tagged [
-  (0, do id ← little 8; args ← items generic_arg; pure (function id args)),
-  (1,
-      do
-        witness ← generic_arg
-        trait ← little 8
-        index ← number
-        args ← items generic_arg
-        pure (method witness trait index args)),
-]
 
 abbrev invoke : Read Statement
 invoke = do i ← number; callee ← target; args ← items arg; pure (call i callee args)

@@ -219,7 +219,7 @@ The [machine test](../../../../tests/wasm/machine.py) passes `--project-mir main
 
 After the function rows, the projection prints [named types](#checking-named-type-layouts) as `["type", id, payload]`, [trait implementations](#resolving-static-trait-methods) as `["impl", id, payload]`, [thread locals](#looking-up-thread-local-storage) as `["thread_local", id, payload, address, size]` and [statics](#following-pointers-between-statics) as `["static", id, payload, address, size]`. A static or thread local that codegen never placed has only the first three fields. The reader also accepts earlier rows with an address alone. Addresses propose memory32 placements. Sizes guide proof splitting and can propose a block header. Both are separate from the packed declarations.
 
-The projection visits at most 1024 concrete function instances and includes up to 256 distinct functions, 32 named types, 32 impls, 32 thread locals and 32 statics. Each payload can use up to 4096 bytes. A generic declaration appears once regardless of how many instances codegen emits. The decoder accepts direct and method calls with known generic arguments, `Entry::Start` and up to 16 nested body levels including the outermost body. It reads type, named, array, const, impl, part and apply terms. Unsupported tags, malformed lengths and trailing bytes fail the lookup.
+The projection visits at most 1024 concrete function instances and includes up to 512 distinct functions, 32 named types, 32 impls, 32 thread locals and 32 statics. Each payload can use up to 4096 bytes. A generic declaration appears once regardless of how many instances codegen emits. The decoder accepts direct and method calls with known generic arguments, `Entry::Start` and up to 16 nested body levels including the outermost body. It reads type, named, array, const, impl, part and apply terms. Unsupported tags, malformed lengths and trailing bytes fail the lookup.
 
 The scalar fragment includes strict and wrapping arithmetic, `repeat`, `size_of`, `align_of`, address operations and the three page operations. For `store`, `address_of` and `load`, the decoder applies each `Field`, `Element`, `Further` or `Unaligned` projection in order. Decoding a place still requires the MIR machine to resolve its type and validate the access.
 
@@ -255,7 +255,7 @@ The `exact` and `unique` lemmas show that a successful check fixes the full call
 
 The [projection](../../../cli/wasm/src/projection.rt) visits each function with its concrete generic arguments. For a method call it uses the compiler's layout environment to find the impl and the next function. When a `Part` term can inspect a witness, the projection also follows impl references through the reachable declarations. The report counts distinct impls in `projected_impls`.
 
-[Loaded.antt](reference/src/Loaded.antt) requires the impl rows to decode to the compiler's `impl_of` on the same bytes. The MIR machine and [instance discovery](src/Instances.antt) both use these declarations. MIR's `read_callee` checks the trait ID and method index, instantiates the impl and prepends the method's own arguments to those supplied at the call site. Replay then checks every guest call against the concrete instance at the Wasm index. Function pointers and dynamic dispatch through `dyn` remain open.
+[Loaded.antt](reference/src/Loaded.antt) requires the impl rows to decode to the compiler's `impl_of` on the same bytes. The MIR machine and [instance discovery](src/Instances.antt) both use these declarations. MIR's `read_callee` checks the trait ID and method index, instantiates the impl and prepends the method's own arguments to those supplied at the call site. Replay then checks every guest call against the concrete instance at the Wasm index. Calling through a pointer and dynamic dispatch through `dyn` remain open.
 
 ```sh
 ./wasm.sh verify-mir tests/wasm/replay_dispatch.rt build/dispatch.wasm --stack-size 512 --expect 42 --fuel 87
@@ -268,6 +268,24 @@ The [projection](../../../cli/wasm/src/projection.rt) visits each function with 
 | [Generic method](../../../../tests/wasm/replay_generic_method.rt) | Slot 1 combines the impl's `u32` and the caller's `u64`. | 97 |
 | [Associated type](../../../../tests/wasm/replay_associated.rt) | `size_of` reads an associated type without calling a method. | 67 |
 | [Supertrait](../../../../tests/wasm/replay_supertrait.rt) | The method needs both the supplied witness and the supertrait it selects. | 59 |
+
+### Taking a function address
+
+```sh
+./wasm.sh verify-mir tests/wasm/replay_function.rt build/function.wasm --stack-size 512 --expect 42 --fuel 118
+./wasm.sh recheck-mir tests/wasm/replay_function.rt build/function.wasm --stack-size 512 --expect 42 --fuel 118
+```
+
+[Projection](../../../cli/wasm/src/projection.rt) follows the targets of `FunctionPointer` assignments as well as direct calls. [Instances.antt](src/Instances.antt) allocates an instance once per concrete target. Taking its address also assigns it a slot in first-use order. [File.antt](src/File.antt) uses that order to encode the fixed table size and the active element segment starting at slot one. Slot zero is null. The check covers the entire module, including functions outside the executed branch.
+
+MIR allows a function pointer to have any nonzero address. [ReplayEvent.antt](src/ReplayEvent.antt) uses a nonzero `i64.const` to propose the corresponding finite choice. At a direct call or return, a scalar function pointer must have an origin naming the concrete callee at that slot. The existing ABI check still compares the address to the Wasm operand. The machine does not yet execute `call_indirect`.
+
+| Program | Check | Wasm steps |
+| --- | --- | ---: |
+| [Repeated addresses](../../../../tests/wasm/replay_function.rt) | Pass slots 1, 2 and 1 to a direct callee that ignores them. The second target also has a direct call. | 118 |
+| [Inactive branch](../../../../tests/wasm/replay_cold_function.rt) | Take an address only in the arm skipped by the static flag. | 50 |
+
+Both exit 42. Swapping the element entries, changing a pointer argument to the other valid slot, or changing the unused element still gives 42 in all three WasmEdge modes. AnTT rejects the argument during replay and both element changes during file reconstruction.
 
 ### Following a switch
 
@@ -910,6 +928,7 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] [Resolve generic direct calls](#resolving-generic-calls-and-raw-pointers) across multiple specializations and interleaved runtime calls.
 - [x] Replay raw pointer arithmetic, exposed addresses and unaligned loads and stores.
 - [x] [Check named type layouts](#checking-named-type-layouts) for stack, static and mapped aggregates, including nested generic fields.
+- [x] [Rebuild the function table](#taking-a-function-address) and check scalar function pointers passed across direct calls.
 - [x] [Resolve static trait methods](#resolving-static-trait-methods) against checked impl declarations, including associated types and supertraits.
 - [x] Exercise two independently computed `usize` operands in the projected fixture and carry their strict addition into the dynamic `Element` address.
 - [x] Execute the computed-array body in the Wasm machine model, including the minimal i64 address instruction subset.

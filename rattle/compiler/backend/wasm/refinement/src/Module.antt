@@ -317,9 +317,16 @@ abbrev pub data_section : Segments → Bytes
 data_section [] = []
 data_section (first ∷ more) = section 11 (leb 4 128 (suc (length more)) ++ segments (first ∷ more))
 
-abbrev pub initialized :
-    (types declarations symbols : Bytes) (top root pages : ℕ) → Segments → Image → Bytes
-initialized types declarations symbols top root pages contents functions =
+-- The backend reserves a null entry and fills slots starting at one.
+abbrev elements : List ℕ → Bytes
+elements [] = []
+elements (i ∷ rest) =
+    section 9 ([ 1, 0 ] ++ encode [ const 1 ] ++ leb 4 128 (suc (length rest)) ++ depths (i ∷ rest))
+
+abbrev pub linked :
+    (types declarations symbols : Bytes) (top root pages : ℕ) → Segments → List ℕ → Image → Bytes
+linked types declarations symbols top root pages contents pointers functions =
+    let size = leb 4 128 (suc (length pointers)) in
     [ 0, 97, 115, 109, 1, 0, 0, 0 ]
     ++ section 1 types
     ++ section 2 (
@@ -329,7 +336,7 @@ initialized types declarations symbols top root pages contents functions =
         ++ sized exit_label
         ++ [ 0, 1 ])
     ++ section 3 declarations
-    ++ section 4 [ 1, 112, 1, 1, 1 ]
+    ++ section 4 ([ 1, 112, 1 ] ++ size ++ size)
     ++ section 5 ([ 1, 0 ] ++ leb 4 128 pages)
     ++ section 6 ([ 2, 127, 1 ] ++ encode [ const top ] ++ [ 127, 1 ] ++ encode [ const 1024 ])
     ++ section 7 (
@@ -339,9 +346,15 @@ initialized types declarations symbols top root pages contents functions =
         ++ start_name
         ++ [ 0 ]
         ++ leb 4 128 root)
+    ++ elements pointers
     ++ code_section functions
     ++ data_section contents
     ++ symbols
+
+abbrev pub initialized :
+    (types declarations symbols : Bytes) (top root pages : ℕ) → Segments → Image → Bytes
+initialized types declarations symbols top root pages contents =
+    linked types declarations symbols top root pages contents []
 
 abbrev pub envelope : (types declarations symbols : Bytes) (top root : ℕ) → Image → Bytes
 envelope types declarations symbols top root functions =

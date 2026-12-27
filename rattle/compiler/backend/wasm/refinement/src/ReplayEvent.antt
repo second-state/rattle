@@ -2,21 +2,22 @@
 
 -- Synchronize at real calls, returns, loads and stores. Neither the branch
 -- taken nor the number of recursive calls is supplied by the witness.
-from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌
+from Prim.Native.Nat use zero, suc, ℕ, ◌+◌, ◌-◌
 from RattleDenotation.Operations use
     AtomicOp, atomic, atomic_load, atomic_store, call as invoke, on_world, plain, remap_pages
 from RattleLanguage.MemoryOp use allocate_stack, load, map_pages, store, unmap_pages
-from RattleLanguage.Options use any
+from RattleLanguage.Options use all, any
+from RattleLanguage.Target use address_space
 from RattleLanguage.Types use Declarations
-from RattleLanguage.Value use Value
+from RattleLanguage.Value use Value, to_function
 from RattleMachine.Thread use Thread, at_node
 from RattleMemory.Memory use Block, has_address
-from RattleTrees.Node use op, ret
+from RattleTrees.Node use choose, fin, op, ret
 from RattleWasm.Abi use Area, calling, result, returned, scratch
-from RattleWasm.Instances use Slot, guest, linked, mapper, remapper, unmapper
+from RattleWasm.Instances use Slot, elements, guest, linked, mapper, remapper, unmapper
 from RattleWasm.Machine use Frame, Image, Stack, Store
 from RattleWasm.Module use
-    Code, Instruction, LocalType, call, i64_local, load128_with, load16_with, load32_with,
+    Code, Instruction, LocalType, call, const64, i64_local, load128_with, load16_with, load32_with,
     load64_with, load8, memory_copy, memory_fill, memory_grow, memory_op, return, signature,
     store128_with, store16_with, store32_with, store64_with, store8
 from RattleWasm.Packed use Table
@@ -259,10 +260,37 @@ mod _ (r : Area) (ds : Destinations) (decls : Declarations) (entries : Table) (c
   begin_atomic (atomic_store _) a n = atomic_at true a n (move 0 bases free) (wait free)
   begin_atomic _ a n = atomic_at false a n (wait (updating a n)) (wait free)
 
+  -- Check a scalar function pointer against the same table used to
+  -- encode the active element segment, including the concrete arguments.
+  abbrev names : Value → Bool
+  names (Value.ptr p) = elim p.provenance [
+    | to_function origin c ↦ elim origin [
+      | zero ↦ false
+      | suc i ↦ elim (elements decls entries code) [
+        | none ↦ false
+        | some refs ↦ elim (get_elem? refs i) [
+          | some index ↦ linked decls entries code index (guest c)
+          | none ↦ false
+        ]
+      ]
+    ]
+    | _ ↦ true
+  ]
+  names _ = true
+
   abbrev sync : Thread → Action
+  sync (at_node (choose (fin (suc n)) _) _) = elim f.code [
+    | const64 (suc i) ∷ _ ↦
+        cond
+          (eqb (suc n) (address_space decls.target - 2)
+            && leb i (suc n)
+            && leb (suc i) (length code))
+          (keep r ds (move i bases free)) delay
+    | _ ↦ delay
+  ]
   sync (at_node (op (inr (invoke target args output)) _) ks) = elim f.code [
     | call i ∷ _ ↦
-        cond (linked decls entries code i (guest target))
+        cond (linked decls entries code i (guest target) && all names args)
           (elim (calling decls r code i args output f.stack) [
             | some none ↦ keep r ds (move 0 bases free)
             | some (some a) ↦ keep r ((suc (length ks), a) ∷ ds) (move 0 bases free)
@@ -272,7 +300,7 @@ mod _ (r : Area) (ds : Destinations) (decls : Declarations) (entries : Table) (c
     | _ ↦ delay
   ]
   sync (at_node (ret v) (k ∷ ks)) = elim f.code [
-    | return ∷ _ ↦ leaving r ds decls f bases (suc (length ks)) v
+    | return ∷ _ ↦ cond (names v) (leaving r ds decls f bases (suc (length ks)) v) reject
     | _ ↦ delay
   ]
   -- The entry hands its exit byte to the WASI termination routine.

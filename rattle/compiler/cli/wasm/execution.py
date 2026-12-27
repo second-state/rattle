@@ -198,8 +198,8 @@ def projected_tables(output):
             declarations.locations[key] = address
         if size is not None:
             declarations.sizes[key] = size
-    if not 1 <= len(functions) <= 256:
-        raise ValueError("expected 1 to 256 projected MIR functions")
+    if not 1 <= len(functions) <= 512:
+        raise ValueError("expected 1 to 512 projected MIR functions")
     return functions, declarations
 
 
@@ -216,7 +216,7 @@ from RattleTrees.Proofs.Tree use pure-bind, root-bind, root-generate, root-node
 from RattleWasm.Command use initial, source
 use RattleWasm.Entry
 from RattleWasm.Execution use Gives, exit_of, outcome
-from RattleWasm.File use binary
+from RattleWasm.File use compiled
 from RattleWasm.Machine use State, elapsed, run, same_end, within
 from RattleWasm.Module use
     align16, load128_with, store128_with,
@@ -274,7 +274,7 @@ labels = [ {symbols} ]
 def command_input(module, table, stack, *, binary=None):
     entry, main, bodies, _, header = image_input(module, table, binary=binary)
     return entry, main, bodies, header + f"""
-encoded : binary program {entry} {stack} labels ≡ some bytes
+encoded : compiled entries {main} program {entry} {stack} labels ≡ some bytes
 encoded = refl
 
 abbrev launch : State
@@ -413,7 +413,7 @@ from RattleMemory.Result use done
 use RattleWasm.Data
 use RattleWasm.ReplayRange
 use RattleWasm.Protected
-from RattleWasm.File use with_data
+from RattleWasm.File use projected
 from RattleWasm.Memory use empty
 from RattleWasm.Module use Segments
 from RattleWasm.Replay use replay_with
@@ -430,11 +430,12 @@ locations = {reference.literal(locations)}
 abbrev segments : Segments
 segments = {reference.literal(segments)}
 
-encoded : with_data program {entry} {stack} {pages} segments labels ≡ some bytes
-encoded = refl
-
 abbrev items : List Item
 items = elim (Statics.decoded rows) [ some xs ↦ xs | none ↦ [] ]
+
+encoded : projected (Statics.src {args}).program.declarations entries program
+    {entry} {stack} {pages} segments labels ≡ some bytes
+encoded = refl
 
 packed : Statics.decoded rows ≡ some items
 packed = refl

@@ -6,7 +6,7 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
 from RattleDenotation.Context use Context, concrete, type_layout
 from RattleDenotation.Denotation use context_of
-from RattleDenotation.Expressions use read_callee
+from RattleDenotation.Expressions use read_callee, read_pointee
 from RattleLanguage.Options use any, bind, ◌>>=◌
 from RattleLanguage.Syntax use
     Arms, BinaryOp, Body, Function, Operand, Rvalue, Statement, Ty, align_of, arm, assign, binary,
@@ -16,10 +16,10 @@ from RattleLanguage.Types use
     Declarations, as_const, compare_concrete, compare_numbers, lookup as term_at, scalar
 from RattleLanguage.Value use Callee, is_signed
 from RattleWasm.Module use Code, Image, Instruction, defined, defined_full
-from RattleWasm.Packed use Table, lookup
+from RattleWasm.Packed use Table, decode, lookup
 from native.Bool use eqb, leb, ltb
 from native.List use get_elem?, length
-from std.Bool use Bool, cond, false, false≢true, not, true
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some, some-injective
 from std.Path use ap, sym, ◌∙◌, ◌≡◌
@@ -39,15 +39,26 @@ abbrev seen : List Slot → Slot → Bool
 seen [] _ = false
 seen (x ∷ xs) y = cond (matches (some x) y) true (seen xs y)
 
--- The first list preserves assignment order. The second is the worklist.
+-- Function indices, the pending worklist and the active element segment.
+-- A direct call and an address use share an instance. Only the latter
+-- also reserves a table slot, in order of first address use.
 abbrev Work : Type 0
-Work = List Slot × List (ℕ × Slot)
+Work = List Slot × List (ℕ × Slot) × List ℕ
 
 abbrev push : Work → Slot → Work
-push w c = (w.0 ++ [ c ], (length w.0, c) ∷ w.1)
+push w c = (w.0 ++ [ c ], (length w.0, c) ∷ w.1, w.2)
 
 abbrev add : Work → Slot → Work
 add w c = cond (seen w.0 c) w (push w c)
+
+abbrev index_of : Slot → List Slot → ℕ
+index_of _ [] = 0
+index_of c (x ∷ xs) = cond (matches (some x) c) 0 (suc (index_of c xs))
+
+abbrev point : Work → Slot → Work
+point w c =
+    let i = index_of c w.0 in
+    let next = add w c in (next.0, next.1, cond (any (eqb i) w.2) w.2 (w.2 ++ [ i ]))
 
 -- Codegen counts writes across the whole function before propagating
 -- constants. An argument or a local with multiple writers is never
@@ -121,6 +132,9 @@ mod _ (ctx : Context) (f : Function) where
     visit k (call _ target _ ⨾ rest) w = do
       c ← read_callee ctx (λ _. none) target
       visit k rest (add w (guest c))
+    visit k (assign _ (Rvalue.function_pointer target) ⨾ rest) w = do
+      c ← read_pointee ctx (λ _. none) target
+      visit k rest (point w (guest c))
     visit k (assign _ (intrinsic map_pages _) ⨾ rest) w = visit k rest (add w mapper)
     visit k (assign _ (intrinsic remap_pages _) ⨾ rest) w = visit k rest (add w remapper)
     visit k (assign _ (intrinsic unmap_pages _) ⨾ rest) w = visit k rest (add w unmapper)
@@ -173,9 +187,48 @@ mod _ (decls : Declarations) (entries : Table) (image : Image) where
     | some c ↦ some c
     | none ↦ elim w.1 [
       | [] ↦ none
-      | (i, next) ∷ rest ↦ bind (expand i next (w.0, rest)) (find n index)
+      | (i, next) ∷ rest ↦ bind (expand i next (w.0, rest, w.2)) (find n index)
     ]
   ]
+
+  -- Resolve every address taken during generation, including operations
+  -- in a branch that is present in the file but not executed on this run.
+  abbrev finish : ℕ → Work → Option (List ℕ)
+  finish _ (slots, [], refs) = some refs
+  finish zero _ = none
+  finish (suc n) (slots, (i, next) ∷ more, refs) =
+      bind (expand i next (slots, more, refs)) (finish n)
+
+-- Without any address expressions the table contains only its null
+-- entry. This case needs no instantiation or traversal of cold calls.
+abbrev mutual
+  takes_address : Body → Bool
+  takes_address skip = false
+  takes_address (assign _ (Rvalue.function_pointer _) ⨾ _) = true
+  takes_address (with_storage _ _ b ⨾ rest) = takes_address b || takes_address rest
+  takes_address (block b ⨾ rest) = takes_address b || takes_address rest
+  takes_address (loop b ⨾ rest) = takes_address b || takes_address rest
+  takes_address (Statement.cond _ left right ⨾ rest) =
+      takes_address left || takes_address right || takes_address rest
+  takes_address (switch _ cases ⨾ rest) = in_arms cases || takes_address rest
+  takes_address (_ ⨾ rest) = takes_address rest
+
+  in_arms : Arms → Bool
+  in_arms (otherwise body) = takes_address body
+  in_arms (arm _ body more) = takes_address body || in_arms more
+
+-- Aligned independently requires every row to decode successfully.
+abbrev uses_table : Table → Bool
+uses_table = any λ row. elim (decode row.1) [ some f ↦ takes_address f.body | none ↦ false ]
+
+abbrev pub elements : Declarations → Table → Image → Option (List ℕ)
+elements _ [] _ = none
+elements decls ((main, bytes) ∷ rest) image =
+    let root = guest (record { id = main; generic_args = [] }) in
+    let table = (main, bytes) ∷ rest in
+    cond (uses_table table)
+      (finish decls table image (length image) ([ support, root, support ], [ (1, root) ], []))
+      (some [])
 
 -- proc_exit and finish occupy indices 0 and 2. They are never ordinary
 -- MIR calls. Index 1 is main and the first direct helper starts at 3.
@@ -183,7 +236,8 @@ abbrev pub resolve : Declarations → Table → Image → ℕ → Option Slot
 resolve _ [] _ _ = none
 resolve decls ((main, bytes) ∷ rest) image index =
     let root = guest (record { id = main; generic_args = [] }) in
-    find decls ((main, bytes) ∷ rest) image index index ([ support, root, support ], [ (1, root) ])
+    find decls ((main, bytes) ∷ rest) image index index
+      ([ support, root, support ], [ (1, root) ], [])
 
 abbrev pub linked : Declarations → Table → Image → ℕ → Slot → Bool
 linked decls entries image i target = matches (resolve decls entries image i) target

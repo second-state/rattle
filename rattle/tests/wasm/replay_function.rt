@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+
+fn first() -> u8 { 23 }
+fn second() -> u8 { 14 }
+
+fn take(_p: fn() -> u8) -> u8 {
+    second()
+}
+
+fn main() -> u8 {
+    take(first) + take(second) + take(first)
+}

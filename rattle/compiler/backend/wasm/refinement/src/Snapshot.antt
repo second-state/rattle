@@ -19,7 +19,7 @@ from RattleWasm.Fragment use Fragment, branch, exposed, request, tree, value, vi
 from RattleWasm.Preview use invoke
 from RattleWasm.ReplayMir use
     advance, blocked, destination, dispatch, hint, lookup, lookups, placement, resolve, resume,
-    silent
+    selected, silent
 from RattleWasm.Serial use TraceMode
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], map, ◌∷◌
@@ -103,6 +103,9 @@ mod _ (limit : ℕ) (p : Program) where
       resumed k ks (perform p.declarations.target 0 (find_thread_local id size align) base w)
   run _ w (request (inl (on_world fence)) k) ks =
       resumed k ks (perform p.declarations.target 0 fence tt w)
+  run base w (branch (fin (suc n)) k) ks =
+      let i = selected (suc n) base in
+      found state (live (k i) ks w) λ j. some (running [ at_node (exposed (k i) j) (stack ks) ] w)
   run _ w (branch (fin zero) k) ks =
       found state (live (k (0, silent)) ks w)
         λ i. some (running [ at_node (exposed (k (0, silent)) i) (stack ks) ] w)

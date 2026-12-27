@@ -1561,7 +1561,45 @@ def check_methods(theory):
             reject_replay(theory, static_claim(module, table, rows, 512, 42), change)
 
 
+def check_function_pointers(theory):
+    with tempfile.TemporaryDirectory() as work:
+        module = Path(work) / "address.wasm"
+        source = ROOT / "tests/wasm/replay_function.rt"
+        table = compile_projected(source, module, 512)
+        if len(table) != 4:
+            raise SystemExit("expected the address-only first function and three direct targets")
+        verify_replay(theory, module, table, 512, 42, exact=118, source=source)
+        body = module.read_bytes()
+        # Both arguments have the same signature and take ignores them.
+        # Even a valid nonzero slot must name the right MIR instance.
+        for before, after, lemma in [
+                ("42 02 10 04", "42 01 10 04", "checked"),
+                ("41 01 0b 02 03 05", "41 01 0b 02 05 03", "encoded")]:
+            if body.count(bytes.fromhex(before)) != 1:
+                raise SystemExit("missing function address or element segment")
+            module.write_bytes(body.replace(bytes.fromhex(before), bytes.fromhex(after)))
+            check_modes(module, 42, trap=False)
+            reject_replay(theory, replay_claim(module, table, 512, 42),
+                          "a different function of the same type", lemma)
+
+        source = ROOT / "tests/wasm/replay_cold_function.rt"
+        table, rows = compile_tables(source, module, 512)
+        verify_statics(theory, module, table, rows, 512, 42, budget=50, source=source)
+        body = module.read_bytes()
+        # The inactive arm takes target's address. Neither a sample exit
+        # nor just the executed calls can detect substituting answer.
+        before = bytes.fromhex("41 01 0b 01 04")
+        if body.count(before) != 1:
+            raise SystemExit("missing the inactive arm's element segment")
+        module.write_bytes(body.replace(before, bytes.fromhex("41 01 0b 01 03")))
+        check_modes(module, 42, trap=False)
+        (theory / "Lib.antt").write_text(static_claim(module, table, rows, 512, 42))
+        reference.expect_failure(theory, "encoded", "sample")
+        print("AnTT rejected the changed element in the inactive branch.")
+
+
 def check_instances(theory):
+    check_function_pointers(theory)
     check_methods(theory)
     # Keep the byte result and the Wasm signature unchanged. The two
     # identity instances have the very same body. Both pointer helpers

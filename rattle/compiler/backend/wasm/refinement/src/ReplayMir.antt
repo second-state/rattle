@@ -24,11 +24,12 @@ from RattleMemory.Memory use MemoryChoice, perform_memory
 from RattleMemory.Proofs.Memory use Disjoint, IfDone, copy_disjoint, if_done-bind, stays_disjoint
 from RattleMemory.Result use Result, assumed, done, ◌>>=◌
 from RattleMemory.ThreadLocals use own_copy
-from RattleTrees.Node use choose, fin, op, ret
+from RattleTrees.Node use Choice, choose, fin, op, ret
 from RattleTrees.Tree use root
 use RattleWasm.Atomics
 from RattleWasm.Serial use
     Admits, BatchFor, TraceMode, TurnFor, append, one, recorded, silent_only, turn
+from native.Bool use leb
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr
@@ -37,6 +38,16 @@ from std.Path use refl, subst, ◌≡◌
 
 pub silent : 0 < 1
 silent = omega
+
+-- A finite branch has n + 1 alternatives. A nonzero address a
+-- for a function pointer selects alternative a - 1. The event check establishes
+-- the bound before spending a Wasm constant on this turn.
+abbrev pub selected : (n i : ℕ) → Choice (fin n)
+selected n i = pick (leb i n) refl
+  where
+    pick : (ok : Bool) → leb i n ≡ ok → Choice (fin n)
+    pick true inside = (i, grind_qf only inside)
+    pick false _ = (0, omega)
 
 abbrev pub Separated : State → Type 0
 Separated (running _ w) = Disjoint w.memory
@@ -141,6 +152,8 @@ mod _ (p : Program) (base : ℕ) (w : World) where
       resume k ks (perform p.declarations.target 0 (find_thread_local id size align) base w)
   dispatch (at_node (op (inl (on_world fence)) k) ks) =
       resume k ks (perform p.declarations.target 0 fence tt w)
+  dispatch (at_node (choose (fin (suc n)) k) ks) =
+      some (running [ at_node (root (k (selected (suc n) base))) ks ] w)
   dispatch (at_node (choose (fin zero) k) ks) =
       some (running [ at_node (root (k (0, silent))) ks ] w)
   dispatch (at_node (ret v) (k ∷ ks)) = some (running [ at_node (root (k v)) ks ] w)
@@ -173,6 +186,8 @@ mod _ (p : Program) (base : ℕ) (w : World) where
         k ks allowed awake
   sound mode (at_node (op (inl (on_world fence)) k) ks) allowed awake =
       performed mode p w fence tt refl (λ d. d) k ks allowed awake
+  sound mode (at_node (choose (fin (suc n)) k) ks) allowed awake =
+      (turn allowed awake (moves (chooses (fin (suc n)) k ks (selected (suc n) base))) refl, λ d. d)
   sound mode (at_node (choose (fin zero) k) ks) allowed awake =
       (turn allowed awake (moves (chooses (fin 0) k ks (0, silent))) refl, λ d. d)
   sound mode (at_node (ret v) (k ∷ ks)) allowed awake =

@@ -11,7 +11,7 @@ from RattleBehavior.Behavior use Source
 from RattleLanguage.Options use only_if, traverse
 from RattleMemory.Result use done
 from RattleWasm.Data use load, separate, valid
-from RattleWasm.File use with_data
+from RattleWasm.File use projected
 use RattleWasm.Machine
 from RattleWasm.Memory use empty
 from RattleWasm.Module use Bytes, Image, Segments
@@ -45,7 +45,11 @@ mod _ (bytes : Bytes) (entries rows : Table) (main stack : ℕ) (items : List It
     (locations : Locations) (code : Image) (root pages : ℕ) (segments : Segments)
     (labels : List Bytes) where
   pub record Checked (claim : Source → Type 0) : Type 0 where
-    pub emitted : with_data code root stack pages segments labels ≡ some bytes
+    pub emitted :
+        projected
+          (src entries main stack items).program.declarations
+          entries code root stack pages segments labels
+        ≡ some bytes
     pub aligned : Aligned entries
     pub packed : decoded rows ≡ some items
     pub declared : declarations rows ≡ some items
@@ -60,7 +64,9 @@ mod _ (bytes : Bytes) (entries rows : Table) (main stack : ℕ) (items : List It
 
   abbrev Verification : (Source → Type 0) → Type 0
   Verification claim =
-      with_data code root stack pages segments labels ≡ some bytes
+      projected (src entries main stack items).program.declarations entries code root stack pages
+          segments labels
+        ≡ some bytes
       → Aligned entries
       → decoded rows ≡ some items
       → declarations rows ≡ some items

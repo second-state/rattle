@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
+
+static FLAG: u8 = 0;
+
+fn target() -> u8 { 17 }
+fn take(_p: fn() -> u8) -> u8 { 0 }
+fn answer() -> u8 { 42 }
+
+fn main() -> u8 {
+    if FLAG == 0 { answer() } else { take(target) }
+}

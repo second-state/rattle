@@ -70,7 +70,7 @@ same_source entries main stack ok =
 
 pub record Certificate (bytes : Bytes) (entries : Table) (main stack : ℕ) (image : Image)
     (root fuel : ℕ) (labels : List Bytes) : Type 1 where
-  pub emitted : File.binary image root stack labels ≡ some bytes
+  pub emitted : File.compiled entries main image root stack labels ≡ some bytes
   pub aligned : Aligned entries
   pub refines : ExecutionOf (source entries main stack) stack image root fuel
 
@@ -94,7 +94,7 @@ certify {entries = entries} {main = main} {stack = stack} {image = image} {root 
 -- still requires an observed successful exit and its byte.
 pub record OverflowCertificate (bytes : Bytes) (entries : Table) (main stack : ℕ) (image : Image)
     (root ticks : ℕ) (labels : List Bytes) : Type 1 where
-  pub emitted : File.binary image root stack labels ≡ some bytes
+  pub emitted : File.compiled entries main image root stack labels ≡ some bytes
   pub aligned : Aligned entries
   pub refines : Overflow (source entries main stack) main stack image root ticks
 
@@ -102,7 +102,7 @@ pub certify_overflow :
     {bytes : Bytes} {entries : Table} {main stack : ℕ} {image : Image} {root ticks : ℕ}
     {labels : List Bytes}
     → Aligned entries
-    → File.binary image root stack labels ≡ some bytes
+    → File.compiled entries main image root stack labels ≡ some bytes
     → Overflow (Command.source entries main stack) main stack image root ticks
     → OverflowCertificate bytes entries main stack image root ticks labels
 certify_overflow {entries = entries} {main = main} {stack = stack} {image = image} {root = root}
@@ -119,7 +119,7 @@ certify_overflow {entries = entries} {main = main} {stack = stack} {image = imag
 -- fair, silent MIR behavior under the compiler's own interpretation.
 pub record DivergenceCertificate (bytes : Bytes) (entries : Table) (main stack : ℕ) (image : Image)
     (root : ℕ) (labels : List Bytes) : Type 1 where
-  pub emitted : File.binary image root stack labels ≡ some bytes
+  pub emitted : File.compiled entries main image root stack labels ≡ some bytes
   pub aligned : Aligned entries
   pub refines : Diverges (source entries main stack) image (Command.initial image root stack)
 
@@ -127,7 +127,7 @@ pub certify_divergence :
     {bytes : Bytes} {entries : Table} {main stack : ℕ} {image : Image} {root : ℕ}
     {labels : List Bytes}
     → Aligned entries
-    → File.binary image root stack labels ≡ some bytes
+    → File.compiled entries main image root stack labels ≡ some bytes
     → Diverges (Command.source entries main stack) image (Command.initial image root stack)
     → DivergenceCertificate bytes entries main stack image root labels
 certify_divergence {entries = entries} {main = main} {stack = stack} {image = image} {root = root}
@@ -145,7 +145,7 @@ certify_divergence {entries = entries} {main = main} {stack = stack} {image = im
 -- one fair MIR run accounting for every Wasm snapshot from launch.
 pub record Verified (bytes : Bytes) (entries : Table) (main stack : ℕ) (image : Image) (root : ℕ)
     (labels : List Bytes) : Type 0 where
-  pub emitted : File.binary image root stack labels ≡ some bytes
+  pub emitted : File.compiled entries main image root stack labels ≡ some bytes
   pub aligned : Aligned entries
   pub behavior :
       Observation.Refines (source entries main stack) image (Command.initial image root stack)

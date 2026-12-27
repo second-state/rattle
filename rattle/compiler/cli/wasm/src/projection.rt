@@ -190,7 +190,7 @@ pub fn project(units: &[Unit], root: ItemId, options: &wasm::Options) -> Result<
         let env = layout.instantiate(&function.generics, &pending[at].1).map_err(missing_argument)?;
         at += 1;
         if !result.iter().any(|entry| entry.0 == id.to_bits()) {
-            if result.len() >= 256 {
+            if result.len() >= 512 {
                 return Err(String::from("error: too many MIR functions in projection"));
             }
             let bytes = encoding::to_payload(packed);
@@ -201,7 +201,11 @@ pub fn project(units: &[Unit], root: ItemId, options: &wasm::Options) -> Result<
             result.push((id.to_bits(), bytes));
         }
         for statement in AllStatements::new(function.body) {
-            if let Statement::Call(_, target, _) = statement {
+            // Taking a function's address also reserves its instance, even
+            // when no direct call visits that function.
+            if let Statement::Call(_, target, _) | Statement::Assign(_, Rvalue::FunctionPointer(target)) =
+                statement
+            {
                 let (next, mut own, args) = match target {
                     FunctionRef::Function(next, args) => (next, Vec::new(), args),
                     FunctionRef::Method(source, trait_id, index, args) => {

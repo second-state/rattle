@@ -4,10 +4,12 @@
 -- discovery order, starting with main and finish. The host uses type 1.
 from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌/◌
 from RattleLanguage.Options use only_if, ◌>>=◌
-from RattleWasm.Command use Refines
+from RattleLanguage.Types use Declarations
+from RattleWasm.Command use Refines, source
+from RattleWasm.Instances use elements
 from RattleWasm.Module use
-    Bytes, Function, Image, LocalType, Segments, Signature, defined_full, exit_host, i32_local,
-    initialized, leb, local_byte, names, signature
+    Bytes, Function, Image, LocalType, Segments, Signature, defined_full, exit_host, i32_local, leb,
+    linked, local_byte, names, signature
 from RattleWasm.Packed use Table
 from native.Bool use eqb, ltb
 from native.List use length
@@ -51,8 +53,8 @@ declarations (f ∷ rest) types = do
   tail ← declarations rest entry.1
   some (tail.0, leb 4 128 entry.0 ++ tail.1)
 
-abbrev pub with_data : Image → (root stack pages : ℕ) → Segments → List Bytes → Option Bytes
-with_data (exit_host ∷ body) root stack pages contents labels = do
+abbrev with_table : List ℕ → Image → (root stack pages : ℕ) → Segments → List Bytes → Option Bytes
+with_table pointers (exit_host ∷ body) root stack pages contents labels = do
   let image = exit_host ∷ body
   _ ←
       only_if
@@ -63,14 +65,30 @@ with_data (exit_host ∷ body) root stack pages contents labels = do
   table ← declarations body [ ([], [ i32_local ]), ([ i32_local ], []) ]
   let types = leb 4 128 (length table.0) ++ signatures table.0
   let ids = leb 4 128 (length body) ++ table.1
-  some (initialized types ids (names labels) (1024 + stack) root pages contents image)
-with_data _ _ _ _ _ _ = none
+  some (linked types ids (names labels) (1024 + stack) root pages contents pointers image)
+with_table _ _ _ _ _ _ _ = none
+
+abbrev pub with_data : Image → (root stack pages : ℕ) → Segments → List Bytes → Option Bytes
+with_data = with_table []
 
 abbrev pub binary : Image → (root stack : ℕ) → List Bytes → Option Bytes
 binary image root stack labels =
     with_data image root stack ((1024 + stack + 65535) / 65536) [] labels
 
+-- Table size and the active segment are determined by the MIR. The
+-- disassembler supplies neither the entries nor their order.
+abbrev pub projected :
+    Declarations → Table → Image → (root stack pages : ℕ) → Segments → List Bytes → Option Bytes
+projected decls entries image root stack pages segments labels = do
+  pointers ← elements decls entries image
+  with_table pointers image root stack pages segments labels
+
+abbrev pub compiled : Table → ℕ → Image → (root stack : ℕ) → List Bytes → Option Bytes
+compiled entries main image root stack labels =
+    projected (source entries main stack).program.declarations entries image root stack
+      ((1024 + stack + 65535) / 65536) [] labels
+
 pub record Certificate (bytes : Bytes) (entries : Table) (main stack : ℕ) (image : Image)
     (root fuel : ℕ) (labels : List Bytes) : Type 1 where
-  pub emitted : binary image root stack labels ≡ some bytes
+  pub emitted : compiled entries main image root stack labels ≡ some bytes
   pub refines : Refines entries main stack image root fuel
