@@ -75,7 +75,7 @@ The machine models `memory.size` and `memory.grow` for one unshared memory32 wit
 
 [GrowthCheck.antt](src/GrowthCheck.antt) connects a MIR mapping request, load and halt to a seven-instruction Wasm fixture. It multiplies the old page count by 65,536 and reads the new page's last byte. A second fixture checks preservation of a sentinel across growth by one, zero and `0xffffffff` pages. The integration test checks both complete binaries and runs them in three WasmEdge modes. The 4 GiB boundary cases run in AnTT only.
 
-These instruction rules cover fresh memory. The [runtime allocator](../../../../library/wasi/src/pages.rt) also maintains free runs, rounds requests, clears reused bytes and reserves the final host page. Standalone growth, bulk fills and bulk copies are synchronization barriers for pure replay.
+These instruction rules cover fresh memory. The [runtime allocator](../../../../library/wasi/src/pages.rt) also maintains free runs, rounds requests, clears reused bytes and reserves the final host page. Standalone growth is a synchronization barrier for pure replay. Bulk fills and copies require a matching request or [checked stack temporaries](#passing-large-values-through-memory).
 
 ### Replaying a compiled page mapping
 
@@ -581,7 +581,32 @@ A unit or zero-sized value takes no parameter or result slots. A leaf returning 
 | [Trait receiver](../../../../tests/wasm/replay_abi_three.rt) | Three words through both a generic function and a method | 102 |
 | [Four words](../../../../tests/wasm/replay_abi_quad.rt) | A change to the unused fourth parameter or result word still exits 42 and fails replay | 74 |
 
-The compiler passes larger aggregates through memory. Relating their implicit address arguments and caller-owned return slots to MIR remains open.
+### Passing large values through memory
+
+For an array or named aggregate larger than 32 bytes the [compiler](../src/calls.rt) passes a memory32 address in an i32 parameter. For a large result the caller pushes an extra address **before** the ordinary arguments. The Wasm signature then has no result words.
+
+[Abi.antt](src/Abi.antt) checks the address, alignment, extent and MIR layout at each call. The `in_slot` theorem gives a `ByteImage` for every byte of the argument. [ReplayEvent.antt](src/ReplayEvent.antt) saves the destination from the caller's stack along with the expected return depth. On that return it checks the actual bytes at the saved address against the MIR result, even if the caller discards the value. Changing a callee local cannot redirect this check. A replay prefix can end with a pending destination only at a failing guard, where [Trap.forced](src/Trap.antt) proves that the next seven steps trap.
+
+The compiler can copy values between temporaries without generating MIR memory requests. To count an access as a delay, replay requires the entire range to lie between the current stack pointer and the stack top at replay entry. It checks the memory bounds and every live MIR block. The `separate` theorem rules out even a one-byte overlap. A bulk copy with a visible endpoint must match a single MIR load or store at that address for the full size. The other endpoint must be private. A bulk fill of a visible block must match a store.
+
+[Memory.antt](src/Memory.antt) proves a little-endian 16-byte round trip and preservation of bytes outside the store. A `v128.load` or `v128.store` checks the complete range before accessing either half. Replay accepts a 16-byte part of a larger MIR transfer and follows its remaining bytes. This covers vector instructions used to copy data. General SIMD expressions remain open.
+
+```sh
+./wasm.sh verify-mir tests/wasm/replay_large_nested.rt build/large.wasm --stack-size 512 --expect 42 --fuel 189
+```
+
+| Program | Checked behavior | Steps |
+|---|---|---:|
+| [Nested returns](../../../../tests/wasm/replay_large_nested.rt) | Two outstanding destinations and a mutable 40-byte record between a u32 and a u64 | 189 |
+| [Two arrays](../../../../tests/wasm/replay_large_multi.rt) | Two indirect arguments separated by a boolean | 198 |
+| [Borrowed array](../../../../tests/wasm/replay_large_borrow.rt) | A load from a caller's live block into private storage | 169 |
+| [Bulk copy](../../../../tests/wasm/replay_large_bulk.rt) | A 72-byte store from a private result into MIR memory | 112 |
+| [Odd length](../../../../tests/wasm/replay_large_tail.rt) | Two unaligned vector copies followed by 4, 2 and 1 bytes | 129 |
+| [Discarded result](../../../../tests/wasm/replay_large_unused.rt) | Verify all returned bytes even though the caller ignores them | 98 |
+| [Ignored argument](../../../../tests/wasm/replay_large_ignore.rt) | Verify the argument even though the callee ignores it | 57 |
+| [Live neighbor](../../../../tests/wasm/replay_large_live.rt) | Preserve a borrowed u64 next to the temporary slots | 113 |
+
+The [tests](../../../../tests/wasm/machine.py) change an unread argument, repeat a returned vector, move a destination above the stack and omit an already-zero byte from a bulk store. All four files still exit 42 and fail replay. With only 112 bytes of stack, the discarded-result program reserves 80 bytes and fails the callee's 48-byte guard.
 
 ### Refusing a frame reservation
 
@@ -759,7 +784,7 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] Certify the complete dynamic-array run from the compiler's packed MIR to the exact Wasm file, including the computed byte returned to the host.
 - [x] Link a variable function list with [mixed i32 and i64 signatures](#passing-wide-values-across-calls) and locals into the full `proc_exit` binary. Check the code of both branches on each build.
 - [x] Check [small aggregate parameters and results](#passing-aggregates-across-calls), including zero-sized values, mixed widths and returned pointers.
-- [ ] Relate the indirect calling convention for aggregates larger than 32 bytes to MIR values.
+- [x] [Relate indirect argument and result slots](#passing-large-values-through-memory) for aggregates larger than 32 bytes to MIR values.
 - [x] [Prove return and overflow bounds](#proving-bounds-for-recursive-calls) for pure calls that descend one rank at each recursive branch.
 - [x] [Compose proved calls with replay](#composing-replay-with-call-proofs) across live memory and multiple call sites in a returning command.
 - [x] [Compose a stack refusal with returning calls](#composing-replay-with-call-proofs) and derive the overflow behavior of the complete command.

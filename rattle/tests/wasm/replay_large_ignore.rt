@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0
+
+fn ignore(_x: [u64; 5]) -> u8 {
+    42
+}
+
+fn main() -> u8 {
+    ignore([1, 2, 3, 4, 5])
+}

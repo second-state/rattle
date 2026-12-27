@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0
+
+fn keep(x: [u64; 5]) -> [u64; 5] {
+    x
+}
+
+fn take(x: &[u64; 5]) -> u8 {
+    let y = keep(*x);
+    if y[4] == 42 { 42 } else { 0 }
+}
+
+fn main() -> u8 {
+    let x = [1u64, 2, 3, 4, 42];
+    take(&x)
+}

@@ -600,8 +600,45 @@ def check_aggregate_calls(theory):
                 reject_replay(theory, static_claim(module, table, rows, 512, 42), change)
 
 
+def check_indirect_calls(theory):
+    cases = [("nested", 189), ("multi", 198), ("borrow", 169), ("bulk", 112),
+             ("tail", 129), ("unused", 98), ("ignore", 57), ("live", 113)]
+    # Each edit leaves the program's exit status unchanged.
+    edits = {
+        # The callee never reads its second word.
+        "ignore": [("42 02 37 03 08", "42 03 37 03 08", "a changed indirect argument")],
+        # The caller discards the entire result. Repeat the first 16 bytes.
+        "unused": [("20 02 fd 00 03 10", "20 02 fd 00 03 00", "a corrupted indirect return"),
+                   ("41 28 6a 20 00 10 03", "41 30 6a 20 00 10 03", "a result above the stack")],
+        # The 72nd byte of the copy into a MIR block is already zero.
+        "bulk": [("6a 41 c8 00 fc 0a", "6a 41 c7 00 fc 0a", "a short bulk store")],
+    }
+    with tempfile.TemporaryDirectory() as work:
+        for name, steps in cases:
+            source = ROOT / f"tests/wasm/replay_large_{name}.rt"
+            module = Path(work) / f"{name}.wasm"
+            table, rows = compile_tables(source, module, 512)
+            if rows:
+                verify_statics(theory, module, table, rows, 512, 42, budget=steps, source=source)
+            else:
+                verify_replay(theory, module, table, 512, 42, budget=steps, exact=steps, source=source)
+            body = module.read_bytes()
+            for before, after, change in edits.get(name, []):
+                if body.count(bytes.fromhex(before)) != 1:
+                    raise SystemExit(f"unexpected indirect code for {change}")
+                module.write_bytes(body.replace(bytes.fromhex(before), bytes.fromhex(after)))
+                check_modes(module, 42, trap=False)
+                reject_replay(theory, replay_claim(module, table, 512, 42), change)
+            if name == "unused":
+                # 80 caller bytes plus 48 callee bytes. A pending result
+                # is abandoned only at the actual failing guard.
+                table = compile_projected(source, module, 112)
+                verify_replay(theory, module, table, 112, "overflow", source=source)
+
+
 def check_aggregates(theory):
     check_aggregate_calls(theory)
+    check_indirect_calls(theory)
     with tempfile.TemporaryDirectory() as work:
         folder = Path(work)
         # A nonzero copy between live blocks uses 8, 4, 2 and 1 bytes,

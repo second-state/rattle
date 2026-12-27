@@ -14,7 +14,8 @@ from RattleWasm.Command use initial, source, starts
 use RattleWasm.Entry
 from RattleWasm.Invariant use MemoryRelation
 from RattleWasm.Machine use
-    Frame, Image, Stack, State as Wasm, Store, active, run, run_after, step, stopped, sub32, trapped
+    Frame, Image, Stack, State as Wasm, Store, active, refusing, run, run_after, step, stopped,
+    sub32, trapped
 from RattleWasm.Module use Code, const, end_block, global_get, if_then, lt_u, sub, unreachable
 from RattleWasm.Packed use Table
 from RattleWasm.Placement use Bases
@@ -23,7 +24,7 @@ from RattleWasm.ReplayMir use Policy, Separated, serial
 from RattleWasm.Serial use moves as scheduled
 from RattleWasm.Simulation use Exits, Move, host, prepend, schedule, success
 from RattleWasm.Termination use finish_as, terminal_status
-from native.Bool use eqb, leb, ltb
+from native.Bool use eqb, ltb
 from native.List use length
 from std.Bool use Bool, false, false≢true, not, true, ◌&&◌
 from std.List use List, [], ◌∷◌
@@ -34,29 +35,8 @@ from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 abbrev pub overflow : State
 overflow = halted (aborted stack_overflow) []
 
--- Recognize the guard before its first instruction. In particular a
--- different unreachable instruction cannot witness stack exhaustion.
-abbrev short : Stack → Code → Bool
-short (top ∷ bottom ∷ _)
-      (global_get zero
-        ∷ global_get (suc zero)
-        ∷ sub
-        ∷ const size
-        ∷ lt_u
-        ∷ if_then
-        ∷ unreachable
-        ∷ end_block
-        ∷ _) =
-    eqb bottom 1024
-    && leb bottom top
-    && ltb top 4294967296
-    && ltb size 4294967296
-    && ltb (sub32 top bottom) size
-short _ _ = false
-
 abbrev pub guard : Wasm → Bool
-guard (active st f _) = elim f.stack [ [] ↦ short st.globals f.code | _ ↦ false ]
-guard _ = false
+guard = refusing
 
 abbrev pub refused : Option State → Wasm → Bool
 refused (some (running [ at_node (op (inl (reserve for_frame)) k) ks ] w)) (active st f back) =

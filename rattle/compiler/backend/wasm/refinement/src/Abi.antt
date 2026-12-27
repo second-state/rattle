@@ -3,21 +3,23 @@
 -- Guest call convention. Signatures list components in source order.
 -- The operand stack puts the final word of the final argument on top.
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
-from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Bytes use Bytes, end_of, in_range
 from RattleLanguage.Layout use Layout, layout_of
-from RattleLanguage.Options use bind, repeat, ◌>>=◌
+from RattleLanguage.Options use all, bind, only_if, repeat, ◌>>=◌
 from RattleLanguage.Syntax use IntTy, Ty, u16, u32, u64, u8
 from RattleLanguage.Types use Concrete, Declarations, array_of, instance_of, scalar
 from RattleLanguage.Value use Value, aggregate, bool, int, ptr, to_bits, uninit, unit
+from RattleMemory.Memory use Block
 from RattleWasm.LinearMemory use ByteImage, matches, represents
-from RattleWasm.Machine use Image, Stack
+from RattleWasm.Machine use Image, Stack, Store
+from RattleWasm.Memory use fits
 from RattleWasm.Module use LocalType, i32_local, i64_local, signature
 from native.Bool use all_below, eqb, leb, ltb, of_all_below
 from native.List use get_elem?, length
-from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
 from std.List use List, [], map, reverse, ◌++◌, ◌∷◌
-from std.Option use Option, none, some
-from std.Path use refl, ◌≡◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use refl, subst, ◌≡◌
 
 -- A small aggregate is its MIR memory image in up to four i64s.
 -- Interior padding is unconstrained. Bytes beyond its end must be zero.
@@ -42,6 +44,70 @@ mod _ (bytes : Bytes) (size start x : ℕ) where
   past_end ok i small outside =
       let here = of_all_below 8 check ok i small in grind_qf only (here, outside)
 
+-- A stack slot introduced by lowering may be used for scratch only
+-- inside the reserved stack and outside every live MIR block.
+pub record Area : Type 0 where
+  pub store : Store
+  pub blocks : List Block
+  pub ceiling : ℕ
+
+abbrev apart : ℕ → ℕ → Block → Bool
+apart a n b = cond b.live (leb (a + n) b.addresses.start || leb (end_of b.addresses) a) true
+
+abbrev pub scratch : Area → ℕ → ℕ → Bool
+scratch r a n = elim r.store.globals [
+  | base ∷ floor ∷ _ ↦
+      eqb floor 1024
+      && leb floor base
+      && leb base a
+      && leb (a + n) r.ceiling
+      && fits r.store.memory a n
+      && all (apart a n) r.blocks
+  | _ ↦ false
+]
+
+-- At any scratch access every byte is outside every live MIR block,
+-- even when the access straddles the boundary between two slots.
+pub separate : (r : Area) (a n : ℕ)
+    → scratch r a n ≡ true
+    → (k : ℕ) (b : Block) → get_elem? r.blocks k ≡ some b
+    → b.live ≡ true
+    → (i : ℕ) → i < n
+    → in_range b.addresses (a + i) ≡ false
+separate r a n ok k b found live i small =
+    let good = at_block r.blocks k (checked r.store.globals refl) found in
+    grind_qf only (good, live, small)
+  where
+    checked : (globals : Stack) → r.store.globals ≡ globals → all (apart a n) r.blocks ≡ true
+    checked (_ ∷ _ ∷ _) same = grind_qf only (rw same at ok)
+    checked [] same = absurd (false≢true (rw same at ok))
+    checked [ _ ] same = absurd (false≢true (rw same at ok))
+
+    at_block : (bs : List Block) (j : ℕ)
+        → all (apart a n) bs ≡ true
+        → get_elem? bs j ≡ some b
+        → apart a n b ≡ true
+    at_block [] _ _ bad = absurd (none-ne-some b bad)
+    at_block (x ∷ _) zero holds here =
+        subst (λ y. apart a n y ≡ true) (some-injective x b here) (grind_qf only holds)
+    at_block (_ ∷ xs) (suc j) holds here = at_block xs j (grind_qf only holds) here
+
+abbrev room : Area → Layout → ℕ → Bool
+room r l a = scratch r a l.size && eqb (a % l.align) 0
+
+mod _ (r : Area) (l : Layout) (bytes : Bytes) (a : ℕ) where
+  abbrev agrees : ℕ → Bool
+  agrees i = matches (bytes i) (r.store.memory.contents (a + i))
+
+  abbrev indirect : Bool
+  indirect = room r l a && all_below l.size agrees
+
+  pub in_slot :
+      indirect ≡ true → (i : ℕ) → i < l.size → ByteImage (bytes i) (r.store.memory.contents (a + i))
+  in_slot ok i small =
+      represents (bytes i) (r.store.memory.contents (a + i))
+        (of_all_below l.size agrees (grind_qf only ok) i small)
+
 abbrev Component : Type 0
 Component = LocalType × (ℕ → Bool)
 
@@ -60,24 +126,27 @@ mod _ (decls : Declarations) where
   abbrev small : Concrete → Option Layout
   small t = bind (layout_of decls t) λ l. cond (leb l.size 32) (some l) none
 
-  abbrev components : Value → Option (List Component)
-  components unit = some []
-  components (bool b) = single i32_local (cond b 1 0)
-  components (int u8 n) = single i32_local (to_bits u8 n)
-  components (int u16 n) = single i32_local (to_bits u16 n)
-  components (int u32 n) = single i32_local (to_bits u32 n)
-  components (int u64 n) = single i64_local (to_bits u64 n)
-  components (int IntTy.i32 n) = single i32_local (to_bits IntTy.i32 n)
-  components (ptr p) = single i64_local p.address
-  components (aggregate t variant fields) = do
-    l ← small t
+  -- Only an argument can carry an address in place of its bytes.
+  -- An indirect result has no Wasm result words.
+  abbrev components : Option Area → Value → Option (List Component)
+  components _ unit = some []
+  components _ (bool b) = single i32_local (cond b 1 0)
+  components _ (int u8 n) = single i32_local (to_bits u8 n)
+  components _ (int u16 n) = single i32_local (to_bits u16 n)
+  components _ (int u32 n) = single i32_local (to_bits u32 n)
+  components _ (int u64 n) = single i64_local (to_bits u64 n)
+  components _ (int IntTy.i32 n) = single i32_local (to_bits IntTy.i32 n)
+  components _ (ptr p) = single i64_local p.address
+  components where_to (aggregate t variant fields) = do
+    l ← layout_of decls t
     bytes ← l.encode 0 (aggregate t variant fields)
-    some (chunks bytes l.size (count l.size))
-  components _ = none
+    cond (leb l.size 32) (some (chunks bytes l.size (count l.size)))
+        (bind where_to λ r. some [ (i32_local, indirect r l bytes) ])
+  components _ _ = none
 
-  abbrev parameters : List Value → Option (List Component)
-  parameters [] = some []
-  parameters (v ∷ vs) = do xs ← components v; ys ← parameters vs; some (xs ++ ys)
+  abbrev parameters : Area → List Value → Option (List Component)
+  parameters _ [] = some []
+  parameters r (v ∷ vs) = do xs ← components (some r) v; ys ← parameters r vs; some (xs ++ ys)
 
   abbrev words : Concrete → Option (List LocalType)
   words t = bind (small t) λ l. some (repeat (count l.size) i64_local)
@@ -125,21 +194,33 @@ mod _ (bytes : Bytes) (size : ℕ) (rest : List Component) where
       let shift : suc n - suc (suc i) ≡ n - suc i = omega in (found.0, found.1, rw shift found.2)
 
 mod _ (decls : Declarations) where
-  abbrev pub calling : Image → ℕ → List Value → Concrete → Stack → Bool
-  calling image index args output stack = elim (bind (get_elem? image index) signature) [
-    | some (params, result) ↦ elim (parameters decls (reverse args)) [
-      | some values ↦ elim (results decls output) [
-        | some types ↦
-            same (reverse params) (map (λ x. x.0) values) && same result types && top values stack
-        | none ↦ false
-      ]
-      | none ↦ false
+  -- The address of an indirect result is the first parameter in the
+  -- signature, below all ordinary arguments on the operand stack.
+  abbrev pub calling : Area → Image → ℕ → List Value → Concrete → Stack → Option (Option ℕ)
+  calling r image index args output stack = do
+    sig ← bind (get_elem? image index) signature
+    values ← parameters decls r (reverse args)
+    _ ← only_if (top values stack) tt
+    let types = map (λ x. x.0) values
+    elim (results decls output) [
+      | some direct ↦ only_if (same (reverse sig.0) types && same sig.1 direct) none
+      | none ↦ do
+        l ← layout_of decls output
+        a ← get_elem? stack (length values)
+        only_if
+            (ltb 32 l.size && same sig.0 (i32_local ∷ reverse types) && same sig.1 [] && room r l a)
+            (some a)
     ]
-    | none ↦ false
-  ]
+
+  abbrev pub returned : Area → ℕ → Value → ℕ → Stack → Bool
+  returned r a (aggregate t variant fields) zero [] =
+      elim (bind (layout_of decls t) λ l.
+        bind (l.encode 0 (aggregate t variant fields))
+          λ bytes. some (ltb 32 l.size && indirect r l bytes a)) [ some ok ↦ ok | none ↦ false ]
+  returned _ _ _ _ _ = false
 
   abbrev pub result : Value → ℕ → Stack → Bool
-  result v n stack = elim (components decls v) [
+  result v n stack = elim (components decls none v) [
     | some [] ↦ elim stack [ [] ↦ eqb n 0 | _ ↦ false ]
     | some values ↦ eqb n (length values) && top values stack
     | none ↦ false

@@ -27,13 +27,14 @@ section id bytes = id ∷ sized bytes
 -- A memory32 word instruction may specify a smaller alignment than its
 -- natural width. The hint is encoded as log2(bytes).
 pub data WordAlignment : Type 0 where
-  align1 align2 align4 align8 : WordAlignment
+  align1 align2 align4 align8 align16 : WordAlignment
 
 abbrev exponent : WordAlignment → ℕ
 exponent align1 = 0
 exponent align2 = 1
 exponent align4 = 2
 exponent align8 = 3
+exponent align16 = 4
 
 -- Parameters, locals and results share the same integer value types.
 -- Local declarations group consecutive runs of each type.
@@ -74,6 +75,8 @@ pub data Instruction : Type 0 where
   load16_with store16_with : WordAlignment → (offset : ℕ) → Instruction
   load32_with store32_with : WordAlignment → (offset : ℕ) → Instruction
   load64_with store64_with : WordAlignment → (offset : ℕ) → Instruction
+  -- A vector is just 16 raw bytes during memory-to-memory copies.
+  load128_with store128_with : WordAlignment → (offset : ℕ) → Instruction
   -- Partial i64 accesses used to pack and unpack aggregate tails.
   load64_8 store64_8 : (offset : ℕ) → Instruction
   load64_16 store64_16 load64_32 store64_32 : WordAlignment → (offset : ℕ) → Instruction
@@ -234,6 +237,8 @@ opcode wrap_i64 = [ 167 ]
 opcode extend_i32_u = [ 173 ]
 opcode memory_copy = [ 252, 10, 0, 0 ]
 opcode memory_fill = [ 252, 11, 0 ]
+opcode (load128_with hint n) = 253 ∷ 0 ∷ exponent hint ∷ leb 4 128 n
+opcode (store128_with hint n) = 253 ∷ 11 ∷ exponent hint ∷ leb 4 128 n
 
 abbrev pub encode : List Instruction → Bytes
 encode [] = [ 11 ]

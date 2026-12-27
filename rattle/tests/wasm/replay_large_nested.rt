@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#[derive(Drop)]
+struct Packet {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    tag: u64,
+}
+
+fn keep(x: Packet) -> Packet {
+    x
+}
+
+fn fill(first: u32, mut x: Packet, last: u64) -> Packet {
+    x.tag = (first as u64) + last;
+    keep(x)
+}
+
+fn main() -> u8 {
+    let v = Packet { a: 1, b: 2, c: 3, d: 4, tag: 5 };
+    let w = fill(20, v, 22);
+    if w.tag == 42 && w.c == 3 { 42 } else { 0 }
+}

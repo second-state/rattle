@@ -68,10 +68,17 @@ word m p = byte m p + 256 * byte m (p + 1) + 65536 * byte m (p + 2) + 16777216 *
 
 abbrev pub word64 : Memory → ℕ → ℕ
 word64 m p =
-    byte m p + 256 * byte m (p + 1) + 65536 * byte m (p + 2) +
-    16777216 * byte m (p + 3) + 4294967296 * byte m (p + 4) +
-    1099511627776 * byte m (p + 5) + 281474976710656 * byte m (p + 6) +
-    72057594037927936 * byte m (p + 7)
+    byte m p
+    + 256 * byte m (p + 1)
+    + 65536 * byte m (p + 2)
+    + 16777216 * byte m (p + 3)
+    + 4294967296 * byte m (p + 4)
+    + 1099511627776 * byte m (p + 5)
+    + 281474976710656 * byte m (p + 6)
+    + 72057594037927936 * byte m (p + 7)
+
+abbrev pub word128 : Memory → ℕ → ℕ
+word128 m p = word64 m p + 18446744073709551616 * word64 m (p + 8)
 
 abbrev pub put : Memory → (address value : ℕ) → Memory
 put m p v = record m { contents = λ q. cond (eqb p q) (v % 256) (m.contents q) }
@@ -87,15 +94,31 @@ abbrev pub digit : ℕ → ℕ → ℕ
 digit n zero = n % 256
 digit n (suc i) = digit (n / 256) i
 
--- Keep a 64-bit store as a single interval. Looking up an unrelated
--- byte then skips all eight digits at once.
-abbrev pub put_word64 : Memory → (address value : ℕ) → Memory
-put_word64 m p v = record m {
-  contents = λ q. cond (leb p q && ltb q (p + 8)) (digit v (q - p)) (m.contents q);
+-- Skip the whole store when looking up an unrelated address.
+abbrev put_digits : ℕ → Memory → (address value : ℕ) → Memory
+put_digits size m p v = record m {
+  contents = λ q. cond (leb p q && ltb q (p + size)) (digit v (q - p)) (m.contents q);
 }
 
-pub written_digit64 : (m : Memory) (p v i : ℕ)
-    → i < 8 → (put_word64 m p v).contents (p + i) ≡ digit v i
+abbrev pub put_word64 : Memory → (address value : ℕ) → Memory
+put_word64 = put_digits 8
+
+abbrev pub put_word128 : Memory → (address value : ℕ) → Memory
+put_word128 = put_digits 16
+
+pub written_digit128 :
+    (m : Memory) (p v i : ℕ) → i < 16 → (put_word128 m p v).contents (p + i) ≡ digit v i
+written_digit128 m p v i small =
+    let hit : leb p (p + i) && ltb (p + i) (p + 16) ≡ true = grind_qf in
+    let shift : p + i - p ≡ i = omega in rw (hit, shift) refl
+
+pub outside128 : (m : Memory) (p v q : ℕ)
+    → leb p q && ltb q (p + 16) ≡ false
+    → (put_word128 m p v).contents q ≡ m.contents q
+outside128 m p v q miss = rw miss refl
+
+pub written_digit64 :
+    (m : Memory) (p v i : ℕ) → i < 8 → (put_word64 m p v).contents (p + i) ≡ digit v i
 written_digit64 m p v i small =
     let hit : leb p (p + i) && ltb (p + i) (p + 8) ≡ true = grind_qf in
     let shift : p + i - p ≡ i = omega in rw (hit, shift) refl
@@ -103,8 +126,7 @@ written_digit64 m p v i small =
 pub read_back16 : (m : Memory) (p v : ℕ) → half (put_half m p v) p ≡ v % 65536
 read_back16 m p v =
     let same : (i : ℕ) → eqb i i ≡ true = λ i. grind_qf in
-    let other : eqb (p + 1) p ≡ false = grind_qf in
-    rw (same (p + 1), same p, other) omega
+    let other : eqb (p + 1) p ≡ false = grind_qf in rw (same (p + 1), same p, other) omega
 
 pub read_back : (m : Memory) (p v : ℕ) → word (put_word m p v) p ≡ v % 4294967296
 read_back m p v =
@@ -121,5 +143,21 @@ read_back64 m p v =
     let hit : leb p p && ltb p (p + 8) ≡ true = grind_qf in
     let shift : p - p ≡ 0 = omega in
     let at = written_digit64 m p v in
-    rw (at 7 omega, at 6 omega, at 5 omega, at 4 omega, at 3 omega, at 2 omega, at 1 omega,
-      hit, shift) omega
+    rw (at 7 omega, at 6 omega, at 5 omega, at 4 omega, at 3 omega, at 2 omega, at 1 omega, hit,
+        shift)
+      omega
+
+-- A 16-byte vector is a bit string. A load after a store preserves
+-- both halves, including the most significant byte of the high half.
+pub read_back128 : (m : Memory) (p v : ℕ)
+    → word128 (put_word128 m p v) p ≡ v % 340282366920938463463374607431768211456
+read_back128 m p v =
+    let hit : leb p p && ltb p (p + 16) ≡ true = grind_qf in
+    let shift : p - p ≡ 0 = omega in
+    let at = written_digit128 m p v in
+    let combine : (i : ℕ) → p + 8 + i ≡ p + (8 + i) = λ _. omega in
+    rw (combine 7, combine 6, combine 5, combine 4, combine 3, combine 2, combine 1, at 15 omega,
+        at 14 omega, at 13 omega, at 12 omega, at 11 omega, at 10 omega, at 9 omega, at 8 omega,
+        at 7 omega, at 6 omega, at 5 omega, at 4 omega, at 3 omega, at 2 omega, at 1 omega, hit,
+        shift)
+      omega

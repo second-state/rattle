@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
+
+fn pick(a: [u64; 5], flag: bool, b: [u64; 5]) -> [u64; 5] {
+    if flag { a } else { b }
+}
+
+fn main() -> u8 {
+    let x = pick([0u64; 5], false, [42u64; 5]);
+    if x[4] == 42 { 42 } else { 0 }
+}

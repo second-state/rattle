@@ -106,6 +106,8 @@ For [commands with statics](refinement/README.md#loading-statics-and-active-data
 
 [Aggregate calls](refinement/README.md#passing-aggregates-across-calls) check zero to four i64 words per value against the MIR layout, including mixed signatures and calls returning a pointer field.
 
+For [larger values](refinement/README.md#passing-large-values-through-memory), replay checks the bytes at each indirect argument and remembers the caller's destination across nested calls. It checks 16-byte vector transfers and bulk copies between stack temporaries and MIR blocks.
+
 [Named aggregates](refinement/README.md#checking-named-type-layouts) carry their packed type definitions into the MIR layout engine. Replay checks field accesses on the stack, in static data and in mapped memory, including nested generic fields and explicit field reordering.
 
 For [aggregate copies](refinement/README.md#copying-an-aggregate-across-live-blocks), replay matches one MIR access to a sequence of Wasm loads or stores. It checks every part's width and effective address, including writes that leave the bytes unchanged.

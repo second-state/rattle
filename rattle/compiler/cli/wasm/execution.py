@@ -46,6 +46,7 @@ MEMORY = {
     "i64.load16_u": ("load64_16", 2), "i64.store16": ("store64_16", 2),
     "i64.load32_u": ("load64_32", 4), "i64.store32": ("store64_32", 4),
     "i64.load": ("load64_with", 8), "i64.store": ("store64_with", 8),
+    "v128.load": ("load128_with", 16), "v128.store": ("store128_with", 16),
 }
 
 
@@ -69,7 +70,7 @@ def instruction(line):
                 raise ValueError(f"invalid memory argument in {line}")
             fields[kind] = int(value)
         align = fields.get("align", width)
-        if align not in (1, 2, 4, 8) or align > width:
+        if align not in (1, 2, 4, 8, 16) or align > width:
             raise ValueError(f"invalid alignment in {line}")
         hint = f" align{align}" if width > 1 else ""
         return f"{name}{hint} {fields.get('offset', 0)}"
@@ -196,6 +197,7 @@ from RattleWasm.Execution use Gives, exit_of, outcome
 from RattleWasm.File use binary
 from RattleWasm.Machine use State, elapsed, run, same_end, within
 from RattleWasm.Module use
+    align16, load128_with, store128_with,
     Bytes, Image, add, add64, align1, align2, align4, align8, and32, and64, block, br, br_if, br_table,
     call, clz32, clz64, const, const64, ctz32, ctz64, defined, defined_full, defined_typed, discard,
     div_u, div_u64, end_block, eq, eq64, eqz, eqz64, exit_host, extend_i32_u, ge_u, ge_u64, global_get,

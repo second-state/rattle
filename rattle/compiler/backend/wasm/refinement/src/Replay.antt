@@ -18,12 +18,12 @@ use RattleWasm.Entry
 from RattleWasm.Execution use Gives, exit_of, outcome
 from RattleWasm.Invariant use MemoryRelation, Relation
 from RattleWasm.LinearMemory use BlockImage, matches, released, represents
-from RattleWasm.Machine use Frame, Image, State as Wasm, Store, active, run, step
+from RattleWasm.Machine use Frame, Image, State as Wasm, Store, active, refusing, run, step
 from RattleWasm.Memory use Memory, fits
 from RattleWasm.Module use call, defined, defined_full, return
 from RattleWasm.Packed use Table
 from RattleWasm.Placement use Bases, infer, propose, supplied
-from RattleWasm.ReplayEvent use Action, Transfer, decide, idle, move, reject, wait
+from RattleWasm.ReplayEvent use Action, Transfer, decide, free, idle, move, reject, tracking, wait
 from RattleWasm.ReplayMir use Policy, PolicyFor, Separated, immediate, serial
 from RattleWasm.Serial use BatchFor, TraceMode, moves, silent_only
 from RattleWasm.Simulation use Path, allowed, completed, last, segment, simulate_path
@@ -100,8 +100,8 @@ schedule policy _ _ = policy
 
 abbrev pub action : Declarations → Table → Image → ℕ → Bases → State → Wasm → Transfer → Action
 action decls entries code fuel bases (running [ t ] w) (active st f back) pending =
-    decide decls entries code t f back bases (propose code fuel (active st f back) w.memory t)
-      pending
+    decide decls entries code t st w.memory f back bases
+      (propose code fuel (active st f back) w.memory t) pending
 action _ _ _ _ _ (halted _ _) _ idle = wait idle
 action _ _ _ _ _ _ _ _ = reject
 
@@ -151,6 +151,20 @@ pub forced : (s : Wasm) (next : Wasm → Option State) → force s next ≡ next
 forced (active _ _ _) _ = refl
 forced _ _ = refl
 
+-- An ordinary cut cannot discard partially transferred bytes or an
+-- expected return buffer. At a failing stack guard the callee never
+-- returns (Trap.forced), so there is no result to compare.
+abbrev finished : Wasm → Transfer → Bool
+finished _ idle = true
+finished _ (tracking _ [] free) = true
+finished s (tracking _ (_ ∷ _) free) = refusing s
+finished _ _ = false
+
+abbrev exhausted : Bases → Bool
+exhausted infer = true
+exhausted (supplied []) = true
+exhausted _ = false
+
 -- Only a previous segment can pay for a delay. At the initial state the
 -- first Wasm step must coincide with the first real MIR scheduling step.
 abbrev pub scan : {mode : TraceMode} {p : Program}
@@ -163,9 +177,7 @@ abbrev pub scan : {mode : TraceMode} {p : Program}
     → Wasm
     → Cursor
     → Option State
-scan _ _ _ _ zero _ _ (cursor idle infer m) = some m
-scan _ _ _ _ zero _ _ (cursor idle (supplied []) m) = some m
-scan _ _ _ _ zero _ _ _ = none
+scan _ _ _ _ zero _ s (cursor pending bases m) = only_if (finished s pending && exhausted bases) m
 scan {p = p} check policy entries code (suc n) delay st (cursor pending bases m) = force st λ s.
     let tick = expose m λ current.
       guarded check (schedule policy code s).take delay bases current s
@@ -291,13 +303,9 @@ mod _ {mode : TraceMode} {p : Program} {code : Image} (c : ContinuationFor mode 
         → replay_from policy entries code ticks delay pending bases m s ≡ some end
         → (Separated end → c.holds end (run code ticks s))
         → Pending delay m s
-    continue _ zero delay idle infer m s end apart same tail =
-        here delay (
-          rw (some-injective m end same) (tail (subst Separated (some-injective m end same) apart)))
-    continue _ zero delay idle (supplied []) m s end apart same tail =
-        here delay (
-          rw (some-injective m end same) (tail (subst Separated (some-injective m end same) apart)))
-    continue _ zero _ _ _ _ _ end _ bad _ = absurd (none-ne-some end bad)
+    continue _ zero delay pending bases m s end apart ok tail =
+        let same = (only_if_found (finished s pending && exhausted bases) m ok).1 in
+        here delay (rw same (tail (subst Separated same apart)))
     continue entries (suc n) delay pending bases m s end apart ok tail =
         let later = step code s in
         let plan = action p.declarations entries code n bases m s pending in

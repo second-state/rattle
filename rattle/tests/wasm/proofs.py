@@ -156,6 +156,12 @@ def main():
                   "rotated_right 64 a b", "rotate_high")
     reject_change("machine", "Machine", "push (leading 32 a", "push (trailing 32 a", "leading32")
     reject_change("machine", "Abi", "eqb (octet x i) 0", "true", "outside")
+    reject_change("machine", "Abi", "leb (a + n) b.addresses.start", "leb a b.addresses.start",
+                  "separate", diagnostic="NoProofFound")
+    reject_change("machine", "Machine", "read 16 word128", "read 8 word128",
+                  "vector_read_oob", diagnostic="RewriteNoOccurrence")
+    reject_change("machine", "Machine", "write 16 put_word128", "write 8 put_word128",
+                  "vector_write_oob", diagnostic="RewriteNoOccurrence")
     reject_change("machine", "ReplayEvent", "classify memory_grow = barrier",
                   "classify memory_grow = silent", "growth_barrier")
     reject_change("machine", "ReplayEvent", "classify memory_copy = barrier",

@@ -5,16 +5,18 @@
 from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌≤◌
 from RattleLanguage.Bits use bit_at, count_places, rotated_right
 from RattleWasm.Memory use
-    Memory, byte, copy, extend, fill, fits, half, put, put_half, put_word, put_word64, word, word64
+    Memory, byte, copy, extend, fill, fits, half, put, put_half, put_word, put_word128, put_word64,
+    word, word128, word64
 from RattleWasm.Module use
-    Instruction, add, add64, and32, and64, block, br, br_if, br_table, call, clz32, clz64, const,
-    const64, ctz32, ctz64, defined_full, discard, div_u, div_u64, end_block, eq, eq64, eqz, eqz64,
-    extend_i32_u, ge_u, ge_u64, global_get, global_set, gt_u, gt_u64, if_then, le_u, le_u64,
-    load16_with, load32_with, load64_with, load8, local_count, local_get, local_set, local_tee,
-    loop, lt_u, lt_u64, memory_copy, memory_fill, memory_grow, memory_op, memory_size, mul, mul64,
-    ne, ne64, nop, or32, or64, otherwise, popcnt32, popcnt64, rem_u, rem_u64, return, rotl32,
-    rotl64, rotr32, rotr64, select, shl32, shl64, shr_u32, shr_u64, store16_with, store32_with,
-    store64_with, store8, sub, sub64, unreachable, wrap_i64, xor32, xor64
+    Instruction, WordAlignment, add, add64, and32, and64, block, br, br_if, br_table, call, clz32,
+    clz64, const, const64, ctz32, ctz64, defined_full, discard, div_u, div_u64, end_block, eq, eq64,
+    eqz, eqz64, extend_i32_u, ge_u, ge_u64, global_get, global_set, gt_u, gt_u64, if_then, le_u,
+    le_u64, load128_with, load16_with, load32_with, load64_with, load8, local_count, local_get,
+    local_set, local_tee, loop, lt_u, lt_u64, memory_copy, memory_fill, memory_grow, memory_op,
+    memory_size, mul, mul64, ne, ne64, nop, or32, or64, otherwise, popcnt32, popcnt64, rem_u,
+    rem_u64, return, rotl32, rotl64, rotr32, rotr64, select, shl32, shl64, shr_u32, shr_u64,
+    store128_with, store16_with, store32_with, store64_with, store8, sub, sub64, unreachable,
+    wrap_i64, xor32, xor64
 pub from RattleWasm.Module use Code, Function, Image, defined, exit_host
 from native.Bool use eqb, leb, ltb
 from native.List use drop, get_elem?, length, set, take
@@ -64,6 +66,30 @@ frame code locals result = record {
 
 abbrev pub sub32 : ℕ → ℕ → ℕ
 sub32 a b = (a + 4294967296 - b) % 4294967296
+
+-- Recognize the guard before its first instruction. In particular a
+-- different unreachable instruction cannot witness stack exhaustion.
+abbrev short_frame : Stack → Code → Bool
+short_frame (top ∷ bottom ∷ _)
+      (global_get zero
+        ∷ global_get (suc zero)
+        ∷ sub
+        ∷ const size
+        ∷ lt_u
+        ∷ if_then
+        ∷ unreachable
+        ∷ end_block
+        ∷ _) =
+    eqb bottom 1024
+    && leb bottom top
+    && ltb top 4294967296
+    && ltb size 4294967296
+    && ltb (sub32 top bottom) size
+short_frame _ _ = false
+
+abbrev pub refusing : State → Bool
+refusing (active st f _) = elim f.stack [ [] ↦ short_frame st.globals f.code | _ ↦ false ]
+refusing _ = false
 
 -- Scan to the matching end, or to an else at the same depth when
 -- entering the false arm. A missing delimiter cannot act as a return.
@@ -254,10 +280,12 @@ mod _ (image : Image) (store : Store) (f : Frame) (callers : List Frame) where
   dispatch (load16_with _ offset) (a ∷ xs) = read 2 half (a + offset) xs
   dispatch (load32_with _ offset) (a ∷ xs) = read 4 word (a + offset) xs
   dispatch (load64_with _ offset) (a ∷ xs) = read 8 word64 (a + offset) xs
+  dispatch (load128_with _ offset) (a ∷ xs) = read 16 word128 (a + offset) xs
   dispatch (store8 offset) (x ∷ a ∷ xs) = write 1 put (a + offset) x xs
   dispatch (store16_with _ offset) (x ∷ a ∷ xs) = write 2 put_half (a + offset) x xs
   dispatch (store32_with _ offset) (x ∷ a ∷ xs) = write 4 put_word (a + offset) x xs
   dispatch (store64_with _ offset) (x ∷ a ∷ xs) = write 8 put_word64 (a + offset) x xs
+  dispatch (store128_with _ offset) (x ∷ a ∷ xs) = write 16 put_word128 (a + offset) x xs
   dispatch block _ = open_label store f callers f.code (seek false 0 f.code)
   dispatch loop _ = open_label store f callers f.code (after (loop ∷ f.code))
   dispatch if_then (x ∷ xs) =
@@ -278,6 +306,16 @@ mod _ (image : Image) (store : Store) (f : Frame) (callers : List Frame) where
   dispatch (call id) _ = invoke store f callers (get_elem? image id)
   dispatch return xs = leave store callers f.results xs
   dispatch _ _ = invalid
+
+  vector_read_oob : (hint : WordAlignment) (a n : ℕ) (xs : Stack)
+      → fits store.memory (a + n) 16 ≡ false
+      → dispatch (load128_with hint n) (a ∷ xs) ≡ stopped store trapped
+  vector_read_oob hint a n xs miss = rw miss refl
+
+  vector_write_oob : (hint : WordAlignment) (a n x : ℕ) (xs : Stack)
+      → fits store.memory (a + n) 16 ≡ false
+      → dispatch (store128_with hint n) (x ∷ a ∷ xs) ≡ stopped store trapped
+  vector_write_oob hint a n x xs miss = rw miss refl
 
   divide_zero : (n : ℕ) (xs : Stack) → dispatch div_u (0 ∷ n ∷ xs) ≡ stopped store trapped
   divide_zero n xs = refl

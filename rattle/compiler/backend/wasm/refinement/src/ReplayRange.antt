@@ -10,7 +10,7 @@ from RattleMemory.Memory use Block
 from RattleWasm.Machine use Image, State as Wasm, active, step
 from RattleWasm.Memory use Memory, fits
 from RattleWasm.Packed use Table
-from RattleWasm.Placement use Bases, infer, supplied
+from RattleWasm.Placement use Bases
 from RattleWasm.Replay use
     Cursor, Guard, action, cursor, exposed, forced, guarded, present, replay_with, same_byte, scan,
     schedule, sync
@@ -131,9 +131,7 @@ mod _ {a b c : Guard} (unite : Combine a b c) (end : State) where
         → scan a policy entries code ticks delay s cur ≡ some end
         → scan b policy entries code ticks delay s cur ≡ some end
         → scan c policy entries code ticks delay s cur ≡ some end
-    join zero _ _ (cursor idle infer _) ok _ = ok
-    join zero _ _ (cursor idle (supplied []) _) ok _ = ok
-    join zero _ _ _ bad _ = absurd (none-ne-some end bad)
+    join zero _ _ (cursor _ _ _) ok _ = ok
     join (suc n) delay s (cursor pending bases m) x y =
         let next = λ (g : Guard). scan g policy entries code n true (step code s) in
         let plan = action p.declarations entries code n bases m s pending in

@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
+
+fn keep(x: [u8; 39]) -> [u8; 39] {
+    x
+}
+
+fn main() -> u8 {
+    let x = keep([42u8; 39]);
+    x[38]
+}
