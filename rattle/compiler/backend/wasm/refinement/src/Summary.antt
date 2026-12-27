@@ -1,0 +1,229 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Interleave replay and independently proved segments, retaining both
+-- actual machine states. A segment pays for at least one instruction
+-- and takes at least one real MIR scheduling step.
+from Prim.Native.Nat use zero, suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleDenotation.Program use Program
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found
+from RattleMachine.Machine use State
+from RattleWasm.Command use ExecutionOf, initial, source
+from RattleWasm.Countdown use chain
+use RattleWasm.Entry
+from RattleWasm.Execution use End, exit_of, outcome
+from RattleWasm.Invariant use MemoryRelation, Relation
+from RattleWasm.Machine use Frame, Image, State as Wasm, Store, active, run, run_after, steady, step
+from RattleWasm.Packed use Table
+from RattleWasm.Placement use Bases, infer
+from RattleWasm.Replay use Continuation, Pending, conclude, gives, prefix, replay
+from RattleWasm.ReplayMir use Separated
+from RattleWasm.Serial use move
+from RattleWasm.Simulation use Exits, Move, Path, completed, host, last, segment, success
+from RattleWasm.Status use expected
+from std.Bool use Bool, false, false≢true, true
+from std.List use List
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Pair : Type 0
+Pair = State × Wasm
+
+pub data Advances (p : Program) (code : Image) (delay : ℕ) : State → Wasm → Pair → Type 0 where
+  advance : {m after : State} {st : Store} {f : Frame} {back : List Frame} {end : Wasm}
+      → MemoryRelation m (active st f back)
+      → Move p m after
+      → Separated after
+      → run code (suc delay) (active st f back) ≡ end
+      → Advances p code delay m (active st f back) (after, end)
+
+pub record Summary (p : Program) (code : Image) : Type 0 where
+  pub delay : ℕ
+  pub apply : State → Wasm → Option Pair
+  pub sound : (m : State) (s : Wasm) (end : Pair)
+      → Separated m
+      → apply m s ≡ some end
+      → Advances p code delay m s end
+
+-- Stop replay only at an idle transfer boundary. The remainder can
+-- begin with quiet Wasm instructions paid for by the previous segment.
+pub data Plan (p : Program) (code : Image) : Type 0 where
+  final : ℕ → Bases → Plan p code
+  through : ℕ → Bases → Summary p code → Plan p code → Plan p code
+
+mod _ {p : Program} {code : Image} where
+  abbrev pub ticks : Plan p code → ℕ
+  ticks (final n _) = n
+  ticks (through n _ rule rest) = n + (suc rule.delay + ticks rest)
+
+  mod _ (entries : Table) where
+    abbrev pub check : Plan p code → Bool → State → Wasm → Option Pair
+    check (final n bases) delay m s =
+        bind (replay p entries code n delay bases m s) λ after. some (after, run code n s)
+    check (through n bases rule rest) delay m s =
+        bind (replay p entries code n delay bases m s)
+          λ here. bind (rule.apply here (run code n s)) λ more. check rest true more.0 more.1
+
+-- The same composition works for both exit and refusal paths.
+pub record Target (p : Program) (code : Image) : Type 1 where
+  pub holds : Relation
+  pub extend : {m after : State} {st : Store} {f : Frame} {back : List Frame}
+      → MemoryRelation m (active st f back)
+      → Move p m after
+      → (d : ℕ) → holds after (run code d (step code (active st f back)))
+      → holds m (active st f back)
+
+mod _ {p : Program} {code : Image} (target : Target p code) where
+  abbrev pub continuation : Continuation p code
+  continuation = record { holds = target.holds; extend = λ mem turn. target.extend mem (move turn) }
+
+  -- Combine the delay internal to a summary with the delay of the tail.
+  prepend : {m : State} {s : Wasm} {next : Pair} (d b : ℕ) (end : Wasm)
+      → Advances p code d m s next
+      → (Separated next.0 → (run code b next.1 ≡ end) × Pending continuation true next.0 next.1)
+      → (run code (suc d + b) s ≡ end) × target.holds m s
+  prepend {s = s} d b end (advance mem steps apart reaches) tail =
+      let pair = tail apart in
+      let extra = pair.1.0 in
+      let same = run_after code d extra (step code s) ∙ ap (run code extra) reaches in
+      (chain code (suc d) b s reaches pair.0,
+        target.extend mem steps (d + extra) (subst (target.holds _) (sym same) pair.1.1))
+
+  mod _ (entries : Table) where
+    -- Disjointness flows forward, while the path is assembled backwards.
+    separate : (n : ℕ) (delay : Bool) (bases : Bases) (m : State) (s : Wasm) (end : State)
+        → Separated m
+        → replay p entries code n delay bases m s ≡ some end
+        → Separated end
+    separate n delay bases m s end apart ok =
+        let keep : Continuation p code = record {
+          holds = λ _ _. Separated end;
+          extend = λ _ _ _ a. a;
+        } in
+        let result = prefix keep entries n delay bases m s end apart ok λ a. a in get delay result
+      where
+        get : (b : Bool)
+            → Pending {p = p} {code = code}
+                (record { holds = λ _ _. Separated end; extend = λ _ _ _ a. a })
+                b m s
+            → Separated end
+        get false a = a
+        get true a = a.1
+
+    pub follow : (plan : Plan p code) (delay : Bool) (m : State) (s : Wasm) (end : Pair)
+        → Separated m
+        → check entries plan delay m s ≡ some end
+        → (Separated end.0 → target.holds end.0 end.1)
+        → (run code (ticks plan) s ≡ end.1) × Pending continuation delay m s
+    follow (final n bases) delay m s end apart ok tail =
+        let pair =
+          bind_found (replay p entries code n delay bases m s) (λ after. some (after, run code n s))
+            ok in
+        let same = some-injective (pair.0, run code n s) end pair.2 in
+        let close = subst (λ q. Separated q.0 → target.holds q.0 q.1) (sym same) tail in
+        (ap (λ q. q.1) same,
+          prefix continuation entries n delay bases m s pair.0 apart pair.1 close)
+    follow (through n bases rule rest) delay m s end apart ok tail =
+        let mid = run code n s in
+        let resume = λ (more : Pair). check entries rest true more.0 more.1 in
+        let first =
+          bind_found (replay p entries code n delay bases m s)
+            (λ here. bind (rule.apply here mid) resume) ok in
+        let part = bind_found (rule.apply first.0 mid) resume first.2 in
+        let disjoint = separate n delay bases m s first.0 apart first.1 in
+        let proof = rule.sound first.0 mid part.0 disjoint part.1 in
+        let next =
+          prepend rule.delay (ticks rest) end.1 proof
+            λ separated. follow rest true part.0.0 part.0.1 end separated part.2 tail in
+        (run_after code n (suc rule.delay + ticks rest) s ∙ next.0,
+          prefix continuation entries n delay bases m s first.0 apart first.1 λ _. next.1)
+
+abbrev pub observe : Option Pair → Option (State × Option End)
+observe none = none
+observe (some (m, s)) = some (m, outcome s)
+
+pub prove :
+    (entries : Table) (main stack : ℕ) (code : Image) (start n : ℕ)
+    (plan : Plan (source entries main stack).program code)
+    → n < 256
+    → let src = source entries main stack in
+      let entry = initial code start stack in
+      observe (check entries plan false (Entry.initial main) entry)
+        ≡ some (last n, some (expected (1024 + stack) n))
+      → (exec : ExecutionOf src stack code start (ticks plan)) × (exec.code ≡ n)
+prove entries main stack code start n plan bound ok =
+    go (check entries plan false (Entry.initial main) (initial code start stack)) refl ok
+  where
+    p : Program
+    p = (source entries main stack).program
+
+    entry : Wasm
+    entry = initial code start stack
+
+    go : (r : Option Pair)
+        → check entries plan false (Entry.initial main) entry ≡ r
+        → observe r ≡ some (last n, some (expected (1024 + stack) n))
+        → (exec : ExecutionOf (source entries main stack) stack code start (ticks plan))
+          × (exec.code ≡ n)
+    go none _ bad = absurd (none-ne-some _ bad)
+    go (some (m, s)) checked same =
+        let equal = some-injective (m, outcome s) (last n, some (expected (1024 + stack) n)) same in
+        let final = ap (λ q. q.1) equal in
+        let exit = exit_of s n (rw final (gives (1024 + stack) n)) in
+        let path : Path p code m s =
+          subst (λ q. Path p code q s) (sym (ap (λ q. q.0) equal)) (completed bound exit) in
+        let rule : Target p code = record { holds = Path p code; extend = segment } in
+        let result =
+          follow rule entries plan false (Entry.initial main) entry (m, s)
+            (λ _ _ _ has _. absurd (false≢true has)) checked λ _. path in
+        conclude entries main stack code start n (ticks plan) bound result.1
+          (ap outcome result.0 ∙ final)
+
+-- Propose a plan by inspecting just the Wasm machine. Only 'check'
+-- validates the proposal on both sides. A bad prediction cannot supply
+-- an execution, even if it happens to predict the right exit byte.
+mod _ {p : Program} {code : Image} where
+  abbrev pub Picker : Type 0
+  Picker = Wasm → Option (Summary p code × Wasm)
+
+  abbrev pub prefer : Picker → Picker → Picker
+  prefer a b s = elim (a s) [ none ↦ b s | some hit ↦ some hit ]
+
+  abbrev scan : Picker → ℕ → ℕ → Wasm → Plan p code
+  scan _ zero count _ = final count infer
+  scan pick (suc fuel) count (active st f back) =
+      let s = active st f back in
+      elim (pick s) [
+        | none ↦ scan pick fuel (suc count) (step code s)
+        | some (rule, next) ↦ through count infer rule (scan pick fuel 0 next)
+      ]
+  scan _ _ count _ = final count infer
+
+  abbrev pub replayed : Plan p code → ℕ
+  replayed (final n _) = n
+  replayed (through n _ _ rest) = n + replayed rest
+
+  -- Keep the large instruction budget out of the replay simplifier.
+  -- Count each summarized invocation once while constructing the plan.
+  abbrev work : Plan p code → ℕ
+  work (final n _) = n
+  work (through n _ _ rest) = n + suc (work rest)
+
+  abbrev pub plan : Picker → ℕ → Wasm → Plan p code
+  plan pick fuel s = scan pick (work (scan pick fuel 0 s)) 0 s
+
+-- 'plan' spends one search step at a summarized call. Bound its actual
+-- duration separately, including every instruction of every such call.
+pub stable : (code : Image) (s : Wasm) (duration budget n : ℕ)
+    → duration ≤ budget
+    → Exits (run code duration s) n
+    → run code duration s ≡ run code budget s
+stable code s duration budget n small reached =
+    let same : duration + (budget - duration) ≡ budget = omega in
+    let later = run_after code duration (budget - duration) s in
+    let end = run code duration s in
+    sym (rw same at later ∙ steady code (budget - duration) end (fixed reached))
+  where
+    fixed : {s : Wasm} {n : ℕ} → Exits s n → step code s ≡ s
+    fixed success = refl
+    fixed host = refl

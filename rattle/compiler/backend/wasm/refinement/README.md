@@ -261,7 +261,28 @@ Replay covers a concrete run of each closed command. The general theorem is cond
 | At least `16 × (n + 1)` bytes | `29 × n + 26` | Resume the caller with the base-case byte |
 | Exactly `k` whole frames of 16 bytes fit, with `k ≤ n` | `21 × k + 8` | Trap with the stack pointer lowered by `16 × k` bytes and MIR aborted with `stack_overflow` |
 
-The [integration test](../../../../tests/wasm/machine.py) checks the projected function body and the compiled Wasm definition, transports the bounds to the compiler's MIR semantics and verifies the entire encoded file. Changing the decrement on either side invalidates the bounds even when the command takes the other branch. The theorem covers the helper for every input. The caller still uses concrete replay. Recursion with multiple children or mutations of shared memory needs additional rules.
+The [integration test](../../../../tests/wasm/machine.py) checks the projected function body and the compiled Wasm definition, transports the bounds to the compiler's MIR semantics and verifies the entire encoded file. Changing the decrement on either side invalidates the bounds even when the command takes the other branch. Recursion with multiple children or mutations of shared memory needs additional rules.
+
+### Composing replay with call proofs
+
+Use `--summarize` with `--expect` to apply the descending-call theorem inside a command. The flag requires at least one successful application. The fuel budget still covers every Wasm instruction, including those accounted for by induction.
+
+```sh
+./wasm.sh verify-mir tests/wasm/replay_tree.rt build/tree.wasm --stack-size 64 --expect 42 --summarize --fuel 147
+./wasm.sh recheck-mir tests/wasm/replay_tree.rt build/tree.wasm --stack-size 64 --expect 42 --summarize --fuel 147
+python3 -B tests/wasm/replay.py tests/wasm/replay_tree.rt --expect 42 --summarize
+```
+
+[Summary.antt](src/Summary.antt) combines any number of replayed instruction sequences with independently proved segments. Each segment supplies at least one actual MIR move and a positive number of Wasm steps. It must start with matching live memory and leave disjoint MIR blocks. Replay cannot stop halfway through a split transfer. The proof composes the time spent in the segment with the following silent instructions and derives the same `ExecutionOf` and sampled behavior as ordinary replay.
+
+The driver proposes helpers from self-calls with a constant base case. AnTT checks each selected definition against the full packed body and instruction sequence. [SummaryCall.antt](src/SummaryCall.antt) reads the argument and continuation from the running Wasm machine. At each proposed call it checks the actual MIR target, typed argument, Wasm index, stack capacity, caller depths and live bytes. It resumes both callers with the proved result. A mismatch fails verification. The report lists the proposed helpers in `recursive_helpers`.
+
+| Test | Total Wasm steps | Individually replayed steps |
+|---|---:|---:|
+| Argument 4,096 loaded from the caller's live word, followed by a read of its tag | 118,873 | 63 |
+| Successive calls with arguments 128, 0 and 256 | 11,269 | 55 |
+
+Both tests exit with 42 in the interpreter, JIT and AOT. The first rejects a budget of 118,872. The second rejects changing only the second MIR argument from 0 to 1, which preserves the final byte.
 
 ### Copying an aggregate across live blocks
 
@@ -446,7 +467,8 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] Certify the complete dynamic-array run from the compiler's packed MIR to the exact Wasm file, including the computed byte returned to the host.
 - [x] Link a variable function list with [mixed i32 and i64 signatures](#passing-wide-values-across-calls) and locals into the full `proc_exit` binary. Check the code of both branches on each build.
 - [x] [Prove return and overflow bounds](#proving-bounds-for-recursive-calls) for pure calls that descend one rank at each recursive branch.
-- [ ] Compose recursive bounds with replay of the caller and extend them to multiple children and stateful recursion.
+- [x] [Compose proved calls with replay](#composing-replay-with-call-proofs) across live memory and multiple call sites in a returning command.
+- [ ] Use compositional call proofs for short-stack commands, multiple recursive children and stateful recursion.
 - [ ] Connect heap allocation and data segments to ordinary compiled commands.
 - [x] [Observe the whole pure execution](#observing-the-full-execution) through one fair MIR run for every nondecreasing, unbounded sampling of the Wasm machine.
 - [x] [Prove silent divergence](#proving-silent-divergence) for productive serial invariants, including replayed cycles with branching, calls and live memory.

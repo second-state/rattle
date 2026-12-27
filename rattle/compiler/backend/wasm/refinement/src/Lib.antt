@@ -53,6 +53,8 @@ pub mod DynamicMir
 pub mod ReplayMir
 pub mod ReplayEvent
 pub mod Replay
+pub mod Summary
+pub mod SummaryCall
 pub mod Placement
 pub mod Trap
 pub mod Serial

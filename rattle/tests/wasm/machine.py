@@ -13,8 +13,8 @@ from finish import mode_commands, run_modes
 
 sys.path.insert(0, str(ROOT / "compiler/cli/wasm"))
 from checker import SCALAR, check
-from execution import (cycle_claim, disassemble, overflow_claim, projection, replay_claim,
-                       validate_claim)
+from execution import (SUMMARY_MODULES, cycle_claim, disassemble, overflow_claim, projection,
+                       replay_claim, summary_claim, validate_claim)
 import reference
 
 
@@ -629,6 +629,58 @@ def check_overflows(theory):
         print("AnTT rejected an earlier successful guard despite the eventual stack trap.")
 
 
+def verify_summaries(theory, module, table, stack, expected, budget, *, source=None, exact=None):
+    claim, helpers = summary_claim(module, table, stack, expected, budget=budget)
+    required = {"summarized"}
+    if exact:
+        total, replayed = exact
+        claim += f"""
+exact : (duration ≡ {total}) × (Summary.replayed plan ≡ {replayed})
+exact = (refl, refl)
+"""
+        required.add("exact")
+    check_claim(theory, module, stack, claim, SUMMARY_MODULES, required, source)
+    check_modes(module, expected, trap=False)
+    print(f"AnTT and WasmEdge agree for {(source or module).stem} with {len(helpers)} "
+          f"recursive helpers, budget {budget}, exit {expected}.")
+
+
+def check_summaries(theory):
+    with tempfile.TemporaryDirectory() as work:
+        folder = Path(work)
+        # Two caller allocations survive the summarized call, which consumes
+        # exactly the remaining stack. The caller reads its tag on return.
+        deep = TREE_SOURCE.replace("= 2u32", "= 4096u32").replace("*w == 2", "*w == 4096")
+        stack = 16 * (4096 + 2)
+        total = 29 * 4096 + 89
+        module, table = build(folder, deep, stack, name="deep", functions=3)
+        verify_summaries(theory, module, table, stack, 42, total, exact=(total, 63))
+        (theory / "Lib.antt").write_text(summary_claim(module, table, stack, 42, budget=total - 1)[0])
+        reference.expect_failure(theory, "bounded", "stable", diagnostic="TacticRefused")
+        print("AnTT charged the full execution cost of the recursive helper.")
+
+        repeated = """fn descend(n: u32) -> u8 {
+    if n == 0 { 14 } else { descend(n - 1) }
+}
+
+fn main() -> u8 {
+    descend(128) + descend(0) + descend(256)
+}
+"""
+        module, table = build(folder, repeated, 4128, name="repeated", functions=2)
+        verify_summaries(theory, module, table, 4128, 42, 12000, exact=(11269, 55))
+
+        # Changing just the second MIR argument changes the depth while
+        # preserving the result. The first call has already resumed.
+        shifted = repeated.replace("descend(0)", "descend(1)")
+        other, changed = build(folder, shifted, 4128, name="shifted", functions=2)
+        check_modes(other, 42, trap=False)
+        (theory / "Lib.antt").write_text(summary_claim(module, changed, 4128, 42, budget=12000)[0])
+        reference.expect_failure(theory, "checked", "certificate", "sample", diagnostic="NoProofFound",
+                                 branches={"observed": "checked", "stable": "certificate"})
+        print("AnTT rejected a disagreement at the second summarized call.")
+
+
 def recursive_claim(module, table, expected):
     main, descend, _ = table
     return "use RattleWasm.Descend\n" + replay_claim(module, table, 64, expected) + f"""
@@ -640,6 +692,7 @@ recursive = subst (λ src. Descend.Bounds src.program program {descend} 3 41)
 
 
 def check_recursion(theory):
+    check_summaries(theory)
     with tempfile.TemporaryDirectory() as work:
         folder = Path(work)
         module, table = build(folder, TREE_SOURCE, 64, name="recursive", functions=3)

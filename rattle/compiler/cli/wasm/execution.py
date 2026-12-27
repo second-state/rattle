@@ -149,14 +149,10 @@ from std.Path use refl, subst, sym, ◌≡◌
 """
 
 
-def replay_input(module, table, stack, budget, *, overflow=False, override=None, at=None, binary=None):
-    entry, functions, symbols, _, _ = disassemble(module)
+def command_input(module, table, stack, *, binary=None):
+    entry, functions, symbols, _, bodies = disassemble(module)
     main = next(iter(table))
-    span = "duration - 7" if overflow else "duration"
-    if at is not None:
-        span = str(at)
-    placements = "infer" if override is None else f"supplied {reference.literal(override)}"
-    return entry, main, REPLAY_IMPORTS + reference.alignment(table) + f"""
+    return entry, main, bodies, REPLAY_IMPORTS + reference.alignment(table) + f"""
 abbrev program : Image
 program = [ {', '.join(functions)} ]
 
@@ -171,7 +167,16 @@ encoded = refl
 
 abbrev launch : State
 launch = initial program {entry} {stack}
+"""
 
+
+def replay_input(module, table, stack, budget, *, overflow=False, override=None, at=None, binary=None):
+    entry, main, _, header = command_input(module, table, stack, binary=binary)
+    span = "duration - 7" if overflow else "duration"
+    if at is not None:
+        span = str(at)
+    placements = "infer" if override is None else f"supplied {reference.literal(override)}"
+    return entry, main, header + f"""
 abbrev duration : ℕ
 duration = elapsed program {budget} launch
 
@@ -218,6 +223,74 @@ sample = (Reference.verify (Reference.returns certificate),
     (exit_of (run program ticks (initial program {entry} {stack})) {expected}
         (subst (λ end. Gives end {expected}) (sym observed) refl)))
 """
+
+
+SUMMARY_MODULES = {"RattleWasm.Summary", "RattleWasm.SummaryCall", "RattleWasm.Descend",
+                   "RattleWasm.Recursion"}
+
+
+def summary_claim(module, table, stack, expected, *, budget=512, binary=None):
+    entry, main, bodies, header = command_input(module, table, stack, binary=binary)
+    # Propose the constant in the base case of a self-call. Descend.prove
+    # checks the entire helper on both sides, including the recursive edge.
+    helpers = []
+    picker = "(λ _. none)"
+    for index, ident in enumerate(list(table)[1:], 3):
+        body = bodies.get(index, [])
+        if f"call {index}" not in body:
+            continue
+        constants = [int(op.split()[1]) for prev, op in zip(body, body[1:])
+                     if prev == "if_then" and op.startswith("const ")]
+        if len(constants) != 1 or not 0 <= constants[0] < 256:
+            continue
+        value = constants[0]
+        helpers.append({"index": index, "result": value})
+        args = f"{ident} {index} {value}"
+        proof = f"Descend.prove entries {main} {stack} program {args} refl refl omega"
+        picker = f"(Summary.prefer (SummaryCall.select {args} ({proof})) {picker})"
+    if not helpers:
+        raise ValueError("no candidate for a descending recursive call")
+    claim = """use RattleWasm.Descend
+use RattleWasm.Summary
+use RattleWasm.SummaryCall
+from Prim.Native.Nat use ◌<◌
+""" + header + f"""
+abbrev plan : Summary.Plan (source entries {main} {stack}).program program
+plan = Summary.plan {picker} {budget} launch
+
+abbrev duration : ℕ
+duration = Summary.ticks plan
+
+summarized : Summary.replayed plan < duration
+summarized = omega
+
+bounded : duration ≤ {budget}
+bounded = omega
+
+checked : Summary.observe (Summary.check entries plan false (Entry.initial {main}) launch)
+    ≡ some (last {expected}, some (expected {1024 + stack} {expected}))
+unfolding RattleTrees.Tree.iterate
+checked = simp (pure-bind, root-bind, root-node, root-generate)
+
+certificate : Certificate bytes entries {main} {stack} program {entry} duration labels
+certificate = certify aligned (record {{
+    emitted = encoded;
+    refines = (Summary.prove entries {main} {stack} program {entry} {expected} plan omega checked).0;
+}})
+
+observed : outcome (run program duration launch) ≡ some (expected {1024 + stack} {expected})
+observed = let proof = Summary.prove entries {main} {stack} program {entry} {expected} plan omega checked in
+    subst (λ n. outcome (run program duration launch) ≡ some (expected {1024 + stack} n))
+      proof.1 proof.0.observed
+
+stable : run program duration launch ≡ run program {budget} launch
+stable = Summary.stable program launch duration {budget} certificate.refines.code bounded
+    certificate.refines.reaches
+
+sample : Verified bytes entries {main} {stack} program {entry} labels
+sample = Reference.verify (Reference.returns certificate)
+"""
+    return claim, helpers
 
 
 def overflow_claim(module, table, stack, *, budget=512, guard_at=None, binary=None):
@@ -306,12 +379,16 @@ def validate_claim(theory, module, claim, modules, extra):
 
 def parse_outcome(parser, argv=None):
     parser.add_argument("--fuel", type=int, default=512, help="Wasm instruction budget (default 512)")
+    parser.add_argument("--summarize", action="store_true",
+                        help="use proved descending calls during exit replay")
     outcome = parser.add_mutually_exclusive_group(required=True)
     outcome.add_argument("--expect", type=int, help="expected exit byte")
     outcome.add_argument("--overflow", action="store_true", help="expect a refused guest stack frame")
     outcome.add_argument("--cycle", type=int, nargs=2, metavar=("PREFIX", "PERIOD"),
                          help="prove silent divergence from a repeating pair of states (Wasm steps)")
     args = parser.parse_args(argv)
+    if args.summarize and args.expect is None:
+        parser.error("--summarize requires --expect")
     if args.cycle and (args.cycle[0] < 0 or args.cycle[1] <= 0 or sum(args.cycle) > args.fuel):
         parser.error("--cycle requires PREFIX >= 0, PERIOD > 0 and PREFIX + PERIOD <= --fuel")
     if args.fuel <= 0:
@@ -348,8 +425,14 @@ def certify(candidate, module, stack, options):
         details.update(outcome="stack_overflow")
         summary = "stack overflow"
     else:
-        claim = replay_claim(candidate, table, stack, args.expect, budget=args.fuel, binary=module)
-        required.add("before_exit")
+        if args.summarize:
+            claim, helpers = summary_claim(candidate, table, stack, args.expect, budget=args.fuel, binary=module)
+            modules.update(SUMMARY_MODULES)
+            required.add("summarized")
+            details["recursive_helpers"] = helpers
+        else:
+            claim = replay_claim(candidate, table, stack, args.expect, budget=args.fuel, binary=module)
+            required.add("before_exit")
         details.update(outcome="exited", exit_status=args.expect)
         summary = f"exit {args.expect}"
     theory = reference.prepare(work / "execution")

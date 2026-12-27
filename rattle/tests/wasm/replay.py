@@ -30,6 +30,8 @@ def main():
         theory = reference.prepare(Path(project))
         if args.cycle:
             machine.verify_cycle(theory, module, table, stack, *args.cycle, source=source)
+        elif args.summarize:
+            machine.verify_summaries(theory, module, table, stack, args.expect, args.fuel, source=source)
         else:
             expected = "overflow" if args.overflow else args.expect
             machine.verify_replay(theory, module, table, stack, expected, budget=args.fuel, source=source)

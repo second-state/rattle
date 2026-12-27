@@ -8,7 +8,7 @@ from checker import ANTT
 from mir_reference import IMPORTS, REFERENCE, UNFOLDING, alignment, literal, prepare
 
 
-def expect_failure(theory, lemma, *dependent, diagnostic="TypeMismatch"):
+def expect_failure(theory, lemma, *dependent, diagnostic="TypeMismatch", branches=None):
     """Require the exact rejection and the resulting chain of skipped proofs."""
     result = subprocess.run([ANTT, "report", "--no-cache", theory], stdout=subprocess.PIPE)
     report = json.loads(result.stdout)
@@ -18,6 +18,8 @@ def expect_failure(theory, lemma, *dependent, diagnostic="TypeMismatch"):
                 for d in proof["declaration_reports"] if d["status"] in ("rejected", "skipped")}
     expected = {lemma: ("rejected", [diagnostic], [])}
     for parent, child in zip((lemma, *dependent), dependent):
+        expected[child] = ("skipped", ["DependsOnUnadmitted"], [parent])
+    for child, parent in (branches or {}).items():
         expected[child] = ("skipped", ["DependsOnUnadmitted"], [parent])
     if (result.returncode != 1 or report["verdict"] != "rejected:user"
             or report["sums"]["not_admitted"] != len(expected) or failures != expected):

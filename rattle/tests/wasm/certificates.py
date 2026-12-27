@@ -96,6 +96,9 @@ def exercise_replay(folder):
          {"requested_stack": 47, "stack": 48, "projected_functions": 3}),
         ("tests/wasm/replay_loop.rt", ["--stack-size", "64"], "diverges", ["--cycle", "26", "2"],
          {"prefix": 26, "period": 2}),
+        ("tests/wasm/replay_tree.rt", ["--stack-size", "64"], "exited",
+         ["--expect", "42", "--summarize", "--fuel", "147"],
+         {"exit_status": 42, "recursive_helpers": [{"index": 3, "result": 41}]}),
         ("tests/wasm/replay_copy.rt", [], "exited", ["--expect", "42"],
          {"exit_status": 42, "stack": 8388608, "fuel": 512}),
     ]:
@@ -126,6 +129,9 @@ def exercise_replay(folder):
     build("verify-mir", source, module, "--expect", "41", error="in `checked`")
     build("verify-mir", source, module, *options, "--fuel", "1", error="in `observed`")
     build("verify-mir", source, module, "--cycle", "1", "0", error="PERIOD > 0")
+    build("verify-mir", source, module, "--summarize", "--cycle", "1", "2",
+          error="--summarize requires --expect")
+    build("verify-mir", source, module, *options, "--summarize", error="no candidate")
     build("verify-mir", source, module, "--expect", "256", error="must be a byte")
     build("verify-mir", source, module, *options, "--overflow", error="not allowed with argument")
     build("verify-mir", source, module, *options, error="no-antt", ANTT=str(folder / "no-antt"))

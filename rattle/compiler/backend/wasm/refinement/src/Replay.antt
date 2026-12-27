@@ -257,9 +257,34 @@ prepend p entries code ticks bases m s end apart ok tail =
       (record { holds = Path p code; extend = λ mem tick. segment mem (scheduled tick) }) entries
       ticks false bases m s end apart ok λ _. tail
 
-gives : (top n : ℕ) → Gives (some (expected top n)) n
+pub gives : (top n : ℕ) → Gives (some (expected top n)) n
 gives _ zero = refl
 gives _ (suc _) = refl
+
+-- Shared final step for a full replay and a path containing proved segments.
+pub conclude : (entries : Table) (main stack : ℕ) (code : Image) (start n ticks : ℕ)
+    → n < 256
+    → let src = source entries main stack in
+      let entry = initial code start stack in
+      Path src.program code (Entry.initial main) entry
+      → outcome (run code ticks entry) ≡ some (expected (1024 + stack) n)
+      → (exec : ExecutionOf src stack code start ticks) × (exec.code ≡ n)
+conclude entries main stack code start n ticks bound path observed =
+    let src = source entries main stack in
+    let entry = initial code start stack in
+    let end = run code ticks entry in
+    let exit = exit_of end n (rw observed (gives (1024 + stack) n)) in
+    let sim = simulate_path src code entry (Entry.initial main) (starts entries main stack) path in
+    (record {
+      code = n;
+      byte_code = bound;
+      reaches = exit;
+      observed = observed;
+      simulation = sim;
+      explains = allowed sim ticks n exit;
+      all_exits = allowed sim;
+    },
+      refl)
 
 pub prove : (entries : Table) (main stack : ℕ) (code : Image) (start n ticks : ℕ) (bases : Bases)
     → n < 256
@@ -276,14 +301,4 @@ prove entries main stack code start n ticks bases bound checked observed =
     let path =
       prepend src.program entries code ticks bases (Entry.initial main) entry (last n)
         (λ _ _ _ has _. absurd (false≢true has)) checked (completed bound exit) in
-    let sim = simulate_path src code entry (Entry.initial main) (starts entries main stack) path in
-    (record {
-      code = n;
-      byte_code = bound;
-      reaches = exit;
-      observed = observed;
-      simulation = sim;
-      explains = allowed sim ticks n exit;
-      all_exits = allowed sim;
-    },
-      refl)
+    conclude entries main stack code start n ticks bound path observed
