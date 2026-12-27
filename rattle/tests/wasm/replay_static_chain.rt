@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0
+
+static DATA: [u8; 4] = [9, 42, 42, 8];
+static MIDDLE: &u8 = &DATA[1];
+static ROW: [&&u8; 3] = [&MIDDLE; 3];
+
+fn main() -> u8 {
+    **ROW[1]
+}

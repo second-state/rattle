@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+
+static BYTES: &[u8] = b"\x00*\x03\x12\xffA";
+
+fn main() -> u8 {
+    BYTES[1]
+}

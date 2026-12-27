@@ -93,6 +93,8 @@ ty = tagged [
 abbrev term : Read Term
 term = tagged [
   (0, ty >>= λ t. pure (type_term t)),
+  (1, do t ← ty; count ← little 8; pure (type_term (Ty.array t count))),
+  (3, ty >>= λ t. pure (type_term (Ty.maybe_uninit t))),
   (4, do id ← little 8; arguments ← items number; pure (named_term id arguments)),
   (5, little 8 >>= λ n. pure (const_term n)),
   (6, do element ← number; length ← number; pure (array_term element length)),
@@ -256,6 +258,15 @@ bulk_op = tagged [
   (2, pure BulkOp.fill_bytes),
 ]
 
+abbrev abort_kind : Read RattleLanguage.Syntax.AbortKind
+abort_kind = tagged [
+  (0, pure RattleLanguage.Syntax.user_abort),
+  (1, pure RattleLanguage.Syntax.stack_overflow),
+  (2, pure RattleLanguage.Syntax.heap_overflow),
+  (3, pure RattleLanguage.Syntax.type_overflow),
+  (4, pure RattleLanguage.Syntax.table_overflow),
+]
+
 abbrev statement : Read Body → Read Statement
 statement nested = tagged [
   (0, assignment),
@@ -269,6 +280,7 @@ statement nested = tagged [
   (11, nested >>= λ b. pure (loop b)),
   (12, number >>= λ d. pure (exit d)),
   (13, arg >>= λ a. pure (return a)),
+  (15, abort_kind >>= λ k. pure (Statement.abort k)),
   (16, pure Statement.unreachable),
 ]
 
@@ -315,7 +327,7 @@ lookup = lookup_with decode
 abbrev pub projected : Table → Program → Program
 projected entries p = record p { functions = lookup entries }
 
--- Independently decode the directly referenced static declarations.
+-- Independently decode static declarations and their initializers.
 -- A scalar constant carries a tagged integer, unlike a function operand.
 abbrev scalar : Read Constant
 scalar = do t ← ty; value ← bits; pure (scalar_constant t value)
@@ -324,22 +336,39 @@ abbrev fields : List Constant → Constants
 fields [] = no_constants
 fields (c ∷ cs) = next_constant c (fields cs)
 
-abbrev elements : Read (List Constant)
-elements = items (expect 0 >>= λ _. scalar)
+-- A zero count with a byte length denotes a packed u8 array.
+-- Counted fields can themselves be aggregates or repeated values.
+abbrev elements : Read Constant → Read (List Constant)
+elements nested = do
+  count ← number
+  elim count [
+    | zero ↦ pure []
+    | suc zero ↦ do size ← little 4; many (byte >>= λ b. pure (scalar_constant (Ty.int u8) b)) size
+    | suc (suc n) ↦ sized (many nested (suc n))
+  ]
 
-abbrev aggregate : Read Constant
-aggregate = do
+abbrev aggregate : Read Constant → Read Constant
+aggregate nested = do
   t ← ty
   variant ← number
-  values ← elements
+  values ← elements nested
   pure (aggregate_constant t variant (fields values))
 
-abbrev repeated : Read Constant
-repeated = do
+abbrev repeated : Read Constant → Read Constant
+repeated nested = do
   t ← ty
   count ← little 8
-  values ← elements
+  values ← items nested
   elim values [ [ value ] ↦ pure (repeat_constant t count value) | _ ↦ fail ]
+
+abbrev initializer : ℕ → Read Constant
+initializer zero = fail
+initializer (suc depth) = tagged [
+  (0, scalar),
+  (1, aggregate (initializer depth)),
+  (4, do id ← little 8; offset ← little 8; pure (Constant.static_constant id offset)),
+  (5, repeated (initializer depth)),
+]
 
 abbrev flag : Read Bool
 flag = tagged [ (0, pure false), (1, pure true) ]
@@ -349,7 +378,7 @@ declaration = do
   id ← little 8
   terms ← items term
   t ← ty
-  value ← tagged [ (0, scalar), (1, aggregate), (5, repeated) ]
+  value ← initializer 16
   writable ← flag
   pure (record { id = id; terms = terms; type = t; initial = value; writable = writable })
 

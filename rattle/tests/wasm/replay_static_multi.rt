@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
+
+static LEFT: u8 = 40;
+static RIGHT: u8 = 2;
+static FIRST: &u8 = &LEFT;
+static SECOND: &u8 = &RIGHT;
+
+fn main() -> u8 {
+    *FIRST + *SECOND
+}

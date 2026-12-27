@@ -498,13 +498,35 @@ python3 -B tests/wasm/replay.py tests/wasm/replay_static_loop.rt --cycle 9 2
 
 [The example](../../../../tests/wasm/replay_static.rt) reads a four-byte word, two elements of the same array and a zero-initialized byte. With a 64,512-byte stack the first static starts at address 65,536, so the file must provide a second page. The execution report records three projected statics.
 
-- [Loaded.antt](reference/src/Loaded.antt) parses each packed declaration with the compiler's own format and checks the embedded static ID against the projection. The [independent decoder](src/Packed.antt) must produce the same declarations. It accepts scalar initializers, aggregates of scalars and arrays of repeated scalars.
+- [Loaded.antt](reference/src/Loaded.antt) parses each packed declaration with the compiler's own format and checks the embedded static ID against the projection. The [independent decoder](src/Packed.antt) must produce the same declarations. Initializers can nest aggregates, repeats, scalars and static pointers up to 16 levels deep. An uncounted byte string supplies one `u8` per byte. A repeat must have exactly one element.
 - [Statics.antt](src/Statics.antt) proposes aligned addresses above the stack using the MIR type layouts. MIR's `initial_memory` checks the placement and builds the initial blocks, including access permissions. [Data.antt](src/Data.antt) applies the actual active segments to zero-filled memory in file order. The proof checks segment bounds, stack separation, block disjointness and every initialized byte before execution. Zero-filled objects may have no segment.
 - [ReplayMir.antt](src/ReplayMir.antt) allows a finite sequence of real MIR turns at a synchronization point. A Wasm load can encode the static address as an offset. Up to 32 consecutive type-table reservations and static lookups can therefore follow a turn without spending another Wasm instruction. Commands without statics use the same policy because array types may also need table reservations. Loads, stores, calls and frame reservations retain their own checks. The final theorem relates the entire file to the compiler's MIR semantics with the loaded statics attached.
 
 The [recursive example](../../../../tests/wasm/replay_static_tree.rt) reads its depth from a static. At depth 2 the command returns 42 in 125 Wasm steps on a 64-byte stack. With 32 bytes it traps on step 44. Both outcomes use the same initialized states for direct replay and for [proved calls](#composing-replay-with-call-proofs). The [loop example](../../../../tests/wasm/replay_static_loop.rt) reads its condition once and then takes a static address on every iteration. The lookup is present in MIR even though only loop control remains in the Wasm body.
 
-The tests cross initializers from two builds that differ only at an unread byte. They also shift a load between two elements with the same value. Both changes preserve the exit byte and fail different proof obligations. Pointer initializers, general relocation and dynamic linking remain open.
+The tests cross initializers from two builds that differ only at an unread byte. They also shift a load between two elements with the same value. Both changes preserve the exit byte and fail different proof obligations.
+
+### Following pointers between statics
+
+```sh
+./wasm.sh verify-mir tests/wasm/replay_static_chain.rt build/chain.wasm --stack-size 512 --expect 42 --fuel 31
+```
+
+The [projection](../../../cli/wasm/src/projection.rt) reserves a slot on the first reference to each static. It visits pending initializers in reverse discovery order, as the [generator](../src/generator.rt) does. Repeated references share the slot even when a pointer leads back to an unfinished initializer. This order proposes a placement. A different discovery order in compiled function bodies can still prevent replay.
+
+The [MIR loader](../../../../logic/semantics/machine/src/Statics.antt) checks placement before initializing any block. It resolves a pointer using the target block's ID and base address plus the packed offset. A missing target fails initialization. Changing that offset from 1 to 2 in the chain example still points to a byte containing 42, but the pointer itself no longer matches the Wasm data segment. The proof fails before execution.
+
+| Program | What the check covers | Wasm steps |
+|---|---|---:|
+| [Chain](../../../../tests/wasm/replay_static_chain.rt) | A repeated pointer, an intermediate pointer and an array | 31 |
+| [Two roots](../../../../tests/wasm/replay_static_multi.rt) | Independent initializers and their target addresses | 40 |
+| [Self-reference](../../../../tests/wasm/replay_static_back.rt) | A cycle through the sole static block | 28 |
+| [Byte slice](../../../../tests/wasm/replay_static_slice.rt) | The slice pointer, length and raw bytes including zero and 255 | 42 |
+| [Nested record](../../../../tests/wasm/replay_static_nested.rt) | A repeated aggregate inside another record | 47 |
+| [Partially initialized record](../../../../tests/wasm/replay_static_uninit.rt) | A live tag next to three `MaybeUninit<u32>` fields | 25 |
+| [Untaken abort](../../../../tests/wasm/replay_cold_abort.rt) | The packed abort in the unused branch and the returning path through `main` | 47 |
+
+These checks do not cover function or table pointer initializers, dynamic linking or execution of the abort branch.
 
 ### Proving bounds for recursive calls
 
@@ -812,6 +834,7 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] Reuse the recursive hypothesis for [multiple children of the same rank](#proving-bounds-for-recursive-calls), including a compiled two-child helper and its stack refusal.
 - [ ] Generalize recursive call proofs to stateful recursion and children with different ranks.
 - [x] [Load static declarations and active data segments](#loading-statics-and-active-data-segments) for ordinary compiled commands and match the initialized memory before replay.
+- [x] [Resolve references between statics](#following-pointers-between-statics), including nested initializers, repeated pointers and cycles.
 - [x] [Relate memory growth to fresh MIR mappings](#growing-linear-memory-and-mapping-fresh-pages), including the explicit refusal event.
 - [x] [Replay a successful page mapping](#replaying-a-compiled-page-mapping) through the ordinary compiler and runtime.
 - [x] Replay whole-block release and reuse at the same address with fresh provenance.

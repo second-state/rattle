@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#[derive(Drop)]
+struct Node {
+    mark: u8,
+    next: &'static Node,
+}
+
+static ROOT: Node = Node { mark: 42, next: &ROOT };
+
+fn main() -> u8 {
+    ROOT.next.mark
+}

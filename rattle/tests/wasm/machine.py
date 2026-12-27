@@ -929,7 +929,50 @@ def check_recursion(theory):
         print("AnTT rejected a changed MIR or Wasm decrement even on the inactive branch.")
 
 
+def check_initializers(theory):
+    with tempfile.TemporaryDirectory() as work:
+        module = Path(work) / "loaded.wasm"
+        for name, ticks, count in [
+                ("static_nested", 47, 1), ("static_uninit", 25, 1), ("static_multi", 40, 4),
+                ("static_back", 28, 1), ("static_slice", 42, 2), ("static_chain", 31, 3),
+                ("cold_abort", 47, 1)]:
+            source = ROOT / f"tests/wasm/replay_{name}.rt"
+            table, rows = compile_tables(source, module, 512)
+            ids = [key for key, data in rows.items() if data[4] == 3]
+            if len(ids) != count:
+                raise ValueError(f"{name} should reach {count} distinct statics")
+            verify_statics(theory, module, table, rows, 512, 42, budget=ticks, source=source)
+
+            if name == "static_chain":
+                # The last block is only reached via a pointer in a repeated initializer.
+                missing = rows.copy()
+                del missing[ids[-1]]
+                claim = static_claim(module, table, missing, 512, 42)
+                (theory / "Lib.antt").write_text(claim.split("apart : Data.separate")[0])
+                reference.expect_failure(theory, "initialized")
+
+                # Redirect the middle pointer to a different byte that also holds 42.
+                key = ids[1]
+                target = ids[2].to_bytes(8, "little")
+                before = b"\x04" + target + (1).to_bytes(8, "little")
+                after = b"\x04" + target + (2).to_bytes(8, "little")
+            elif name == "static_slice":
+                # One raw byte changes after the element that main reads.
+                key = ids[1]
+                before, after = b"\x00*\x03\x12\xffA", b"\x00*\x03\x12\xfeA"
+            else:
+                continue
+            if rows[key].count(before) != 1:
+                raise ValueError(f"expected a unique initializer in {name}")
+            changed = {**rows, key: rows[key].replace(before, after)}
+            claim = static_claim(module, table, changed, 512, 42)
+            (theory / "Lib.antt").write_text(claim.split("abbrev launch : State")[0])
+            reference.expect_failure(theory, "agrees")
+            print(f"AnTT rejected the changed {name} initializer before the first instruction.")
+
+
 def check_statics(theory):
+    check_initializers(theory)
     with tempfile.TemporaryDirectory() as work:
         folder = Path(work)
         source = ROOT / "tests/wasm/replay_static_tree.rt"

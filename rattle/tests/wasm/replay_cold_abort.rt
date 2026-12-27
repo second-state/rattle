@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+
+static VALUE: u8 = 42;
+
+fn main() -> u8 {
+    if VALUE == 0 { core::process::abort() }
+    VALUE
+}

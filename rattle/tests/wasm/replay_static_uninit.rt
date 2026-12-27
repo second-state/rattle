@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use core::mem::MaybeUninit;
+
+#[derive(Drop)]
+struct Packet {
+    space: [MaybeUninit<u32>; 3],
+    tag: u8,
+}
+
+static DATA: Packet = Packet { space: [MaybeUninit::uninit(); 3], tag: 42 };
+
+fn main() -> u8 {
+    DATA.tag
+}

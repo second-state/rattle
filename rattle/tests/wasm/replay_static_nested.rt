@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#[derive(Drop, Copy, Clone)]
+struct Pair {
+    tag: u8,
+    word: u32,
+}
+
+#[derive(Drop)]
+struct Packet {
+    header: Pair,
+    pairs: [Pair; 3],
+}
+
+static PACKET: Packet = Packet {
+    header: Pair { tag: 2, word: 7 },
+    pairs: [Pair { tag: 40, word: 9 }; 3],
+};
+
+fn main() -> u8 {
+    if PACKET.pairs[1].word == 9 { PACKET.header.tag + PACKET.pairs[2].tag } else { 0 }
+}
