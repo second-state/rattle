@@ -1,0 +1,152 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A pure recursive call. The rank may describe different targets and
+-- argument lists at each level. The child sees the parent's saved frame
+-- and MIR continuation, and returns both before the parent resumes.
+from Prim.Native.Nat use zero, suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleDenotation.Operations use Invocation
+from RattleDenotation.Program use Program
+from RattleLanguage.Syntax use stack_overflow
+from RattleLanguage.Value use Value
+from RattleMachine.Machine use State as Mir, aborted, halted, is_asleep, running
+from RattleMachine.Thread use Caller
+from RattleMachine.World use World
+from RattleWasm.Call use calling, resumed
+from RattleWasm.Countdown use chain
+from RattleWasm.Machine use Frame, Image, Stack, State, active, run, stopped, trapped
+from RattleWasm.Memory use Memory
+from RattleWasm.Module use call
+from RattleWasm.Simulation use Move, compose
+from RattleWasm.Unary use store
+from std.Bool use false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+pub record Site : Type 0 where
+  pub limit : ℕ
+  pub invoke : ℕ → Invocation
+  pub result : ℕ → Value
+  pub index : ℕ → ℕ
+  pub arguments : ℕ → Stack
+  pub values : ℕ → Stack
+  pub bytes : ℕ → ℕ
+  pub leaf : ℕ
+  pub before : ℕ → ℕ
+  pub after : ℕ → ℕ
+
+mod _ (site : Site) where
+  abbrev pub space : ℕ → ℕ
+  space zero = site.bytes 0
+  space (suc n) = site.bytes (suc n) + space n
+
+  abbrev pub steps : ℕ → ℕ
+  steps zero = site.leaf
+  steps (suc n) = site.before n + (steps n + site.after n)
+
+  abbrev pub request : ℕ → World → Caller → List Caller → Mir
+  request n w k ks = running [ calling (site.invoke n) k ks ] w
+
+  abbrev pub reply : ℕ → World → Caller → List Caller → Mir
+  reply n w k ks = running [ resumed (site.result n) k ks ] w
+
+  abbrev pub start : ℕ → ℕ → ℕ → Stack → Memory → Frame → List Frame → State
+  start n top bottom globals memory f back =
+      active (store top bottom globals memory)
+        (record f { code = call (site.index n) ∷ f.code; stack = site.arguments n ++ f.stack }) back
+
+  abbrev pub finish : ℕ → ℕ → ℕ → Stack → Memory → Frame → List Frame → State
+  finish n top bottom globals memory f back =
+      active (store top bottom globals memory) (record f { stack = site.values n ++ f.stack }) back
+
+abbrev pub Returns : Program → Image → Site → ℕ → Type 0
+Returns p image site n =
+    (w : World)
+    → is_asleep w 0 ≡ false
+    → (k : Caller) (ks : List Caller) (top bottom : ℕ) → bottom + space site n ≤ top
+    → top < 4294967296
+    → (globals : Stack) (memory : Memory) (f : Frame) (back : List Frame)
+    → Move p (request site n w k ks) (reply site n w k ks)
+      × (run image (steps site n) (start site n top bottom globals memory f back)
+          ≡ finish site n top bottom globals memory f back)
+
+-- Check just the base case and the code on each side of one recursive
+-- edge. Neither premise assumes that the recursive call terminates.
+pub record Rule (p : Program) (image : Image) (site : Site) : Type 0 where
+  pub base : 0 < site.limit → Returns p image site 0
+  pub edge : (n : ℕ)
+      → suc n < site.limit
+      → (w : World) → is_asleep w 0 ≡ false
+      → (k : Caller) (ks : List Caller) (top bottom : ℕ) → bottom + site.bytes (suc n) ≤ top
+      → top < 4294967296
+      → (globals : Stack) (memory : Memory) (f : Frame) (back : List Frame)
+      → let base = top - site.bytes (suc n) in
+        (inner : Caller) × (saved : Frame) × Move p
+          (request site (suc n) w k ks)
+          (request site n w inner (k ∷ ks))
+        × (run image (site.before n) (start site (suc n) top bottom globals memory f back)
+            ≡ start site n base bottom globals memory saved (f ∷ back))
+        × Move p (reply site n w inner (k ∷ ks)) (reply site (suc n) w k ks)
+        × (run image (site.after n) (finish site n base bottom globals memory saved (f ∷ back))
+            ≡ finish site (suc n) top bottom globals memory f back)
+
+pub descend : (p : Program) (image : Image) (site : Site)
+    → Rule p image site
+    → (n : ℕ) → n < site.limit
+    → Returns p image site n
+descend _ _ _ rule zero small = rule.base small
+descend p image site rule (suc n) small = λ w awake k ks top bottom room fits globals memory f back.
+    let base = top - site.bytes (suc n) in
+    let link = rule.edge n small w awake k ks top bottom omega fits globals memory f back in
+    let child =
+      descend p image site rule n omega w awake link.0 (k ∷ ks) base bottom omega omega globals
+        memory link.1 (f ∷ back) in
+    let first = start site (suc n) top bottom globals memory f back in
+    let mid = start site n base bottom globals memory link.1 (f ∷ back) in
+    (compose link.2 (compose child.0 link.4),
+      chain image (site.before n) (steps site n + site.after n) first link.3
+        (chain image (steps site n) (site.after n) mid child.1 link.5))
+
+-- With rank n left at the refusal, k successful edges have run.
+-- The rejected frame consumes no bytes and there is no unwinding.
+mod _ (site : Site) (n : ℕ) where
+  abbrev pub used : ℕ → ℕ
+  used zero = 0
+  used (suc k) = site.bytes (suc (n + k)) + used k
+
+  abbrev pub until : ℕ → ℕ → ℕ
+  until ticks zero = ticks
+  until ticks (suc k) = site.before (n + k) + until ticks k
+
+abbrev pub Short : Program → Image → Site → ℕ → ℕ → ℕ → Type 0
+Short p image site n k ticks =
+    let size = used site n k in
+    (w : World)
+    → is_asleep w 0 ≡ false
+    → (k0 : Caller) (ks : List Caller) (top bottom : ℕ) → bottom + size ≤ top
+    → top < bottom + size + site.bytes n
+    → top < 4294967296
+    → (globals : Stack) (memory : Memory) (f : Frame) (back : List Frame)
+    → Move p (request site (n + k) w k0 ks) (halted (aborted stack_overflow) w.trace)
+      × (run image (until site n ticks k) (start site (n + k) top bottom globals memory f back)
+          ≡ stopped (store (top - size) bottom globals memory) trapped)
+
+pub refused : (p : Program) (image : Image) (site : Site)
+    → Rule p image site
+    → (n ticks : ℕ) → Short p image site n 0 ticks
+    → (k : ℕ) → n + k < site.limit
+    → Short p image site n k ticks
+refused _ _ _ _ _ _ leaf zero _ = leaf
+refused p image site rule n ticks leaf (suc k) valid =
+    λ w awake caller ks top bottom room short fits globals memory f back.
+      let base = top - site.bytes (suc (n + k)) in
+      let link =
+        rule.edge (n + k) omega w awake caller ks top bottom omega fits globals memory f back in
+      let child =
+        refused p image site rule n ticks leaf k omega w awake link.0 (caller ∷ ks) base bottom
+          omega omega omega globals memory link.1 (f ∷ back) in
+      let first = start site (suc (n + k)) top bottom globals memory f back in
+      let time = until site n ticks k in
+      let rank : n + suc k ≡ suc (n + k) = omega in
+      let end : top - used site n (suc k) ≡ base - used site n k = omega in
+      rw (rank, end)
+        (compose link.2 child.0, chain image (site.before (n + k)) time first link.3 child.1)

@@ -1,0 +1,271 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A self call under a zero test, as emitted for replay_tree::descend.
+from Prim.Native.Nat use zero, suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
+from RattleDenotation.Denotation use run_function
+from RattleDenotation.Operations use Invocation, for_frame, reserve
+from RattleDenotation.Program use Program, enter
+from RattleIntegers.Integer use eqb_ℤ, pos, ◌-ℤ◌
+from RattleLanguage.Syntax use
+    Function, Statement, Ty, assign, binary, constant, copy, eq, function, non_null, operand,
+    raw_pointer, return, skip, stack_overflow, strict, sub, u32, u8, usize, ◌⨾◌
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use fits, from_bits, int
+from RattleMachine.Machine use aborted, exhausts, halted, is_asleep, moves, running
+from RattleMachine.Thread use Caller, Computation, ThreadStep, at_node, calls, reserves, returns
+from RattleMachine.World use World
+from RattleTrees.Node use fault, op, ret
+from RattleTrees.Proofs.Tree use pure-bind, root-bind, root-node
+from RattleTrees.Tree use node, root
+from RattleWasm.Call use calling
+from RattleWasm.CallSite use context
+from RattleWasm.Command use source
+from RattleWasm.Machine use Frame, Image, Stack, defined, run, stopped, sub32, trapped
+from RattleWasm.Memory use Memory
+from RattleWasm.Module use
+    Code, add, allocate, call, const, end_block, eq as equal, global_set, if_then, local_get,
+    local_set, local_tee, otherwise, return as leave, sub as minus, unreachable
+from RattleWasm.Packed use Table, lookup
+from RattleWasm.Recursion use
+    Rule, Short, Site, descend, finish, refused, reply, request, space, start, steps, until, used
+from RattleWasm.Scalar use value
+from RattleWasm.Simulation use Move, compose, schedule
+from RattleWasm.SlotMir use Top, exact, small, typed
+from RattleWasm.Unary use store
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+abbrev word : Ty
+word = Ty.int u32
+
+abbrev byte : Ty
+byte = Ty.int u8
+
+abbrev pub body : ℕ → ℕ → Function
+body id result = record {
+  generics = record { parameter_count = 0; terms = [] };
+  parameters = [ word ];
+  result = byte;
+  variables = [ byte, Ty.bool, word, non_null, non_null, usize, word, Ty.unit, raw_pointer,
+      non_null, non_null ];
+  body =
+      assign 2 (binary eq word (copy 0) (constant word 0))
+      ⨾ Statement.cond (copy 2) (assign 1 (operand (constant byte result)) ⨾ skip) (
+          assign 3 (binary (sub strict) word (copy 0) (constant word 1))
+          ⨾ Statement.call 1 (function id []) [ copy 3 ]
+          ⨾ skip)
+      ⨾ return (copy 1)
+      ⨾ skip;
+}
+
+abbrev invoke : ℕ → ℕ → Invocation
+invoke id n =
+    RattleDenotation.Operations.call (record { id = id; generic_args = [] }) [ value n ]
+      (scalar byte)
+
+abbrev code : ℕ → ℕ → Code
+code index result = allocate 4 [ local_get 0, const 0, equal, local_tee 1, if_then, const result,
+    local_set 2, otherwise, local_get 0, const 1, minus, local_tee 3, call index, local_set 2,
+    end_block, local_get 2, local_get 4, const 16, add, global_set 0, leave, unreachable ]
+
+abbrev pub site : ℕ → ℕ → ℕ → Site
+site id index result = record {
+  limit = 4294967296;
+  invoke = invoke id;
+  result = λ _. int u8 (pos result);
+  index = λ _. index;
+  arguments = λ n. [ n ];
+  values = λ _. [ result ];
+  bytes = λ _. 16;
+  leaf = 26;
+  before = λ _. 21;
+  after = λ _. 8;
+}
+
+abbrev after : Top → Caller
+after (op (inr _) k) = k
+after _ = λ _. node fault
+
+mod _ (id index result : ℕ) where
+  abbrev computation : ℕ → Computation
+  computation n = run_function (context (source [] 0 0).program []) (body id result) [ value n ]
+
+  abbrev next : ℕ → Caller
+  next n = after (root (computation (suc n)))
+
+  done : result < 256 → root (computation 0) ≡ ret (int u8 (pos result))
+  done bound =
+      simp (pure-bind, root-node, small result bound, typed result bound, exact result bound)
+
+  down : (n : ℕ) → suc n < 4294967296 → root (computation (suc n)) ≡ op (inr (invoke id n)) (next n)
+  down n valid =
+      let ok : fits u32 (pos (suc n)) ≡ true = grind_qf in
+      let smaller : fits u32 (pos n) ≡ true = grind_qf in
+      let nz : eqb_ℤ (pos (suc n)) (from_bits u32 0) ≡ false = grind_qf in
+      let pred : pos (suc n) -ℤ from_bits u32 1 ≡ pos n = grind_qf in
+      simp (pure-bind, root-bind, root-node, ok, smaller, nz, pred)
+
+  up : (n : ℕ)
+      → suc n < 4294967296
+      → result < 256
+      → root (next n (int u8 (pos result))) ≡ ret (int u8 (pos result))
+  up n valid bound =
+      let ok : fits u32 (pos (suc n)) ≡ true = grind_qf in
+      let smaller : fits u32 (pos n) ≡ true = grind_qf in
+      let nz : eqb_ℤ (pos (suc n)) (from_bits u32 0) ≡ false = grind_qf in
+      let pred : pos (suc n) -ℤ from_bits u32 1 ≡ pos n = grind_qf in
+      simp (pure-bind, root-bind, root-node, ok, smaller, nz, pred, typed result bound)
+
+  abbrev suffix : Code
+  suffix = [ local_get 2, local_get 4, const 16, add, global_set 0, leave, unreachable ]
+
+  abbrev saved : ℕ → ℕ → Frame
+  saved n base = record {
+    code = local_set 2 ∷ end_block ∷ suffix;
+    stack = [];
+    locals = [ suc n, 0, 0, n, base ];
+    result = true;
+    labels = [ record { target = suffix; saved = [] } ];
+  }
+
+  mod _ (entries : Table) (main stack : ℕ) (found : lookup entries id ≡ some (body id result)) where
+    abbrev p : Program
+    p = (source entries main stack).program
+
+    enters :
+        (n : ℕ) → enter p (invoke id n) ≡ node (op (inl (reserve for_frame)) λ _. computation n)
+    enters n = rw found (simp pure-bind)
+
+    abbrev reservation : ℕ → Top
+    reservation n = op (inl (reserve for_frame)) λ _. computation n
+
+    first : (n : ℕ) (k : Caller) (ks : List Caller)
+        → ThreadStep p (calling (invoke id n) k ks) (at_node (reservation n) (k ∷ ks))
+    first n k ks =
+        subst (λ actual. ThreadStep p (calling (invoke id n) k ks) (at_node actual (k ∷ ks)))
+          (ap root (enters n) ∙ root-node (reservation n)) (calls (invoke id n) k ks)
+
+    begin : (n : ℕ) (w : World)
+        → is_asleep w 0 ≡ false
+        → (k : Caller) (ks : List Caller)
+        → Move p
+            (request (site id index result) n w k ks)
+            (running [ at_node (root (computation n)) (k ∷ ks) ] w)
+    begin n w awake k ks =
+        compose (schedule awake (moves (first n k ks)))
+          (schedule awake (moves (reserves for_frame (λ _. computation n) (k ∷ ks))))
+
+    pub rule : (image : Image)
+        → get_elem? image index ≡ some (defined 1 4 true (code index result))
+        → result < 256
+        → Rule p image (site id index result)
+    rule image compiled bound = record {
+      base = λ _ w awake k ks top bottom room fits_top globals memory f back.
+          let moves_in = begin 0 w awake k ks in
+          let bits : ltb result 4294967296 ≡ true = grind_qf in
+          let enough : leb 1 (suc (length f.stack)) ≡ true = grind_qf in
+          let guard : ltb (sub32 top bottom) 16 ≡ false = grind_qf in
+          let restore : (sub32 top 16 + 16) % 4294967296 ≡ top = omega in
+          (compose (rw (done bound) at moves_in)
+              (schedule awake (moves (returns (int u8 (pos result)) k ks))),
+            rw (compiled, enough, guard, bits, restore) refl);
+      edge = λ n valid w awake k ks top bottom room fits_top globals memory f back.
+          let moves_in = begin (suc n) w awake k ks in
+          let less : sub32 (suc n) 1 ≡ n = omega in
+          let nz : eqb (suc n) 0 ≡ false = grind_qf in
+          let enough : leb 1 (suc (length f.stack)) ≡ true = grind_qf in
+          let guard : ltb (sub32 top bottom) 16 ≡ false = grind_qf in
+          let base : sub32 top 16 ≡ top - 16 = omega in
+          let restore : (top - 16 + 16) % 4294967296 ≡ top = omega in
+          (next n, saved n (top - 16), rw (down n valid) at moves_in,
+            rw (compiled, enough, guard, nz, less, base) refl,
+            rw (up n valid bound) (schedule awake (moves (returns (int u8 (pos result)) k ks))),
+            rw restore refl);
+    }
+
+    short : (image : Image)
+        → get_elem? image index ≡ some (defined 1 4 true (code index result))
+        → (n : ℕ) → Short p image (site id index result) n 0 8
+    short image compiled n w awake k ks top bottom room lacks fits_top globals memory f back =
+        let refused : Move p (request (site id index result) n w k ks)
+            (halted (aborted stack_overflow) w.trace) =
+          compose (schedule awake (moves (first n k ks)))
+            (schedule awake (exhausts (at_node (reservation n) (k ∷ ks)) refl)) in
+        let enough : leb 1 (suc (length f.stack)) ≡ true = grind_qf in
+        let guard : ltb (sub32 top bottom) 16 ≡ true = grind_qf in
+        let same : n + 0 ≡ n = omega in
+        let unchanged : top - 0 ≡ top = omega in
+        (rw same refused, rw (same, compiled, enough, guard, unchanged) refl)
+
+  abbrev spec : Site
+  spec = site id index result
+
+  cost : (n : ℕ) → steps spec n ≡ 29 * n + 26
+  cost zero = refl
+  cost (suc n) = omega (cost n)
+
+  size : (n : ℕ) → space spec n ≡ 16 * (n + 1)
+  size zero = refl
+  size (suc n) = omega (size n)
+
+  prefix_cost : (n k : ℕ) → until spec n 8 k ≡ 21 * k + 8
+  prefix_cost _ zero = refl
+  prefix_cost n (suc k) = omega (prefix_cost n k)
+
+  occupied : (n k : ℕ) → used spec n k ≡ 16 * k
+  occupied _ zero = refl
+  occupied n (suc k) = omega (occupied n k)
+
+-- The argument ranges over the entire u32 domain. On a short stack,
+-- k is the number of frames that fit and n is the unconsumed rank.
+pub record Bounds (p : Program) (image : Image) (id index result : ℕ) : Type 0 where
+  pub returns : (n : ℕ)
+      → n < 4294967296
+      → (w : World) → is_asleep w 0 ≡ false
+      → (k : Caller) (ks : List Caller) (top bottom : ℕ) → bottom + 16 * (n + 1) ≤ top
+      → top < 4294967296
+      → (globals : Stack) (memory : Memory) (f : Frame) (back : List Frame)
+      → let s = site id index result in
+        Move p (request s n w k ks) (reply s n w k ks)
+        × (run image (29 * n + 26) (start s n top bottom globals memory f back)
+            ≡ finish s n top bottom globals memory f back)
+  pub overflow : (n k : ℕ)
+      → n + k < 4294967296
+      → (w : World) → is_asleep w 0 ≡ false
+      → (caller : Caller) (ks : List Caller) (top bottom : ℕ) → bottom + 16 * k ≤ top
+      → top < bottom + 16 * k + 16
+      → top < 4294967296
+      → (globals : Stack) (memory : Memory) (f : Frame) (back : List Frame)
+      → let s = site id index result in
+        Move p (request s (n + k) w caller ks) (halted (aborted stack_overflow) w.trace)
+        × (run image (21 * k + 8) (start s (n + k) top bottom globals memory f back)
+            ≡ stopped (store (top - 16 * k) bottom globals memory) trapped)
+
+pub prove : (entries : Table) (main stack : ℕ) (image : Image) (id index result : ℕ)
+    → lookup entries id ≡ some (body id result)
+    → get_elem? image index ≡ some (defined 1 4 true (code index result))
+    → result < 256
+    → Bounds (source entries main stack).program image id index result
+prove entries main stack image id index result found compiled bound =
+    let s = site id index result in
+    let prog = (source entries main stack).program in
+    let proof = rule id index result entries main stack found image compiled bound in
+    record {
+      returns = λ n valid w awake k ks top bottom room fits_top globals memory f back.
+          let pair =
+            descend prog image s proof n valid w awake k ks top bottom
+              (omega (size id index result n)) fits_top globals memory f back in
+          (pair.0, rw (cost id index result n) at pair.1);
+      overflow = λ n k valid w awake caller ks top bottom room lacks fits_top globals memory f back.
+          let leaf = short id index result entries main stack found image compiled n in
+          let total = occupied id index result n k in
+          let pair =
+            refused prog image s proof n 8 leaf k valid w awake caller ks top bottom (omega total)
+              (omega total) fits_top globals memory f back in
+          (pair.0, rw (prefix_cost id index result n k, total) at pair.1);
+    }

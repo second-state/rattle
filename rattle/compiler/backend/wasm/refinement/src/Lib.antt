@@ -20,6 +20,8 @@ pub mod CallSite
 pub mod Join
 pub mod Loop
 pub mod Countdown
+pub mod Recursion
+pub mod Descend
 pub mod Count
 pub mod Unary
 pub mod Stages

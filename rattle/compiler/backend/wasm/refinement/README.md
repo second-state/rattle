@@ -248,7 +248,20 @@ python3 -B tests/wasm/replay.py tests/wasm/replay_copy.rt --expect 42
 
 Each branching module includes both arms. One uses a loaded word as the argument of a recursive call. The other calls a separate function. Both paths reload a live caller byte after the call. A further test allocates a byte and a word in every recursive frame and reads the saved byte after each child returns. The tests cross builds with different computed indices or recursive arguments, shift an all-zero array, overlap allocations and edit an unused function. All of these changes preserve the sample exit and must fail the corresponding proof.
 
-Replay covers a concrete run of each closed command. The general theorem is conditional on successful replay and a matching machine outcome. It assumes the ordinary `proc_exit` layout and projected function order. Missing or extra placements, unsupported operations and exhausted fuel before termination cannot establish the certificate. Universal bounds for arbitrary recursion, arbitrary raw pointers and effects remain open.
+Replay covers a concrete run of each closed command. The general theorem is conditional on successful replay and a matching machine outcome. It assumes the ordinary `proc_exit` layout and projected function order. Missing or extra placements, unsupported operations and exhausted fuel before termination cannot establish the certificate.
+
+### Proving bounds for recursive calls
+
+[Recursion.antt](src/Recursion.antt) composes a pure call at rank zero with a pair of instruction sequences around each recursive call. The rank decreases by one. The target, argument list, result, frame size and instruction counts can vary with rank. The rule checks both the MIR scheduling steps and Wasm execution before and after the child. Induction restores the caller's world, linear memory, globals and stack on return. A second induction joins any number of successful entries to a refused frame reservation. The trap retains the previously reserved frames.
+
+[Descend.antt](src/Descend.antt) applies this rule to the zero test and self-call in [replay_tree.rt](../../../../tests/wasm/replay_tree.rt). For every `u32` input `n` and an initially valid stack pointer, the bounds start at the caller's `call` instruction.
+
+| Available space | Wasm steps | Result |
+|---|---:|---|
+| At least `16 × (n + 1)` bytes | `29 × n + 26` | Resume the caller with the base-case byte |
+| Exactly `k` whole frames of 16 bytes fit, with `k ≤ n` | `21 × k + 8` | Trap with the stack pointer lowered by `16 × k` bytes and MIR aborted with `stack_overflow` |
+
+The [integration test](../../../../tests/wasm/machine.py) checks the projected function body and the compiled Wasm definition, transports the bounds to the compiler's MIR semantics and verifies the entire encoded file. Changing the decrement on either side invalidates the bounds even when the command takes the other branch. The theorem covers the helper for every input. The caller still uses concrete replay. Recursion with multiple children or mutations of shared memory needs additional rules.
 
 ### Copying an aggregate across live blocks
 
@@ -432,7 +445,8 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] Exercise an eight-byte computed-pointer store through the generic `ByteAccess` transition.
 - [x] Certify the complete dynamic-array run from the compiler's packed MIR to the exact Wasm file, including the computed byte returned to the host.
 - [x] Link a variable function list with [mixed i32 and i64 signatures](#passing-wide-values-across-calls) and locals into the full `proc_exit` binary. Check the code of both branches on each build.
-- [ ] Generalize the bounds for branching and recursive calls beyond individual terminating executions.
+- [x] [Prove return and overflow bounds](#proving-bounds-for-recursive-calls) for pure calls that descend one rank at each recursive branch.
+- [ ] Compose recursive bounds with replay of the caller and extend them to multiple children and stateful recursion.
 - [ ] Connect heap allocation and data segments to ordinary compiled commands.
 - [x] [Observe the whole pure execution](#observing-the-full-execution) through one fair MIR run for every nondecreasing, unbounded sampling of the Wasm machine.
 - [x] [Prove silent divergence](#proving-silent-divergence) for productive serial invariants, including replayed cycles with branching, calls and live memory.

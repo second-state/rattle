@@ -100,6 +100,8 @@ The [execution replay proof](refinement/README.md#replaying-a-compiled-command) 
 
 For [aggregate copies](refinement/README.md#copying-an-aggregate-across-live-blocks), replay matches one MIR access to a sequence of Wasm loads or stores. It checks every part's width and effective address, including writes that leave the bytes unchanged.
 
+The [recursive call proof](refinement/README.md#proving-bounds-for-recursive-calls) relates a base case and one descending call edge on both machines. It gives return and overflow bounds for every `u32` argument of the compiled `descend` helper, independently of the replay budget.
+
 The [nested call test](refinement/README.md#keeping-a-caller-pointer-across-a-nested-call) keeps a mutable reference in `main` while `inner` allocates, overwrites and releases its own byte. The [general chain proof](refinement/README.md#preserving-live-blocks-across-a-chain-of-calls) handles any finite number of these direct calls. Each caller recovers its byte after the child returns. The command needs 16 bytes per frame and a representable stack top. A separate proof covers short-stack traps. These stack proofs run in the integration test.
 
 ## What is missing

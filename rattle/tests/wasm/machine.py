@@ -629,7 +629,38 @@ def check_overflows(theory):
         print("AnTT rejected an earlier successful guard despite the eventual stack trap.")
 
 
+def recursive_claim(module, table, expected):
+    main, descend, _ = table
+    return "use RattleWasm.Descend\n" + replay_claim(module, table, 64, expected) + f"""
+recursive : Descend.Bounds (compiler_source entries {main} 64).program program {descend} 3 41
+recursive = subst (λ src. Descend.Bounds src.program program {descend} 3 41)
+    (Reference.same_source entries {main} 64 aligned)
+    (Descend.prove entries {main} 64 program {descend} 3 41 refl refl omega)
+"""
+
+
+def check_recursion(theory):
+    with tempfile.TemporaryDirectory() as work:
+        folder = Path(work)
+        module, table = build(folder, TREE_SOURCE, 64, name="recursive", functions=3)
+        check_claim(theory, module, 64, recursive_claim(module, table, 42),
+                    {"RattleWasm.Recursion", "RattleWasm.Descend"}, {"recursive"}, None)
+        print("AnTT proved return and overflow bounds for every u32 argument of the compiled self-call.")
+
+        # The command calls other(), so both modified helpers are unreachable.
+        inactive = TREE_SOURCE.replace("= 2u32", "= 3u32")
+        module, table = build(folder, inactive, 64, name="inactive", functions=3)
+        other, changed = build(folder, inactive.replace("n - 1", "n - 2"), 64,
+                               name="skip", functions=3)
+        check_modes(other, 38, trap=False)
+        for binary, projection in [(module, changed), (other, table)]:
+            (theory / "Lib.antt").write_text(recursive_claim(binary, projection, 38))
+            reference.expect_failure(theory, "recursive")
+        print("AnTT rejected a changed MIR or Wasm decrement even on the inactive branch.")
+
+
 def check_replays(theory):
+    check_recursion(theory)
     with tempfile.TemporaryDirectory() as work:
         folder = Path(work)
         module, table = build(folder, DYNAMIC_POINTER_SOURCE, 64, name="dynamic", functions=1)
