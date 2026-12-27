@@ -28,13 +28,14 @@ from RattleWasm.Placement use infer
 from RattleWasm.Replay use prove_from, replay_with
 from RattleWasm.ReplayMir use Policy, serial
 from RattleWasm.Simulation use last
+use RattleWasm.StaticArray
 from RattleWasm.Status use expected
 from RattleWasm.Unary use store
 from native.Bool use eqb, leb
 from std.Bool use cond, false, true
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
-from std.Path use refl, ◌≡◌
+from std.Path use refl, ◌∙◌, ◌≡◌
 
 abbrev globals : List Item → List Static
 globals [] = []
@@ -116,8 +117,14 @@ mod _ (entries : Table) (main stack : ℕ) (items : List Item) where
     abbrev pub initial : Result Memory
     initial = initial_memory src.program places
 
+    abbrev pub computed : Result Memory
+    computed = StaticArray.load src.program places λ _. refl
+
     abbrev pub blocks : Memory
-    blocks = elim initial [ done mem ↦ mem | _ ↦ [] ]
+    blocks = elim computed [ done mem ↦ mem | _ ↦ [] ]
+
+    pub loaded : computed ≡ done blocks → initial ≡ done blocks
+    loaded ok = StaticArray.identical src.program places (λ _. refl) ∙ ok
 
     abbrev pub first : State
     first = running [ new_thread (entry_call main) ] (record world { memory = blocks })

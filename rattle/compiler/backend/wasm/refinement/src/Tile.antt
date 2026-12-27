@@ -1,0 +1,78 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Compute a repeated array initializer once and project each requested
+-- byte into its element. Prove equality with MIR's recursive field encoder.
+from Prim.Native.Nat use ℕ, zero, suc, ◌%◌, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌^◌, ◌≤◌, ◌<◌
+from RattleLanguage.Bytes use Bytes, in_range, overwrite, range
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Layout.Shapes use elements, encode_fields
+from RattleLanguage.Options use bind, repeat
+from RattleLanguage.Value use Value, to_values, uninit
+from native.Bool use leb
+from native.Nat use mod-eq-sub-mod, mod-eq_of_lt, suc-mul, zero-div, zero-mul
+from std.Bool use Bool, false, true
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev tiles : ℕ → ℕ → ℕ → Bytes → Bytes
+tiles start size n bytes = overwrite (range start (n * size)) (λ q. bytes (q % size)) λ _. uninit
+
+empty : (start size : ℕ) (bytes : Bytes) → tiles start size 0 bytes ≡ λ _. uninit
+empty start size bytes = fun_ext λ q.
+    let miss : in_range (range start (0 * size)) q ≡ false = grind_qf only (zero-mul size) in
+    rw miss refl
+
+join : (start size n : ℕ) (bytes : Bytes)
+    → overwrite (range start size) bytes (tiles (start + size) size n bytes)
+      ≡ tiles start size (suc n) bytes
+join start size n bytes = fun_ext λ q. at q (in_range (range start size) q) refl
+  where
+    at : (q : ℕ) (here : Bool)
+        → in_range (range start size) q ≡ here
+        → overwrite (range start size) bytes (tiles (start + size) size n bytes) q
+          ≡ tiles start size (suc n) bytes q
+    at q true hit =
+        let total : in_range (range start (suc n * size)) q ≡ true =
+          grind_qf only (hit, suc-mul n size) in
+        let small : q - start < size = grind_qf only hit in rw (hit, total, mod-eq_of_lt small) refl
+    at q false miss =
+        let same : in_range (range start (suc n * size)) q
+            ≡ in_range (range (start + size) (n * size)) q =
+          grind_qf only (miss, suc-mul n size) in
+        let shift : (q - start) % size ≡ (q - (start + size)) % size = align (leb start q) refl in
+        rw (miss, same, shift) refl
+      where
+        align :
+            (after : Bool) → leb start q ≡ after → (q - start) % size ≡ (q - (start + size)) % size
+        align true le =
+            let enough : size ≤ q - start = grind_qf only (le, miss) in
+            let diff : q - start - size ≡ q - (start + size) = omega in
+            mod-eq-sub-mod enough ∙ ap (λ x. x % size) diff
+        align false lt =
+            let same : q - start ≡ q - (start + size) = grind_qf only lt in rw same refl
+
+mod _ (element : Layout) (v : Value) where
+  abbrev fields : ℕ → ℕ → Option Bytes
+  fields start count = encode_fields 0 (elements element start count) (to_values (repeat count v))
+
+  valid : (bytes : Bytes)
+      → element.encode 0 v ≡ some bytes
+      → (start n : ℕ) → fields start n ≡ some (tiles start element.size n bytes)
+  valid bytes ok start zero = ap some (sym (empty start element.size bytes))
+  valid bytes ok start (suc n) =
+      let here : element.encode (0 / 256 ^ start) v ≡ some bytes = rw (zero-div _) ok in
+      rw (here, valid bytes ok (start + element.size) n, join start element.size n bytes) refl
+
+  abbrev pub repeated : ℕ → Option Bytes
+  repeated zero = some λ _. uninit
+  repeated (suc n) = bind (element.encode 0 v) λ bytes. some (tiles 0 element.size (suc n) bytes)
+
+  pub agrees : (count : ℕ) → fields 0 count ≡ repeated count
+  agrees zero = refl
+  agrees (suc n) = result (element.encode 0 v) refl
+    where
+      result : (o : Option Bytes) → element.encode 0 v ≡ o → fields 0 (suc n) ≡ repeated (suc n)
+      result none bad = rw bad refl
+      result (some bytes) ok =
+          let right : repeated (suc n) ≡ some (tiles 0 element.size (suc n) bytes) = rw ok refl in
+          valid bytes ok 0 (suc n) ∙ sym right

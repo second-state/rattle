@@ -929,6 +929,41 @@ def check_recursion(theory):
         print("AnTT rejected a changed MIR or Wasm decrement even on the inactive branch.")
 
 
+def check_repeated_static(theory):
+    with tempfile.TemporaryDirectory() as work:
+        source = ROOT / "tests/wasm/replay_repeated.rt"
+        module = Path(work) / "array.wasm"
+        table, rows = compile_tables(source, module, 512)
+        if list(rows.sizes.values()) != [82432, 1]:
+            raise SystemExit("expected 20608 four-byte slots followed by a byte")
+        verify_statics(theory, module, table, rows, 512, 42, budget=34, source=source)
+
+        # A repeat of length zero cannot initialize a nonempty array.
+        key = next(iter(rows.sizes))
+        original = rows[key]
+        count = bytes.fromhex("05 09 02 80 50 00 00 00 00 00 00")
+        if original.count(count) != 1:
+            raise ValueError("expected one repeated slot initializer")
+        rows[key] = original.replace(count, count[:3] + bytes(8))
+        claim = static_claim(module, table, rows, 512, 42, budget=34)
+        (theory / "Lib.antt").write_text(claim.split("apart : Data.separate")[0])
+        reference.expect_failure(theory, "initialized")
+        rows[key] = original
+
+        # Both slots contain zero. Shifting the last load back one slot
+        # must preserve the initial image and still fail the access check.
+        body = module.read_bytes()
+        load = bytes.fromhex("28 02 fc 8f 05")
+        if body.count(load) != 1:
+            raise SystemExit("expected a load from the last slot at 83964")
+        module.write_bytes(body.replace(load, bytes.fromhex("28 02 f8 8f 05")))
+        check_modes(module, 42, trap=False)
+        claim = static_claim(module, table, rows, 512, 42, budget=34)
+        (theory / "Lib.antt").write_text(claim.split("checked : replay_with")[0])
+        reference.expect_failure(theory, "reused", diagnostic="NoProofFound")
+        print("AnTT rejected an incorrect repeat count and a load from the adjacent equal slot.")
+
+
 def check_static_stack(theory):
     with tempfile.TemporaryDirectory() as work:
         source = ROOT / "tests/wasm/replay_static_stack.rt"
@@ -1047,6 +1082,7 @@ def check_static_addresses(theory):
 
 
 def check_initializers(theory):
+    check_repeated_static(theory)
     check_static_stack(theory)
     check_static_buffer(theory)
     check_static_addresses(theory)

@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#[derive(Drop, Clone, Copy)]
+struct Slot {
+    state: u32,
+}
+
+static SLOTS: [Slot; 20608] = [Slot { state: 0 }; 20608];
+static TAG: u8 = 42;
+
+fn main() -> u8 {
+    if SLOTS[20607].state == 0 { TAG } else { 1 }
+}

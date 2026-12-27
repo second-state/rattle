@@ -1,0 +1,158 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Use the repeated-field encoding for a whole static array. The element
+-- layout must come from the array's own layout derivation. A different
+-- array length or a different initializer uses the ordinary MIR encoder.
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Context use Context, concrete, type_layout
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Bytes, overwrite, range
+from RattleLanguage.Layout use Layout, if_small, layout_of, layout_within, shape_of
+from RattleLanguage.Layout.Shapes use aggregate_layout, array_shape
+from RattleLanguage.Options use all, bind, repeat
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use Constant, Static, repeat_constant
+from RattleLanguage.Target use max_type_size
+from RattleLanguage.Types use Concrete, Declarations, array_of, instantiate, same_type
+from RattleLanguage.Value use Value, aggregate, to_values, uninit
+from RattleMachine.Statics use Placement, add_static, add_statics, initial_memory, value_of_constant
+from RattleMemory.Memory use Memory, allocate, holds_static, new_block, static
+from RattleMemory.Result use Result, done, require, required, ◌>>=◌, ◌>>◌
+use RattleWasm.Tile
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev element : Declarations → Concrete → Option Layout
+element d = layout_within d d.limits.max_type_depth
+
+abbrev array : Declarations → Concrete → ℕ → Layout → Layout
+array d inner n e = aggregate_layout d.target (array_of inner n) (array_shape e n)
+
+array_info : (d : Declarations) (inner : Concrete) (n : ℕ) (l : Layout)
+    → layout_of d (array_of inner n) ≡ some l
+    → (e : Layout) × (element d inner ≡ some e) × (l ≡ array d inner n e)
+array_info d inner n l found =
+    let own = array_of inner n in
+    let finish = aggregate_layout d.target own in
+    let step = bind_found (bind (shape_of d own) (if_small d)) (λ sh. some (finish sh)) found in
+    let shape = bind_found (shape_of d own) (if_small d) step.1 in
+    let el = bind_found (element d inner) (λ e. some (array_shape e n)) shape.1 in
+    let into = only_if_found (leb shape.0.size (max_type_size d.target)) shape.0 shape.2 in
+    let eq = some-injective (array_shape el.0 n) shape.0 el.2 ∙ into.1 in
+    (el.0, el.1, sym (ap finish eq ∙ some-injective (finish step.0) l step.2))
+
+abbrev fast : (d : Declarations) (inner : Concrete) (n : ℕ) (e : Layout)
+    → Option Concrete
+    → Option Value
+    → Option Bytes
+fast d inner n e (some own) (some value) =
+    cond (same_type own (array_of inner n)) (Tile.repeated e value n) none
+fast _ _ _ _ _ _ = none
+
+one :
+    (d : Declarations) (inner : Concrete) (n : ℕ) (e : Layout) (own : Option Concrete)
+    (v : Option Value)
+    → bind
+        (bind own λ ty. bind v λ a. some (aggregate ty 0 (to_values (repeat n a))))
+        ((array d inner n e).encode 0)
+      ≡ fast d inner n e own v
+one d inner n e (some ty) (some v) =
+    let finish : (o : Option Bytes) → bind o (λ b. some b) ≡ o = elim [
+      | some _ ↦ refl
+      | none ↦ refl
+    ] in
+    rw (Tile.agrees e v n, finish (Tile.repeated e v n)) refl
+one _ _ _ _ _ _ = refl
+
+mod _ (p : Program) (places : Placement p.declarations.target) (id : ℕ) (c : Context)
+    (l : Layout) where
+  abbrev slow : Constant → Option Bytes
+  slow x = bind (value_of_constant p places id c x) (l.encode 0)
+
+  abbrev choose : Concrete → Constant → Option Bytes
+  choose (array_of inner n) (repeat_constant ty count value) =
+      let original = slow (repeat_constant ty count value) in
+      cond (eqb count n)
+        (bind (element c.declarations inner) λ e.
+          fast c.declarations inner n e (concrete c ty) (value_of_constant p places id c value))
+        original
+  choose _ x = slow x
+
+  correct :
+      (t : Concrete) (x : Constant) → layout_of c.declarations t ≡ some l → slow x ≡ choose t x
+  correct (array_of inner n) (repeat_constant ty count value) found = by_count (eqb count n) refl
+    where
+      by_count : (b : Bool)
+          → eqb count n ≡ b
+          → slow (repeat_constant ty count value)
+            ≡ choose (array_of inner n) (repeat_constant ty count value)
+      by_count false bad = rw bad refl
+      by_count true ok =
+          let e = array_info c.declarations inner n l found in
+          let same : count ≡ n = grind_qf only ok in
+          rw (ok, same, e.1, e.2)
+            (one c.declarations inner n e.0 (concrete c ty) (value_of_constant p places id c value))
+  correct _ _ _ = refl
+
+-- The Wasm placement chooses zero for every NaN seed. Only the encoder
+-- changes. Both passes use the original loader's placement checks.
+mod _ (p : Program) (places : Placement p.declarations.target)
+    (zeroes : (id : ℕ) → places.of_nans id ≡ 0) where
+  abbrev old : Static → Context → Layout → Option Bytes
+  old item c l =
+      bind (value_of_constant p places item.id c item.initial) (l.encode (places.of_nans item.id))
+
+  abbrev quick : Static → Context → Layout → Option Bytes
+  quick item c l = bind (concrete c item.type) λ own. choose p places item.id c l own item.initial
+
+  same : (item : Static) (c : Context) (l : Layout)
+      → type_layout c item.type ≡ some l
+      → old item c l ≡ quick item c l
+  same item c l valid =
+      let found = bind_found (concrete c item.type) (layout_of c.declarations) valid in
+      rw (zeroes item.id, found.1) (correct p places item.id c l found.0 item.initial found.2)
+
+  mod _ (item : Static) (mem : Memory) where
+    abbrev install : Layout → Bytes → Result Memory
+    install layout bytes =
+        let addresses = range (places.of_static item.id) layout.size in
+        let block = new_block (static item.id) addresses (overwrite addresses bytes λ _. uninit) in
+        allocate p.declarations.target (record block { writable = item.writable }) layout.align mem
+        >>= λ allocated. done allocated.1
+
+    abbrev using :
+        (Static → Context → Layout → Option Bytes) → Context → Option Layout → Result Memory
+    using get c o = required o >>= λ l. required (get item c l) >>= install l
+
+    by_layout : (c : Context) (o : Option Layout)
+        → type_layout c item.type ≡ o
+        → using old c o ≡ using quick c o
+    by_layout _ none _ = refl
+    by_layout c (some l) ok =
+        ap (λ (payload : Option Bytes). required payload >>= install l) (same item c l ok)
+
+    add_same : add_static p places old item mem ≡ add_static p places quick item mem
+    add_same =
+        let ok = all (λ b. not (holds_static item.id b)) mem in
+        let env =
+          instantiate p.declarations (record { parameter_count = 0; terms = item.terms }) [] in
+        ap (λ f. require ok >> (required env >>= f))
+          (fun_ext λ e.
+            let c : Context = record { declarations = p.declarations; environment = e } in
+            by_layout c (type_layout c item.type) refl)
+
+  all_same : (items : List Static) (mem : Memory)
+      → add_statics p places old items mem ≡ add_statics p places quick items mem
+  all_same [] mem = refl
+  all_same (item ∷ more) mem = λ i. add_same item mem i >>= λ bigger. all_same more bigger i
+
+  abbrev pub load : Result Memory
+  load = add_statics p places (λ _ _ _. some λ _. uninit) p.statics [] >>= λ _.
+      add_statics p places quick p.statics []
+
+  pub identical : initial_memory p places ≡ load
+  identical = λ i.
+      add_statics p places (λ _ _ _. some λ _. uninit) p.statics [] >>= λ _. all_same p.statics [] i

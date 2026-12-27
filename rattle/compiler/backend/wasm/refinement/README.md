@@ -521,6 +521,18 @@ The [buffer example](../../../../tests/wasm/replay_static_buffer.rt) has a 16 Ki
 
 For ordinary returning commands with a large static and no linear memory writes, the checker names the MIR contents separately and unfolds them on individual reads. It reuses the initial comparison only when both the MIR block prefix and the Wasm memory match. The rest of the blocks are checked at each synchronization point. `reuse` derives the same replay theorem with the full memory guard. A test replaces the Wasm memory after proving the initial comparison and checks that the saved proof no longer applies.
 
+### Loading repeated arrays
+
+```sh
+./wasm.sh verify-mir tests/wasm/replay_repeated.rt /tmp/slots.wasm --stack-size 512 --expect 42 --fuel 34
+```
+
+The [slot example](../../../../tests/wasm/replay_repeated.rt) loads the last of 20,608 four-byte records, then reads a byte from the next static. With a 512-byte stack the array begins at 1536 and spans 82,432 bytes. Moving the load from 83964 to 83960 still reads zero. Replay rejects the wrong address even though the exit remains 42.
+
+The MIR loader normally encodes a repeated array as one field per element. [Tile.antt](src/Tile.antt) proves that for a zero NaN seed the same bytes can be computed by encoding the element once and looking up the byte at its offset modulo the element size. The proof covers empty arrays, zero-sized elements and failure to encode. It preserves the entire MIR byte, including provenance.
+
+[StaticArray.antt](src/StaticArray.antt) obtains the element layout at the same nesting depth as the MIR array layout. It uses this rule only for a whole static array whose initializer repeats exactly the declared number of elements. Other cases follow the ordinary encoder. In particular a nonempty array with a zero repeat count still fails initialization. `identical` proves equality with the result of both passes of `initial_memory`, including failures. The generated certificate still requires the original loader to succeed.
+
 ### Preserving statics across writes
 
 ```sh
@@ -887,6 +899,7 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] [Resolve references between statics](#following-pointers-between-statics), including nested initializers, repeated pointers and cycles.
 - [x] Check [static addresses from codegen](#following-pointers-between-statics) independently of projection order.
 - [x] [Split initial memory checks](#checking-large-static-objects) and reuse the image proof for unchanged statics.
+- [x] [Prove the repeated array encoder](#loading-repeated-arrays) equivalent to loading the original MIR statics.
 - [x] [Preserve the static image across stack writes](#preserving-statics-across-writes) and check every intermediate Wasm memory.
 - [x] [Relate memory growth to fresh MIR mappings](#growing-linear-memory-and-mapping-fresh-pages), including the explicit refusal event.
 - [x] [Replay a successful page mapping](#replaying-a-compiled-page-mapping) through the ordinary compiler and runtime.

@@ -8,6 +8,8 @@ pub mod Module
 pub mod Packed
 pub mod Memory
 pub mod Data
+pub mod Tile
+pub mod StaticArray
 pub mod Statics
 pub mod LinearMemory
 pub mod PointerOffset

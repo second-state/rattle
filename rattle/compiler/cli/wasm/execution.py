@@ -336,6 +336,7 @@ sample = (Reference.verify (Reference.returns certificate),
 
 
 STATIC_MODULES = {"RattleWasm.Data", "RattleWasm.Protected", "RattleWasm.ReplayRange",
+                  "RattleWasm.Tile", "RattleWasm.StaticArray",
                   "RattleWasm.Statics", "RattleWasmReference.Loaded",
                   "Rattle-mir-specs.Formats.PackedPackedDeclaration", "Rattle-mir-specs.Constants"}
 STATIC_CHECKS = {"packed", "declared", "initialized", "apart", "fits", "agrees"}
@@ -445,7 +446,7 @@ declared : Loaded.declarations rows ≡ some items
 declared = refl
 
 initialized : Statics.initial {args} locations ≡ done (Statics.blocks {args} locations)
-initialized = refl
+initialized = Statics.loaded {args} locations refl
 
 apart : Data.separate (Statics.blocks {args} locations) ≡ true
 apart = refl
