@@ -155,7 +155,7 @@ pub fn compile(
     exports: &[Export],
     options: &Options,
 ) -> Result<Vec<u8>, String> {
-    compile_with_addresses(units, main, exports, options).map(|(bytes, _)| bytes)
+    compile_with_placements(units, main, exports, options).map(|(bytes, _)| bytes)
 }
 
 /// The same compilation with the memory32 addresses assigned to statics.
@@ -166,6 +166,21 @@ pub fn compile_with_addresses(
     exports: &[Export],
     options: &Options,
 ) -> Result<(Vec<u8>, HashMap<ItemId, u32>), String> {
+    let (bytes, placements) = compile_with_placements(units, main, exports, options)?;
+    let mut addresses = HashMap::new();
+    for (id, placement) in &placements {
+        addresses.insert(*id, placement.0);
+    }
+    Ok((bytes, addresses))
+}
+
+/// Return each memory32 base and size. Sizes only guide proof splitting.
+pub fn compile_with_placements(
+    units: &[Unit],
+    main: Option<ItemId>,
+    exports: &[Export],
+    options: &Options,
+) -> Result<(Vec<u8>, HashMap<ItemId, (u32, u32)>), String> {
     let (program, items) = (
         Program::new(units),
         program::items_of(units, options.limits),
@@ -266,7 +281,7 @@ pub fn compile_with_addresses(
         least_memory: memory_end.div_ceil(PAGE) as u32,
         stack_pointer: stack_top as u32,
     };
-    Ok((module.encode(), std::mem::take(&mut shared.static_addresses)))
+    Ok((module.encode(), std::mem::take(&mut shared.static_placements)))
 }
 
 const MOST_STACK_BYTES: u64 = 1 << 30;

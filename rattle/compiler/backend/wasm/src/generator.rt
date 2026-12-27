@@ -141,7 +141,7 @@ pub(crate) struct Generator<'a> {
     used_methods: HashMap<ItemId, Vec<u32>>,
     watchers: HashMap<ItemId, Vec<u32>>,
 
-    pub(crate) static_addresses: HashMap<ItemId, u32>,
+    pub(crate) static_placements: HashMap<ItemId, (u32, u32)>,
     unwritten_statics: Vec<ItemId>,
     /// Where all thread locals are, one after another, and how many bytes they take.
     thread_locals: Option<(u32, u32)>,
@@ -271,7 +271,7 @@ impl<'a> Generator<'a> {
             used_parts: Vec::new(),
             used_methods: HashMap::new(),
             watchers: HashMap::new(),
-            static_addresses: HashMap::new(),
+            static_placements: HashMap::new(),
             unwritten_statics: Vec::new(),
             thread_locals: None,
             default_stack: data_start - function::STACK_BOTTOM,
@@ -669,19 +669,19 @@ impl<'a> Generator<'a> {
 
     /// Where a static or a thread local is.
     pub(crate) fn static_address(&mut self, id: ItemId) -> Result<u32, Stop> {
-        if let Some(address) = self.static_addresses.get(&id) {
+        if let Some((address, _)) = self.static_placements.get(&id) {
             return Ok(*address);
         }
         if id == ItemId::input_bounds() {
             let address = self.data.reserve(48, 8).unwrap_or(0);
-            self.static_addresses.insert(id, address);
+            self.static_placements.insert(id, (address, 48));
             self.inputs = Some(address);
             return Ok(address);
         }
 
         if let Some(Declaration::ThreadLocal(_)) = self.types.declaration(id) {
             self.place_thread_locals()?;
-            return self.static_addresses.get(&id).copied().ok_or(Stop::Abort);
+            return self.static_placements.get(&id).map(|p| p.0).ok_or(Stop::Abort);
         }
         if let Some(packed) = self.program.static_item(id)
             && let Declaration::Static(item) = packed.get()
@@ -699,7 +699,7 @@ impl<'a> Generator<'a> {
         let Some(address) = self.data.reserve(layout.size(), layout.align()) else {
             return unsupported("statics this large");
         };
-        self.static_addresses.insert(id, address);
+        self.static_placements.insert(id, (address, layout.size() as u32));
         Ok(address)
     }
 

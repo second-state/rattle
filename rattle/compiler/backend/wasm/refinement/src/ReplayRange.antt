@@ -4,7 +4,9 @@
 -- of replay. Each pass still follows the complete execution.
 from Prim.Native.Nat use min, suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌
 from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Bytes
 from RattleLanguage.Options use all, bind, only_if
+from RattleLanguage.Value use uninit
 from RattleMachine.Machine use State, running
 from RattleMemory.Memory use Block
 from RattleWasm.Machine use Image, State as Wasm, active, step
@@ -18,6 +20,7 @@ from RattleWasm.ReplayEvent use Action, idle, move, wait
 from RattleWasm.ReplayMir use PolicyFor
 from RattleWasm.Serial use TraceMode
 from native.Bool use all_below, all_below_of_forall, leb, of_all_below
+from native.List use drop, get_elem?, take
 from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, none-ne-some, some
@@ -91,6 +94,80 @@ combined lo mid (running _ w) mem x y =
     let all_good = merge_all lo mid mem w.memory (grind_qf only x) (grind_qf only y) in
     grind_qf only (x, all_good)
 combined _ _ _ _ bad _ = absurd (false≢true bad)
+
+-- Check the loader's image before any step. Each lemma can check a
+-- different range. The last range has no upper bound.
+mod _ (m : State) (mem : Memory) where
+  abbrev pub ImagePart : ℕ → Option ℕ → Type 0
+  ImagePart lo hi = section lo hi m mem ≡ true
+
+  abbrev pub Images : ℕ → List ℕ → Type 0
+  Images lo [] = ImagePart lo none
+  Images lo (mid ∷ more) = ImagePart lo (some mid) × Images mid more
+
+  assemble : (lo : ℕ) (cuts : List ℕ) → Images lo cuts → ImagePart lo none
+  assemble lo [] proof = proof
+  assemble lo (mid ∷ more) proof = combined lo mid m mem proof.0 (assemble mid more proof.1)
+
+  pub checked_image : (cuts : List ℕ) → Images 0 cuts → sync m mem ≡ true
+  checked_image cuts pieces = rw complete at (assemble 0 cuts pieces)
+
+-- Name the contents separately so that replay can reduce an individual
+-- read without unfolding every byte of every static under a binder.
+abbrev pub contents : List Block → ℕ → Bytes
+contents bs i = elim (get_elem? bs i) [ some b ↦ b.contents | none ↦ λ _. uninit ]
+
+abbrev replace : (ℕ → Bytes) → ℕ → List Block → List Block
+replace _ _ [] = []
+replace read i (b ∷ more) = record b { contents = read i } ∷ replace read (suc i) more
+
+abbrev pub prepared : (ℕ → Bytes) → State → State
+prepared read (running ts w) = running ts (record w { memory = replace read 0 w.memory })
+prepared _ m = m
+
+abbrev pub prefix : ℕ → State → List Block
+prefix n (running _ w) = take n w.memory
+prefix _ _ = []
+
+-- The initial prefix can share one image proof across many moves.
+-- The prefix and memory are arguments, so a change on either side
+-- prevents reuse. Other blocks are always checked in the usual way.
+unfoldable pub matches_prefix : Memory → List Block → Bool
+matches_prefix mem bs = leb mem.pages 65536 && all (present mem) bs
+
+abbrev pub cached : ℕ → Guard
+cached n (running _ w) mem =
+    matches_prefix mem (take n w.memory) && all (present mem) (drop n w.memory)
+cached _ _ _ = false
+
+pub remember : (m : State) (mem : Memory)
+    → sync m mem ≡ true
+    → elim m [ running _ w ↦ matches_prefix mem w.memory | _ ↦ false ] ≡ true
+unfolding matches_prefix
+remember (running _ _) _ ok = ok
+remember _ _ bad = absurd (false≢true bad)
+
+split_blocks : (p : Block → Bool) (n : ℕ) (bs : List Block)
+    → (all p (take n bs) && all p (drop n bs)) ≡ all p bs
+split_blocks _ zero _ = refl
+split_blocks _ (suc _) [] = refl
+split_blocks p (suc n) (b ∷ more) = let rec = split_blocks p n more in grind_qf only rec
+
+cached_sync : (n : ℕ) → cached n ≡ sync
+unfolding matches_prefix
+cached_sync n = fun_ext λ m. fun_ext λ mem. good m mem
+  where
+    good : (m : State) (mem : Memory) → cached n m mem ≡ sync m mem
+    good (running _ w) mem =
+        let all_ok = split_blocks (present mem) n w.memory in grind_qf only all_ok
+    good _ _ = refl
+
+pub reuse :
+    {mode : TraceMode} {p : Program} (policy : PolicyFor mode p) (entries : Table) (code : Image)
+    (ticks : ℕ) (delay : Bool) (bases : Bases) (m : State) (s : Wasm) (end : State) (n : ℕ)
+    → scan (cached n) policy entries code ticks delay s (cursor idle bases m) ≡ some end
+    → replay_with policy entries code ticks delay bases m s ≡ some end
+reuse policy entries code ticks delay bases m s end n proof = rw (cached_sync n) at proof
 
 mod _ {a b c : Guard} (unite : Combine a b c) (end : State) where
   -- The guard can reject a move. It cannot change the base, the

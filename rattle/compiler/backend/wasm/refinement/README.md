@@ -217,7 +217,7 @@ The [machine test](../../../../tests/wasm/machine.py) passes `--project-mir main
 
 [Packed.antt](src/Packed.antt) decodes these bytes into the function table used by the MIR machine. The test proposes the three helper IDs in discovery order. AnTT checks every lookup, including the IDs embedded in the calls, the entry, type terms, parameters, result, all local types and the complete nested bodies. The injective layout for `count` maps MIR local 0 to Wasm local 0, return local 1 to slot 7 and locals 2 through 7 to slots 1 through 6. The unused scratch locals remain uninitialized. Wasm slot 8 holds the saved stack pointer.
 
-After the function rows, the projection prints [named types](#checking-named-type-layouts) as `["type", id, payload]`, [trait implementations](#resolving-static-trait-methods) as `["impl", id, payload]` and [statics](#following-pointers-between-statics) as `["static", id, payload, address]`. A static that codegen never placed has no fourth field. The reader also accepts earlier three-field static rows. Addresses are memory32 placement hints, separate from the packed declarations.
+After the function rows, the projection prints [named types](#checking-named-type-layouts) as `["type", id, payload]`, [trait implementations](#resolving-static-trait-methods) as `["impl", id, payload]` and [statics](#following-pointers-between-statics) as `["static", id, payload, address, size]`. A static that codegen never placed has only the first three fields. The reader also accepts earlier rows with an address alone. Addresses propose memory32 placements. Sizes guide proof splitting. Both are separate from the packed declarations.
 
 The projection visits at most 1024 concrete function instances, with at most 32 declarations of each kind and 4096 payload bytes per item. A generic declaration appears once regardless of how many instances codegen emits. The decoder accepts direct and method calls with known generic arguments, `Entry::Start` and up to 16 nested body levels including the outermost body. It reads type, named, array, const, impl, part and apply terms. Unsupported tags, malformed lengths and trailing bytes fail the lookup.
 
@@ -507,6 +507,19 @@ python3 -B tests/wasm/replay.py tests/wasm/replay_static_loop.rt --cycle 9 2
 The [recursive example](../../../../tests/wasm/replay_static_tree.rt) reads its depth from a static. At depth 2 the command returns 42 in 125 Wasm steps on a 64-byte stack. With 32 bytes it traps on step 44. Both outcomes use the same initialized states for direct replay and for [proved calls](#composing-replay-with-call-proofs). The [loop example](../../../../tests/wasm/replay_static_loop.rt) reads its condition once and then takes a static address on every iteration. The lookup is present in MIR even though only loop control remains in the Wasm body.
 
 The tests cross initializers from two builds that differ only at an unread byte. They also shift a load between two elements with the same value. Both changes preserve the exit byte and fail different proof obligations.
+
+### Checking large static objects
+
+```sh
+./wasm.sh verify-mir tests/wasm/replay_static_buffer.rt /tmp/buffer.wasm --stack-size 512 --expect 42 --fuel 34
+./wasm.sh recheck-mir tests/wasm/replay_static_buffer.rt /tmp/buffer.wasm --stack-size 512 --expect 42 --fuel 34
+```
+
+The [buffer example](../../../../tests/wasm/replay_static_buffer.rt) has a 16 KiB uninitialized field, two initialized bytes in the same object and a separate static byte. The program reads 40 and 2. Changing the byte between them preserves the result, but fails the initial image proof.
+
+[ReplayRange.antt](src/ReplayRange.antt) splits the initial comparison at offsets inside every live MIR block. Each part has its own kernel check. The last part always extends to the end of each block, even if the size hint is too small. `checked_image` combines all parts to prove the original `sync` condition. Padding and uninitialized bytes still follow the MIR byte relation.
+
+For ordinary returning commands with a large static and no linear memory writes, the checker names the MIR contents separately and unfolds them on individual reads. It reuses the initial comparison only when both the MIR block prefix and the Wasm memory match. The rest of the blocks are checked at each synchronization point. `reuse` derives the same replay theorem with the full memory guard. A test replaces the Wasm memory after proving the initial comparison and checks that the saved proof no longer applies.
 
 ### Following pointers between statics
 
@@ -861,6 +874,7 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] [Load static declarations and active data segments](#loading-statics-and-active-data-segments) for ordinary compiled commands and match the initialized memory before replay.
 - [x] [Resolve references between statics](#following-pointers-between-statics), including nested initializers, repeated pointers and cycles.
 - [x] Check [static addresses from codegen](#following-pointers-between-statics) independently of projection order.
+- [x] [Split initial memory checks](#checking-large-static-objects) and reuse the image proof for unchanged statics.
 - [x] [Relate memory growth to fresh MIR mappings](#growing-linear-memory-and-mapping-fresh-pages), including the explicit refusal event.
 - [x] [Replay a successful page mapping](#replaying-a-compiled-page-mapping) through the ordinary compiler and runtime.
 - [x] Replay whole-block release and reuse at the same address with fresh provenance.

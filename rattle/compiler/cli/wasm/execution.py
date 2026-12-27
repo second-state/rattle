@@ -154,6 +154,7 @@ class Declarations(dict):
     def __init__(self):
         super().__init__()
         self.locations = {}
+        self.sizes = {}
 
 
 def projected_tables(output):
@@ -164,7 +165,11 @@ def projected_tables(output):
         row = json.loads(line)
         if not isinstance(row, list):
             raise ValueError("invalid MIR projection row")
-        address = None
+        address = size = None
+        if len(row) == 5 and row[0] == "static":
+            size = row.pop()
+            if type(size) is not int or not 0 <= size < 2**32:
+                raise ValueError("invalid static size")
         if len(row) == 4 and row[0] == "static":
             address = row.pop()
             if type(address) is not int or not 0 <= address < 2**32:
@@ -191,6 +196,8 @@ def projected_tables(output):
         table[key] = bytes(payload)
         if address is not None:
             declarations.locations[key] = address
+        if size is not None:
+            declarations.sizes[key] = size
     if not 1 <= len(functions) <= 32:
         raise ValueError("expected 1 to 32 projected MIR functions")
     return functions, declarations
@@ -328,7 +335,7 @@ sample = (Reference.verify (Reference.returns certificate),
 """
 
 
-STATIC_MODULES = {"RattleWasm.Data", "RattleWasm.Statics", "RattleWasmReference.Loaded",
+STATIC_MODULES = {"RattleWasm.Data", "RattleWasm.ReplayRange", "RattleWasm.Statics", "RattleWasmReference.Loaded",
                   "Rattle-mir-specs.Formats.PackedPackedDeclaration", "Rattle-mir-specs.Constants"}
 STATIC_CHECKS = {"packed", "declared", "initialized", "apart", "fits", "agrees"}
 
@@ -353,6 +360,34 @@ def wat_bytes(text):
     return bytes(result)
 
 
+def static_extent(declarations):
+    # The size hint only changes how the proof is divided. In particular
+    # a missing or underestimated size can never shorten the last check.
+    return max(getattr(declarations, "sizes", {}).values(), default=0)
+
+
+def initial_image(args, pages, extent):
+    """Bound each kernel check independently, including the final suffix."""
+    state = f"(Statics.first {args} locations) (Data.load (empty {pages}) segments)"
+    goal = f"agrees : sync {state} ≡ true"
+    # Looking up a byte in a MIR list can cost more at higher offsets.
+    # Bound the amount of proof text generated even for a huge hint.
+    cuts = []
+    for start, end, width in [(0, 16384, 4096), (16384, 32768, 2048), (32768, 65536, 1024)]:
+        cuts.extend(range(start + width, min(extent, end + 1), width))
+    if not cuts:
+        return f"{goal}\nagrees = refl"
+    parts = []
+    for i, (lo, hi) in enumerate(zip([0] + cuts, cuts + [None])):
+        limit = "none" if hi is None else f"(some {hi})"
+        parts.append(f"image_{i} : ReplayRange.ImagePart {state} {lo} {limit}\nimage_{i} = refl")
+    proof = f"image_{len(cuts)}"
+    for i in reversed(range(len(cuts))):
+        proof = f"(image_{i}, {proof})"
+    parts.append(f"{goal}\nagrees = ReplayRange.checked_image {state} {reference.literal(cuts)} {proof}")
+    return "\n\n".join(parts)
+
+
 def static_input(module, table, declarations, stack, *, binary=None, watch_maps=False):
     entry, main, bodies, wat, header = image_input(module, table, binary=binary, watch_maps=watch_maps)
     memory = re.findall(r"^  \(memory \(;0;\) (\d+)\)", wat, re.MULTILINE)
@@ -371,6 +406,7 @@ def static_input(module, table, declarations, stack, *, binary=None, watch_maps=
 from RattleWasm.Packed use Item
 from RattleMemory.Result use done
 use RattleWasm.Data
+use RattleWasm.ReplayRange
 from RattleWasm.File use with_data
 from RattleWasm.Memory use empty
 from RattleWasm.Module use Segments
@@ -415,8 +451,7 @@ apart = refl
 fits : Data.valid {1024 + stack} {pages} segments ≡ true
 fits = refl
 
-agrees : sync (Statics.first {args} locations) (Data.load (empty {pages}) segments) ≡ true
-agrees = refl
+{initial_image(args, pages, static_extent(declarations))}
 
 abbrev launch : State
 launch = Statics.entry program {entry} {stack} {pages} segments
@@ -463,7 +498,6 @@ def refusal_claim(module, table, stack, expected, sizes, *, growth=0, growth_bud
     basis = "PageBudget.host_pages" if growth_budget == "wasm" else "PageBudget.exact"
     return """use RattleWasm.PageBudget
 use RattleWasm.Refusal
-use RattleWasm.ReplayRange
 from RattleWasm.ReplayMir use tracing
 from RattleWasm.ReplayEvent use idle
 """ + header + duration_input(budget) + f"""
@@ -517,12 +551,52 @@ sample = Loaded.verify {loaded} encoded aligned packed declared initialized apar
 """
 
 
+def static_return(args, pages, expected, replay, declarations, bodies):
+    goal = f"checked : {replay} ≡ some (last {expected})"
+    # A store can change the Wasm memory even outside the static prefix.
+    # Only propose reusing the initial equality for read-only images.
+    writes = ("store", "memory_copy", "memory_fill", "memory_grow")
+    if static_extent(declarations) < 512 or any(
+            op.startswith(writes) for body in bodies.values() for op in body):
+        return f"""{goal}
+unfolding RattleTrees.Tree.iterate
+checked = simp (pure-bind, root-bind, root-node, root-generate)"""
+
+    count = sum(payload[4] == DECLARATION_TAGS["static"] for payload in declarations.values())
+    first = f"(Statics.first {args} locations)"
+    blocks = f"(Statics.blocks {args} locations)"
+    memory = f"(Data.load (empty {pages}) segments)"
+    return f"""unfoldable contents : ℕ → RattleLanguage.Bytes.Bytes
+contents = ReplayRange.contents {blocks}
+
+read : (i q : ℕ) → contents i q ≡ ReplayRange.contents {blocks} i q
+unfolding contents
+read _ _ = refl
+
+abbrev start : RattleMachine.Machine.State
+start = ReplayRange.prepared contents {first}
+
+saved : ReplayRange.matches_prefix {memory} (ReplayRange.prefix {count} start) ≡ true
+unfolding contents
+saved = ReplayRange.remember {first} {memory} agrees
+
+reused : replay_with (Statics.policy {args}) entries program ticks false infer start launch ≡ some (last {expected})
+unfolding RattleTrees.Tree.iterate
+reused = ReplayRange.reuse (Statics.policy {args}) entries program ticks false infer
+    start launch (last {expected}) {count}
+    (simp (pure-bind, root-bind, root-node, root-generate, saved, read) steps 32000000)
+
+{goal}
+unfolding contents
+checked = reused"""
+
+
 def static_claim(module, table, declarations, stack, expected, *, cycle=None, budget=512, binary=None):
     if cycle and (cycle[0] < 0 or cycle[1] < 1 or sum(cycle) > budget):
         raise ValueError("invalid static cycle bounds")
     if cycle:
         budget = cycle[0]
-    entry, main, _, header, pages, loaded = static_input(module, table, declarations, stack, binary=binary)
+    entry, main, bodies, header, pages, loaded = static_input(module, table, declarations, stack, binary=binary)
     args = f"entries {main} {stack} items"
     common = header + duration_input(budget)
     proof = f"""(Statics.src {args}) (Statics.policy {args}) entries program (Statics.first {args} locations) launch"""
@@ -571,13 +645,14 @@ certificate = Trap.prove_from {proof} ticks infer {start} checked
 """
     else:
         result = "returns_from"
-        claim = "from RattleWasm.Command use ExecutionFrom\n" + common + f"""
+        claim = """use RattleLanguage.Bytes
+use RattleMachine.Machine
+from RattleWasm.Command use ExecutionFrom
+""" + common + f"""
 abbrev ticks : ℕ
 ticks = duration
 
-checked : {replay} ≡ some (last {expected})
-unfolding RattleTrees.Tree.iterate
-checked = simp (pure-bind, root-bind, root-node, root-generate)
+{static_return(args, pages, expected, replay, declarations, bodies)}
 
 before_exit : outcome (run program (duration - 1) launch) ≡ none
 before_exit = refl

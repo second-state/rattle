@@ -929,6 +929,43 @@ def check_recursion(theory):
         print("AnTT rejected a changed MIR or Wasm decrement even on the inactive branch.")
 
 
+def check_static_buffer(theory):
+    with tempfile.TemporaryDirectory() as work:
+        source = ROOT / "tests/wasm/replay_static_buffer.rt"
+        module = Path(work) / "buffer.wasm"
+        table, rows = compile_tables(source, module, 512)
+        if list(rows.sizes.values()) != [16386, 1]:
+            raise SystemExit("expected a large buffer and a separate byte")
+        verify_statics(theory, module, table, rows, 512, 42, budget=34, source=source)
+
+        # The changed byte is the last byte of the first static. The guest
+        # reads its two neighbors and gives the same answer either way.
+        other = Path(work) / source.name
+        other.write_text(source.read_text().replace("tail: 0", "tail: 9"))
+        changed = other.with_suffix(".wasm")
+        same, different = compile_tables(other, changed, 512)
+        if same != table or different == rows or different.locations != rows.locations:
+            raise ValueError("expected only the packet initializer to change")
+        check_modes(changed, 42, trap=False)
+
+        # Understate the extent by one. The final image lemma still checks
+        # the entire suffix of the MIR block, including the missing byte.
+        rows.sizes[next(iter(rows.sizes))] -= 1
+        claim = static_claim(changed, table, rows, 512, 42, budget=34)
+        (theory / "Lib.antt").write_text(claim.split("abbrev launch : State")[0])
+        reference.expect_failure(theory, "image_4", "agrees")
+
+        # Substitute the second memory only at launch, after establishing
+        # the original initial image. The saved proof cannot cover it.
+        original = static_claim(module, table, rows, 512, 42, budget=34)
+        segments = claim.split("segments = ", 1)[1].splitlines()[0]
+        header, launch = original.split("launch = ", 1)
+        changed_start = header + "launch = " + launch.replace(" segments", " " + segments, 1)
+        (theory / "Lib.antt").write_text(changed_start.split("checked : replay_with")[0])
+        reference.expect_failure(theory, "reused", diagnostic="NoProofFound")
+        print("AnTT rejected a changed final byte and reuse of the old image after a memory change.")
+
+
 def check_static_addresses(theory):
     # main discovers left before right, but the backend processes its
     # pending functions in reverse. The u8 precedes the aligned u32.
@@ -947,6 +984,19 @@ def check_static_addresses(theory):
         reference.expect_failure(theory, "agrees")
 
         first = next(iter(rows.locations))
+        main = json.dumps([1, [0] * 4]) + "\n"
+        placed = ["static", first, list(rows[first]), 1540]
+        _, legacy = projected_tables(main + json.dumps(placed))
+        if legacy.locations != {first: 1540} or legacy.sizes:
+            raise ValueError("expected an address without a size")
+        for size in [True, -1, 2**32, None, "4"]:
+            try:
+                projected_tables(main + json.dumps([*placed, size]))
+            except ValueError as error:
+                if "invalid static size" not in str(error):
+                    raise
+            else:
+                raise SystemExit("invalid static size accepted")
         for base in [1536, 1538, 1024]:
             rows.locations[first] = base
             claim = static_claim(module, table, rows, 512, 42)
@@ -966,6 +1016,7 @@ def check_static_addresses(theory):
 
 
 def check_initializers(theory):
+    check_static_buffer(theory)
     check_static_addresses(theory)
     with tempfile.TemporaryDirectory() as work:
         module = Path(work) / "loaded.wasm"
