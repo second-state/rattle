@@ -38,6 +38,25 @@ fill mem address value count = record mem {
   contents = λ q. cond (leb address q && ltb q (address + count)) (value % 256) (mem.contents q);
 }
 
+-- Read the original memory even when the ranges overlap.
+abbrev pub copy : Memory → (dst src count : ℕ) → Memory
+copy mem dst src count = record mem {
+  contents = λ q.
+      cond (leb dst q && ltb q (dst + count)) (mem.contents (src + (q - dst))) (mem.contents q);
+}
+
+pub copied : (m : Memory) (dst src n i : ℕ)
+    → i < n
+    → (copy m dst src n).contents (dst + i) ≡ m.contents (src + i)
+copied m dst src n i small =
+    let hit : leb dst (dst + i) && ltb (dst + i) (dst + n) ≡ true = grind_qf in
+    let shift : dst + i - dst ≡ i = omega in rw (hit, shift) refl
+
+pub outside_copy : (m : Memory) (dst src n q : ℕ)
+    → leb dst q && ltb q (dst + n) ≡ false
+    → (copy m dst src n).contents q ≡ m.contents q
+outside_copy m dst src n q miss = rw miss refl
+
 abbrev pub byte : Memory → ℕ → ℕ
 byte mem p = mem.contents p % 256
 

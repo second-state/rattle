@@ -922,8 +922,47 @@ def check_mappings(theory):
                       "a one-byte-short release")
 
 
+def check_remapping(theory):
+    for name, steps, bases in [
+            ("remap", 1077, [65536, 65536]),
+            ("refused", 1057, [65536, 0]),
+            ("move", 2365, [65536, 69632, 73728])]:
+        source = ROOT / f"tests/wasm/replay_{name}.rt"
+        with tempfile.TemporaryDirectory() as work:
+            module = Path(work) / f"{name}.wasm"
+            table = compile_projected(source, module, 512)
+            verify_replay(theory, module, table, 512, 42, budget=steps, exact=steps, source=source)
+            claim = replay_claim(module, table, 512, 42, budget=steps, override=bases)
+            validate_claim(theory, module, claim, set(), {"before_exit"})
+            if name == "refused":
+                continue
+            if name == "remap":
+                # The numeric address survives a shrink. The old pointer does not.
+                [(main, payload)] = table.items()
+                load = bytes([13, 0, 2, 6, 0, 0])
+                if payload.count(load) != 1:
+                    raise SystemExit("missing load through the remapped pointer")
+                stale = {main: payload.replace(load, bytes([13, 0, 1, 6, 0, 0]))}
+                reject_replay(theory, replay_claim(module, stale, 512, 42, budget=steps),
+                              "the old pointer after an in-place remap")
+                before, after = "20 00 42 20 42 10 10 04", "20 00 42 20 42 0f 10 04"
+                change = "a remap to 15 bytes instead of 16"
+            else:
+                # Only copy the first byte. The exit is unchanged, but offset 24 is lost.
+                before, after = "20 02 a7 fc 0a 00 00", "42 01 a7 fc 0a 00 00"
+                change = "a remap that loses an unread byte"
+            original = module.read_bytes()
+            if original.count(bytes.fromhex(before)) != 1:
+                raise SystemExit(f"missing instruction sequence in {name}")
+            changed = module.with_name("changed.wasm")
+            changed.write_bytes(original.replace(bytes.fromhex(before), bytes.fromhex(after)))
+            check_modes(changed, 42, trap=False)
+            reject_replay(theory, replay_claim(changed, table, 512, 42, budget=steps), change)
+
+
 def check_replays(theory):
     check_mappings(theory)
+    check_remapping(theory)
     check_statics(theory)
     check_recursion(theory)
     with tempfile.TemporaryDirectory() as work:

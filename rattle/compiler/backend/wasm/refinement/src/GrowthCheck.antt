@@ -23,11 +23,11 @@ from RattleWasm.Growth use Region, grow, mapped, mapping
 from RattleWasm.LinearMemory use empty_image, pointer_image
 from RattleWasm.Machine use
     Store, active, exited, frame, invalid, launch, returned, run, stopped, trapped
-from RattleWasm.Memory use empty, extend, fill, put
+from RattleWasm.Memory use copy, empty, extend, fill, put
 from RattleWasm.Module use
     Bytes, Image, and32, and64, call, const, const64, defined, defined_full, div_u64, envelope, eq,
-    eqz, exit_host, i64_local, load8, memory_fill, memory_grow, memory_size, mul, mul64, return,
-    store8, sub64, xor64
+    eqz, exit_host, i64_local, load8, memory_copy, memory_fill, memory_grow, memory_size, mul,
+    mul64, return, store8, sub64, xor64
 from RattleWasm.PointerOffset use pointer_offset
 from RattleWasm.Simulation use Path, finish, last, schedule, segment
 from native.Bool use eqb
@@ -163,6 +163,47 @@ fill_empty :
     run [] 5 (active start (frame [ const 65536, const 1, const 0, memory_fill ] [] false) [])
     ≡ stopped (record start { memory = fill start.memory 65536 1 0 }) (returned [])
 fill_empty = refl
+
+-- The byte read last would be overwritten by a sequential copy
+-- in the wrong direction. Both intervals must fit before any write.
+abbrev pattern : Store
+pattern = record start { memory = put (put (put start.memory 0 42) 1 77) 2 17 }
+
+copy_right :
+    run [] 7 (
+      active pattern
+        (frame [ const 1, const 0, const 2, memory_copy, const 2, load8 0 ] [] true)
+        [])
+    ≡ stopped (record start { memory = copy pattern.memory 1 0 2 }) (returned [ 77 ])
+copy_right = refl
+
+copy_left :
+    run [] 7 (
+      active pattern
+        (frame [ const 0, const 1, const 2, memory_copy, const 0, load8 0 ] [] true)
+        [])
+    ≡ stopped (record start { memory = copy pattern.memory 0 1 2 }) (returned [ 77 ])
+copy_left = refl
+
+copy_source_oob :
+    run [] 4 (active pattern (frame [ const 0, const 65535, const 2, memory_copy ] [] false) [])
+    ≡ stopped pattern trapped
+copy_source_oob = refl
+
+copy_destination_oob :
+    run [] 4 (active pattern (frame [ const 65535, const 0, const 2, memory_copy ] [] false) [])
+    ≡ stopped pattern trapped
+copy_destination_oob = refl
+
+copy_empty :
+    run [] 5 (active pattern (frame [ const 65536, const 65536, const 0, memory_copy ] [] false) [])
+    ≡ stopped (record start { memory = copy pattern.memory 65536 65536 0 }) (returned [])
+copy_empty = refl
+
+copy_empty_past_end :
+    run [] 4 (active pattern (frame [ const 65536, const 65537, const 0, memory_copy ] [] false) [])
+    ≡ stopped pattern trapped
+copy_empty_past_end = refl
 
 -- The allocator passes two i64 results back to its caller. The top
 -- of the stack is the last result and the caller's tail follows both.

@@ -75,7 +75,7 @@ The machine models `memory.size` and `memory.grow` for one unshared memory32 wit
 
 [GrowthCheck.antt](src/GrowthCheck.antt) connects a MIR mapping request, load and halt to a seven-instruction Wasm fixture. It multiplies the old page count by 65,536 and reads the new page's last byte. A second fixture checks preservation of a sentinel across growth by one, zero and `0xffffffff` pages. The integration test checks both complete binaries and runs them in three WasmEdge modes. The 4 GiB boundary cases run in AnTT only.
 
-These instruction rules cover fresh memory. The [runtime allocator](../../../../library/wasi/src/pages.rt) also maintains free runs, rounds requests, clears reused bytes and reserves the final host page. Standalone growth and bulk fills are synchronization barriers for pure replay.
+These instruction rules cover fresh memory. The [runtime allocator](../../../../library/wasi/src/pages.rt) also maintains free runs, rounds requests, clears reused bytes and reserves the final host page. Standalone growth, bulk fills and bulk copies are synchronization barriers for pure replay.
 
 ### Replaying a compiled page mapping
 
@@ -97,6 +97,25 @@ The [reuse example](../../../../tests/wasm/replay_reuse.rt) writes 37 at offset 
 ```
 
 Replay checks the address and original size at entry to the `unmap_pages` call. It schedules the MIR release while the old bytes still agree, then follows the allocator through the matching return. The allocator can now write free-list metadata over the released bytes. At the second mapping the usual memory check requires zeroed bytes and MIR assigns a new block ID. The test pins both results to 65,536 and checks the exit at step 1,778. Using the old pointer in MIR or passing 31 to the Wasm release still gives the same Wasm result and fails replay. Partial releases that leave holes in a live block remain open.
+
+### Resizing and moving a mapping
+
+```sh
+./wasm.sh verify-mir tests/wasm/replay_move.rt build/move.wasm --stack-size 512 --expect 42 --fuel 2365
+./wasm.sh recheck-mir tests/wasm/replay_move.rt build/move.wasm --stack-size 512 --expect 42 --fuel 2365
+```
+
+The compiler lowers `remap_pages` to an `(i64, i64, i64) → i64` call. Replay checks the pointer and both byte counts before the allocator rounds them. Moving can overwrite the old block before returning. [Placement.antt](src/Placement.antt) therefore looks ahead within the remaining budget to propose the result at call entry. Replay then executes every instruction and checks the actual result at the matching return depth.
+
+[ReplayMir.antt](src/ReplayMir.antt) schedules the compound MIR request once. On success the world reads the old bytes, releases the old mapping, maps the new block and writes the retained bytes. The proof carries disjointness through each operation. Bytes gained on growth are uninitialized in MIR. A zero result selects the refusal branch, which leaves the original world intact and emits no event. A refused initial `map_pages` request emits an event and still requires a separate rule.
+
+| Compiled example | Checked result with a 512-byte stack | First exit step |
+|---|---|---:|
+| [Shrink](../../../../tests/wasm/replay_remap.rt) | 32 bytes become 16 at address 65,536 with a new block ID | 1,077 |
+| [Move](../../../../tests/wasm/replay_move.rt) | A neighbor at 69,632 forces growth to 4,097 bytes to move to 73,728 | 2,365 |
+| [Refusal](../../../../tests/wasm/replay_refused.rt) | A 4 GiB request returns zero and the old pointer still reads 42 | 1,057 |
+
+[Memory.antt](src/Memory.antt) defines `memory.copy` using the original contents for both directions of overlap. [Machine.antt](src/Machine.antt) checks both ranges before writing, even for an empty copy. Tests reject a stale pointer after shrinkage, a one-byte error in the new size and a copy that loses the byte at offset 24. All three still produce exit 42 in WasmEdge.
 
 ### Counted loops and a complete function call
 
@@ -539,7 +558,8 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] [Relate memory growth to fresh MIR mappings](#growing-linear-memory-and-mapping-fresh-pages), including the explicit refusal event.
 - [x] [Replay a successful page mapping](#replaying-a-compiled-page-mapping) through the ordinary compiler and runtime.
 - [x] Replay whole-block release and reuse at the same address with fresh provenance.
-- [ ] Cover partial release, remapping, allocation failures and the higher-level heap allocator.
+- [x] [Replay remapping](#resizing-and-moving-a-mapping) with and without relocation, including refusal.
+- [ ] Cover partial release, observable mapping failures and the higher-level heap allocator.
 - [x] [Observe the whole pure execution](#observing-the-full-execution) through one fair MIR run for every nondecreasing, unbounded sampling of the Wasm machine.
 - [x] [Prove silent divergence](#proving-silent-divergence) for productive serial invariants, including replayed cycles with branching, calls and live memory.
 - [ ] Define how other traps, resource refusals, observable infinite executions and scheduling relate to MIR. Restrict claims to supported programs until the serial scheduler can justify the required progress properties.

@@ -8,10 +8,10 @@ from RattleDenotation.Program use Program
 from RattleLanguage.Syntax use
     BinaryOp, Body, Constant, Constants, Function, Mode, Operand, Place, Rvalue, Statement, Static,
     Term, Ty, add, address_of, aggregate_constant, array_term, assign, binary, block, call,
-    const_term, constant, copy, deref, element_of, eq, exit, function, load, loop, lt, map_pages,
-    mul, ne, next_constant, no_constants, operand, repeat, repeat_constant, return,
-    scalar_constant, skip, static_pointer, store, strict, sub, type_term, u16, u32, u64, u8,
-    unmap_pages, with_storage, wrapping, ◌⨾◌
+    const_term, constant, copy, deref, element_of, eq, exit, expose_provenance, function, load,
+    loop, lt, map_pages, mul, ne, next_constant, no_constants, operand, remap_pages, repeat,
+    repeat_constant, return, scalar_constant, skip, static_pointer, store, strict, sub, type_term,
+    u16, u32, u64, u8, unmap_pages, with_storage, wrapping, ◌⨾◌
 from RattleWasm.Module use Bytes
 from native.Bool use eqb, ltb
 from native.List use length
@@ -134,8 +134,13 @@ place = do
   elim count [ zero ↦ pure base | suc n ↦ sized (projections base n) ]
 
 abbrev intrinsic_value : Read RattleLanguage.Syntax.Intrinsic
-intrinsic_value =
-    tagged [ (4, ty >>= λ t. pure (repeat t)), (15, pure map_pages), (16, pure unmap_pages) ]
+intrinsic_value = tagged [
+  (4, ty >>= λ t. pure (repeat t)),
+  (13, pure expose_provenance),
+  (15, pure map_pages),
+  (16, pure unmap_pages),
+  (27, pure remap_pages),
+]
 
 abbrev expression : Read Rvalue
 expression = tagged [

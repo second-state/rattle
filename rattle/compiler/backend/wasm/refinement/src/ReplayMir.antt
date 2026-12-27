@@ -4,19 +4,23 @@
 -- for a fresh allocation. Code, operands, continuations and load results all
 -- come from the program, the denotation and the current world.
 from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
-from RattleDenotation.Operations use for_tables, on_world, plain, reserve
+from RattleDenotation.Operations use
+    Request, RequestAnswer, for_tables, on_world, plain, remap_pages, reserve
 from RattleDenotation.Program use Program, enter
-from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp, allocate_stack, find_static, map_pages
+from RattleLanguage.MemoryOp use
+    MemoryAnswer, MemoryOp, allocate_stack, find_static, load, map_pages, store, unmap_pages
 from RattleLanguage.Options use bind
 from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Value use Pointer
+from RattleMachine.Fairness use passed_over
 from RattleMachine.History use History, record_access
 from RattleMachine.Machine use State, halted, halts, is_asleep, moves, performs, returned, running
 from RattleMachine.Thread use
     Caller, Computation, Thread, at_node, calls, chooses, reserves, returns
-from RattleMachine.World use World, perform, plain_access
+from RattleMachine.World use RequestChoice, World, perform, perform_plain, plain_access
 from RattleMemory.Memory use MemoryChoice, perform_memory
 from RattleMemory.Proofs.Memory use Disjoint, IfDone, if_done-bind, stays_disjoint
-from RattleMemory.Result use Result, done
+from RattleMemory.Result use Result, assumed, done, ◌>>=◌
 from RattleTrees.Node use choose, fin, op, ret
 from RattleTrees.Tree use root
 from RattleWasm.Serial use Batch, Turn, append, one, turn
@@ -51,7 +55,7 @@ mod _ (p : Program) (w : World) (o : MemoryOp) (c : MemoryChoice o) where
   -- history check in perform is required even for a single thread.
   preserves :
       Disjoint w.memory
-      → IfDone (perform p.declarations.target 0 (plain o) c w) λ pair. Disjoint pair.1.memory
+      → IfDone (perform_plain p.declarations.target 0 o c w) λ pair. Disjoint pair.1.memory
   preserves prior =
       let t = p.declarations.target in
       let good = λ (pair : MemoryAnswer o × World). Disjoint pair.1.memory in
@@ -62,21 +66,56 @@ mod _ (p : Program) (w : World) (o : MemoryOp) (c : MemoryChoice o) where
         ] in
         if_done-bind good recorded _ λ _ _. stays_disjoint t o c w.memory pair.1 pair.0 step prior
 
-  performed : (k : MemoryAnswer o → Computation) (ks : List Caller)
-      → w.trace ≡ []
+  -- Thread disjointness through each successful suboperation of a
+  -- compound request. Failures leave no continuation to prove.
+  after_plain : {A : Type 0} (next : MemoryAnswer o × World → Result (A × World))
+      → Disjoint w.memory
+      → ((pair : MemoryAnswer o × World)
+          → Disjoint pair.1.memory
+          → IfDone (next pair) λ x. Disjoint x.1.memory)
+      → IfDone (perform_plain p.declarations.target 0 o c w >>= next) λ x. Disjoint x.1.memory
+  after_plain next prior rest =
+      if_done-bind _ (perform_plain p.declarations.target 0 o c w) next
+        λ pair ok. rest pair (subst (λ r. IfDone r λ x. Disjoint x.1.memory) ok (preserves prior))
+
+-- Moving a mapping reads the old bytes before releasing their block.
+-- Even if the address stays the same, the mapping has a fresh block ID.
+remap_preserves : (p : Program) (w : World) (ptr : Pointer) (size wanted : ℕ) (choice : Option ℕ)
+    → Disjoint w.memory
+    → IfDone
+        (perform p.declarations.target 0 (remap_pages ptr size wanted) choice w)
+        λ pair. Disjoint pair.1.memory
+remap_preserves _ _ _ _ _ none prior = prior
+remap_preserves p w ptr size wanted (some address) prior =
+    after_plain p w (load ptr size 1) tt _ prior λ loaded read.
+      after_plain p loaded.1 (unmap_pages ptr size) tt _ read λ freed removed.
+        after_plain p freed.1 (map_pages wanted) (some address) _ removed λ mapped fresh.
+          if_done-bind _ (assumed mapped.0) _ λ moved _.
+            after_plain p mapped.1 (store moved wanted 1 loaded.0) tt _ fresh λ _ kept. kept
+
+mod _ (p : Program) (w : World) (request : Request) (c : RequestChoice request) where
+  performed :
+      passed_over w request c ≡ []
+      → (Disjoint w.memory
+          → IfDone (perform p.declarations.target 0 request c w) λ pair. Disjoint pair.1.memory)
+      → (k : RequestAnswer request → Computation) (ks : List Caller) → w.trace ≡ []
       → is_asleep w 0 ≡ false
       → Advances p
-          (running [ at_node (op (inl (on_world (plain o))) k) ks ] w)
-          (resume k ks (perform p.declarations.target 0 (plain o) c w))
-  performed k ks empty awake = go (perform p.declarations.target 0 (plain o) c w) refl
+          (running [ at_node (op (inl (on_world request)) k) ks ] w)
+          (resume k ks (perform p.declarations.target 0 request c w))
+  performed fair keeps k ks empty awake = go (perform p.declarations.target 0 request c w) refl
     where
-      go : (r : Result (MemoryAnswer o × World))
-          → perform p.declarations.target 0 (plain o) c w ≡ r
-          → Advances p (running [ at_node (op (inl (on_world (plain o))) k) ks ] w) (resume k ks r)
+      go : (r : Result (RequestAnswer request × World))
+          → perform p.declarations.target 0 request c w ≡ r
+          → Advances p (running [ at_node (op (inl (on_world request)) k) ks ] w) (resume k ks r)
       go (done (answer, after)) ok =
-          (turn empty awake (performs (plain o) k ks c answer after ok) refl,
-            λ prior. subst (λ r. IfDone r λ pair. Disjoint pair.1.memory) ok (preserves prior))
+          (turn empty awake (performs request k ks c answer after ok) fair,
+            λ prior. subst (λ r. IfDone r λ pair. Disjoint pair.1.memory) ok (keeps prior))
       go _ _ = tt
+
+abbrev destination : ℕ → Option ℕ
+destination zero = none
+destination (suc n) = some (suc n)
 
 mod _ (p : Program) (base : ℕ) (w : World) where
   abbrev dispatch : Thread → Option State
@@ -84,6 +123,9 @@ mod _ (p : Program) (base : ℕ) (w : World) where
   dispatch (at_node (op (inl (reserve _)) k) ks) = some (running [ at_node (root (k tt)) ks ] w)
   dispatch (at_node (op (inl (on_world (plain o))) k) ks) =
       resume k ks (perform p.declarations.target 0 (plain o) (placement o base) w)
+  dispatch (at_node (op (inl (on_world (remap_pages ptr size wanted))) k) ks) =
+      resume k ks
+        (perform p.declarations.target 0 (remap_pages ptr size wanted) (destination base) w)
   dispatch (at_node (choose (fin zero) k) ks) =
       some (running [ at_node (root (k (0, silent))) ks ] w)
   dispatch (at_node (ret v) (k ∷ ks)) = some (running [ at_node (root (k v)) ks ] w)
@@ -99,7 +141,11 @@ mod _ (p : Program) (base : ℕ) (w : World) where
   sound (at_node (op (inl (reserve room)) k) ks) empty awake =
       (turn empty awake (moves (reserves room k ks)) refl, λ d. d)
   sound (at_node (op (inl (on_world (plain o))) k) ks) empty awake =
-      performed p w o (placement o base) k ks empty awake
+      performed p w (plain o) (placement o base) refl (preserves p w o (placement o base)) k ks
+        empty awake
+  sound (at_node (op (inl (on_world (remap_pages ptr size wanted))) k) ks) empty awake =
+      performed p w (remap_pages ptr size wanted) (destination base) refl
+        (remap_preserves p w ptr size wanted (destination base)) k ks empty awake
   sound (at_node (choose (fin zero) k) ks) empty awake =
       (turn empty awake (moves (chooses (fin 0) k ks (0, silent))) refl, λ d. d)
   sound (at_node (ret v) (k ∷ ks)) empty awake =

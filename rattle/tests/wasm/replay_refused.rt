@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use core::operations;
+
+fn main() -> u8 {
+    unsafe {
+        let p = operations::map_pages(32);
+        *p = 42;
+        // The request exceeds the runtime's memory32 limit.
+        let q = operations::remap_pages(p, 32, 4294967296);
+        if q as usize == 0 { *p } else { 1 }
+    }
+}

@@ -92,11 +92,11 @@ image_at (running ts w) (active st f back) apart ok =
 image_at _ (active _ _ _) _ bad = absurd (false≢true bad)
 image_at _ _ _ bad = absurd (false≢true bad)
 
-abbrev action : Table → Image → Bases → State → Wasm → Transfer → Action
-action entries code bases (running [ t ] w) (active st f back) pending =
-    decide entries code t f back bases (propose code (active st f back) w.memory t) pending
-action _ _ _ (halted _ _) _ idle = wait idle
-action _ _ _ _ _ _ = reject
+abbrev action : Table → Image → ℕ → Bases → State → Wasm → Transfer → Action
+action entries code fuel bases (running [ t ] w) (active st f back) pending =
+    decide entries code t f back bases (propose code fuel (active st f back) w.memory t) pending
+action _ _ _ _ (halted _ _) _ idle = wait idle
+action _ _ _ _ _ _ _ = reject
 
 -- Demand a concrete cursor before unfolding the next instruction.
 -- Otherwise normalization under a pending MIR tree rewrite can unfold
@@ -145,7 +145,7 @@ walk _ _ _ zero _ _ (cursor idle (supplied []) m) = some m
 walk _ _ _ zero _ _ _ = none
 walk policy entries code (suc n) delay st (cursor pending bases m) = force st λ s.
     let tick = expose m λ current.
-      follow policy.take delay bases current s (action entries code bases current s pending) in
+      follow policy.take delay bases current s (action entries code n bases current s pending) in
     bind tick (walk policy entries code n true (step code s))
 
 abbrev replay_from : {p : Program}
@@ -253,7 +253,7 @@ mod _ {p : Program} {code : Image} (c : Continuation p code) where
     continue _ zero _ _ _ _ _ end _ bad _ = absurd (none-ne-some end bad)
     continue entries (suc n) delay pending bases m s end apart ok tail =
         let later = step code s in
-        let plan = action entries code bases m s pending in
+        let plan = action entries code n bases m s pending in
         join delay (
           extend bases m end s delay (walk policy entries code n true later) plan apart
             (rw (forced s _, exposed m _) at ok)
@@ -275,7 +275,7 @@ mod _ {p : Program} {code : Image} (c : Continuation p code) where
         → Progress p code c.holds m s
     first entries n bases m s end apart ok tail =
         let later = step code s in
-        let plan = action entries code bases m s idle in
+        let plan = action entries code n bases m s idle in
         extend bases m end s false (walk policy entries code n true later) plan apart
           (rw (forced s _, exposed m _) at ok)
           λ left bs x d accepted. continue entries n true left bs x later end d accepted tail

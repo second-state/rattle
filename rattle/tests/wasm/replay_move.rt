@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use core::operations;
+
+fn main() -> u8 {
+    unsafe {
+        let p = operations::map_pages(32);
+        *p = 37;
+        // Check a byte that the program never reads after moving.
+        (*(p as *mut [u8; 32]))[24] = 91;
+        // Hold the adjacent page so the first mapping cannot grow in place.
+        let other = operations::map_pages(32);
+        *other = 5;
+        let q = operations::remap_pages(p, 32, 4097);
+        *q + *other
+    }
+}

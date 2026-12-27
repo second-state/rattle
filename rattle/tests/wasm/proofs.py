@@ -135,9 +135,15 @@ def main():
     reject_change("machine", "Machine", "push (4294967295 ∷ xs)", "push (0 ∷ xs)", "refuse_step")
     reject_change("machine", "Machine", "fits store.memory addr count",
                   "fits store.memory addr 1", "fill_crosses_end")
+    reject_change("machine", "Machine", "fits store.memory src count",
+                  "fits store.memory src 1", "copy_source_oob")
+    reject_change("machine", "Machine", "fits store.memory dst count",
+                  "fits store.memory dst 1", "copy_destination_oob")
     reject_change("machine", "Machine", "x ∷ take n xs", "x ∷ take 0 xs", "two_results")
     reject_change("machine", "ReplayEvent", "classify memory_grow = barrier",
                   "classify memory_grow = silent", "growth_barrier")
+    reject_change("machine", "ReplayEvent", "classify memory_copy = barrier",
+                  "classify memory_copy = silent", "copy_barrier")
     reject_change("machine", "ReplayEvent", "store64_with _ n) = writing 8",
                   "store64_with _ n) = writing 4", "array_replay", diagnostic="NoProofFound")
     reject_change("machine", "ReplayEvent", "load8 n) = reading 1 n",

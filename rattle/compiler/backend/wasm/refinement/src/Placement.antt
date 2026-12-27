@@ -1,9 +1,9 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- Propose stack placements for Replay. The ordinary replay checks each
+-- Propose stack and remapping placements for Replay. The ordinary replay checks each
 -- proposal against both machines before accepting the certificate.
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌
-from RattleDenotation.Operations use on_world, plain
+from RattleDenotation.Operations use on_world, plain, remap_pages
 from RattleLanguage.Bytes use end_of
 from RattleLanguage.MemoryOp use allocate_stack
 from RattleMachine.Thread use Thread, at_node
@@ -11,7 +11,8 @@ from RattleMemory.Memory use Block
 from RattleTrees.Node use op
 from RattleWasm.Machine use Image, State as Wasm, active, step
 from RattleWasm.Module use call, global_set, return
-from native.Bool use leb, ltb
+from native.Bool use eqb, leb, ltb
+from native.List use length
 from std.Bool use cond, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Logic use inl
@@ -48,8 +49,24 @@ pub data Bases : Type 0 where
   infer : Bases
   supplied : List ℕ → Bases
 
-abbrev pub propose : Image → Wasm → List Block → Thread → List ℕ
-propose code (active st f back) memory
+-- The allocator may overwrite the old block before returning. Predict
+-- its result within the remaining budget so MIR can move the block at
+-- call entry. Replay independently checks the returned value and depth.
+abbrev predict : Image → ℕ → ℕ → Wasm → List ℕ
+predict _ zero _ _ = []
+predict code (suc n) depth (active st f back) =
+    let more = predict code n depth (step code (active st f back)) in
+    elim f.code [
+      | return ∷ _ ↦
+          cond (eqb (length back) depth) (elim f.stack [ base ∷ _ ↦ [ base ] | [] ↦ [] ]) more
+      | _ ↦ more
+    ]
+predict _ _ _ _ = []
+
+abbrev pub propose : Image → ℕ → Wasm → List Block → Thread → List ℕ
+propose code fuel (active st f back) _ (at_node (op (inl (on_world (remap_pages _ _ _))) _) _) =
+    predict code fuel (suc (length back)) (step code (active st f back))
+propose code _ (active st f back) memory
       (at_node (op (inl (on_world (plain (allocate_stack size align)))) _) _) =
     elim st.globals [
       | top ∷ _ ↦
@@ -57,4 +74,4 @@ propose code (active st f back) memory
           [ spot memory (align_up base align) size align ]
       | [] ↦ []
     ]
-propose _ _ _ _ = []
+propose _ _ _ _ _ = []
