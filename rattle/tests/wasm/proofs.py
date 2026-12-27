@@ -119,7 +119,8 @@ def main():
                                       "RattleWasm.Tile", "RattleWasm.StaticArray",
                                       "RattleWasm.Growth", "RattleWasm.GrowthCheck", "RattleWasm.ReplayMir", "RattleWasm.Atomics",
                                       "RattleWasm.Instances", "RattleWasm.Abi", "RattleWasm.ReplayEvent",
-                                      "RattleWasm.Replay", "RattleWasm.Trap",
+                                      "RattleWasm.Fragment", "RattleWasm.Preview", "RattleWasm.Snapshot",
+                                      "RattleWasm.Compute", "RattleWasm.Replay", "RattleWasm.Trap",
                                       "RattleWasm.Placement", "RattleWasm.Serial", "RattleWasm.Divergence",
                                       "RattleWasm.Recursion", "RattleWasm.Descend",
                                       "RattleWasm.Summary", "RattleWasm.SummaryCall", "RattleWasm.SummaryGuard",
@@ -172,6 +173,10 @@ def main():
                   "store64_with _ n) = writing 4", "array_replay", diagnostic="NoProofFound")
     reject_change("machine", "ReplayEvent", "load8 n) = reading 1 n",
                   "load8 n) = writing 1 n", "array_replay", diagnostic="NoProofFound")
+    reject_change("machine", "Preview", "select b (body left m) (body right m)",
+                  "select b (body right m) (body left m)", "statement")
+    reject_change("machine", "Compute", "r.0, b ∷ r.1", "r.0, true ∷ r.1",
+                  "record_check", diagnostic="NoProofFound")
     reject_change("machine", "Placement", "floor code 16 (active st f back)",
                   "floor code 0 (active st f back)", "inferred", diagnostic="NoProofFound")
     reject_change("machine", "Trap", "run code 7 (active st f back)",

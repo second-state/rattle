@@ -58,6 +58,10 @@ pub mod Wide
 pub mod DynamicMir
 pub mod Atomics
 pub mod ReplayMir
+pub mod Fragment
+pub mod Preview
+pub mod Snapshot
+pub mod Compute
 pub mod Instances
 pub mod Abi
 pub mod ReplayEvent

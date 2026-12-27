@@ -185,6 +185,10 @@ def exercise_replay(folder):
         ("tests/wasm/replay_nested.rt", ["--stack-size", "512"], "exited",
          ["--expect", "42", "--fuel", "81"],
          {"exit_status": 42, "stack": 512, "fuel": 81, "projected_types": 2}),
+        ("tests/wasm/replay_empty_vec.rt", ["--stack-size", "512"], "exited",
+         ["--expect", "42", "--fuel", "237"],
+         {"exit_status": 42, "stack": 512, "fuel": 237, "projected_statics": 11, "projected_types": 24,
+          "projected_functions": 145, "projected_impls": 2}),
         ("tests/wasm/replay_copy.rt", [], "exited", ["--expect", "42"],
          {"exit_status": 42, "stack": 8388608, "fuel": 512}),
     ]:

@@ -28,7 +28,7 @@ from RattleWasm.Placement use Bases, infer, propose, supplied
 from RattleWasm.ReplayEvent use
     Action, Transfer, decide, free, idle, move, reject, tracking, visible, wait
 from RattleWasm.ReplayMir use
-    Policy, PolicyFor, Separated, followed_by, immediate, select_policy, serial
+    Policy, PolicyFor, Separated, followed_by, frame, select_policy, serial
 from RattleWasm.Serial use BatchFor, TraceMode, moves, silent_only
 from RattleWasm.Simulation use Path, allowed, completed, last, segment, simulate_path
 from RattleWasm.Status use expected
@@ -96,29 +96,36 @@ destination dst n (running [ at_node (op (inl (on_world (plain (store ptr size _
     eqb dst ptr.address && eqb n size
 destination _ _ _ = false
 
-mod _ {mode : TraceMode} {p : Program} (policy : PolicyFor mode p) where
-  abbrev copying : ℕ → ℕ → State → PolicyFor mode p
-  copying dst n (running [ at_node (op (inl (on_world (plain (load _ _ _)))) _) _ ] w) =
-      cond (visible w.memory dst n) (followed_by policy (destination dst n)) policy
-  copying _ _ _ = policy
+-- Both replay evaluators use the same test for a second MIR batch.
+abbrev pub Extra : Type 0
+Extra = Option (State → Bool)
+
+abbrev copying : ℕ → ℕ → State → Extra
+copying dst n (running [ at_node (op (inl (on_world (plain (load _ _ _)))) _) _ ] w) =
+    cond (visible w.memory dst n) (some (destination dst n)) none
+copying _ _ _ = none
 
 -- A callee with no prologue needs the frame reservation at the call.
 -- Guarded functions keep a separate turn, including overflow prefixes.
-abbrev pub schedule :
-    {mode : TraceMode} {p : Program} → PolicyFor mode p → Image → Wasm → PolicyFor mode p
-schedule policy image (active _ f _) = elim f.code [
-  | memory_copy ∷ _ ↦ elim f.stack [
-    | n ∷ _ ∷ dst ∷ _ ↦ select_policy (copying policy dst n)
-    | _ ↦ policy
-  ]
+abbrev pub extra : Image → Wasm → State → Extra
+extra image (active _ f _) m = elim f.code [
+  | memory_copy ∷ _ ↦ elim f.stack [ n ∷ _ ∷ dst ∷ _ ↦ copying dst n m | _ ↦ none ]
   | call i ∷ _ ↦ elim (get_elem? image i) [
-    | some (defined _ _ false (return ∷ _)) ↦ immediate policy
-    | some (defined_full _ _ _ [] (return ∷ _)) ↦ immediate policy
-    | _ ↦ policy
+    | some (defined _ _ false (return ∷ _)) ↦ some frame
+    | some (defined_full _ _ _ [] (return ∷ _)) ↦ some frame
+    | _ ↦ none
   ]
-  | _ ↦ policy
+  | _ ↦ none
 ]
-schedule policy _ _ = policy
+extra _ _ _ = none
+
+mod _ {mode : TraceMode} {p : Program} (policy : PolicyFor mode p) where
+  abbrev pub choose_batch : Extra → PolicyFor mode p
+  choose_batch none = policy
+  choose_batch (some check) = followed_by policy check
+
+  abbrev pub schedule : Image → Wasm → PolicyFor mode p
+  schedule image s = select_policy λ m. choose_batch (extra image s m)
 
 abbrev pub action : Declarations → Table → Image → ℕ → Bases → State → Wasm → Transfer → Action
 action decls entries code fuel bases (running [ t ] w) (active st f back) pending =

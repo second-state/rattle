@@ -172,13 +172,13 @@ mod _ (lo hi : ℕ) where
 
     -- The prefix must still have its original contents and locations.
     -- Check the remaining blocks against the current Wasm memory.
-    abbrev guard : Guard
+    abbrev pub guard : Guard
     guard (running _ w) mem =
         let bs = take count w.memory in
-        matches_prefix initial bs
-        && leb mem.pages 65536
+        leb mem.pages 65536
         && all (covers mem) bs
         && all (present mem) (drop count w.memory)
+        && matches_prefix initial bs
     guard _ _ = false
 
     mod _ (mem : Memory) (kept : Keeps initial mem) where

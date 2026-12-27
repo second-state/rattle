@@ -1,0 +1,122 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A finite fragment can propose a successor only if the corresponding
+-- MIR transition has that exact result, including the world and history.
+from Prim.Native.Nat use ℕ, suc, zero
+from RattleDenotation.Operations use Call, Op, atomic, fence, on_world, plain, remap_pages, reserve
+from RattleDenotation.Program use Program
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Value use Value
+from RattleMachine.Machine use State, halted, returned, running
+from RattleMachine.Thread use Caller, Thread, at_node
+from RattleMachine.World use World, perform
+from RattleMemory.Result use Result, done
+from RattleTrees.Node use fin, ◌⊕◌
+from RattleTrees.Tree use root
+from RattleWasm.Fragment use Fragment, branch, exposed, request, tree, value, view
+from RattleWasm.Preview use invoke
+from RattleWasm.ReplayMir use
+    advance, blocked, destination, dispatch, lookup, lookups, placement, resolve, resume, silent
+from RattleWasm.Serial use TraceMode
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ {A B : Type 0} (f : A → B) where
+  abbrev pub Checked : Option B → Type 0
+  Checked expected = (actual : Option A) × ((x : A) → actual ≡ some x → expected ≡ some (f x))
+
+  abbrev pub refuse : {o : Option B} → Checked o
+  refuse = (none, λ x bad. absurd (none-ne-some x bad))
+
+  abbrev pub found : (x : A) {o : Option B} → o ≡ some (f x) → Checked o
+  found x ok = (some x, λ y same. ok ∙ ap (λ a. some (f a)) (some-injective x y same))
+
+  abbrev pub select : (b : Bool) {left right : Option B}
+      → Checked left
+      → Checked right
+      → Checked (cond b left right)
+  select true x _ = x
+  select false _ x = x
+
+abbrev pub then_checked :
+    {A B C D : Type 0} {f : A → B} {g : C → D} {o : Option B} {k : B → Option D}
+    → Checked f o
+    → ((x : A) → Checked g (k (f x)))
+    → Checked g (bind o k)
+then_checked {A = A} {o = o} {k = k} first next =
+    let go = λ (x : A). (next x).0 in
+    (bind first.0 go,
+      λ y ok.
+        let step = bind_found first.0 go ok in
+        ap (λ t. bind t k) (first.1 step.0 step.1) ∙ (next step.0).1 y step.2)
+
+abbrev pub Part : Type 0
+Part = Fragment (Op ⊕ Call) Value
+
+abbrev Stack : Type 0
+Stack = List (Value → Part)
+
+pub data Snapshot : Type 0 where
+  live : Part → Stack → World → Snapshot
+  final : State → Snapshot
+
+abbrev stack : Stack → List Caller
+stack = map λ k v. tree (k v)
+
+abbrev thread : Part → Stack → Thread
+thread t ks = at_node (view t) (stack ks)
+
+abbrev pub state : Snapshot → State
+state (live t ks w) = running [ thread t ks ] w
+state (final m) = m
+
+abbrev resumed : {A : Type 0} (k : A → Part) (ks : Stack) (r : Result (A × World))
+    → Checked state (resume (λ a. tree (k a)) (stack ks) r)
+resumed k ks (done (a, w)) =
+    found state (live (k a) ks w) λ i. some (running [ at_node (exposed (k a) i) (stack ks) ] w)
+resumed _ _ _ = refuse state
+
+mod _ (limit : ℕ) (p : Program) where
+  abbrev run : (base : ℕ) (w : World) (t : Part) (ks : Stack)
+      → Checked state (dispatch p base w (thread t ks))
+  run _ w (request (inr fn) k) ks =
+      let entry = invoke limit p fn in
+      let same = sym (ap root entry.1) ∙ exposed entry.0 in
+      found state (live entry.0 (k ∷ ks) w)
+        λ i. some (running [ at_node (same i) (stack (k ∷ ks)) ] w)
+  run _ w (request (inl (reserve _)) k) ks =
+      found state (live (k tt) ks w) λ i. some (running [ at_node (exposed (k tt) i) (stack ks) ] w)
+  run base w (request (inl (on_world (plain o))) k) ks =
+      resumed k ks (perform p.declarations.target 0 (plain o) (placement o base) w)
+  run base w (request (inl (on_world (remap_pages ptr size wanted))) k) ks =
+      resumed k ks
+        (perform p.declarations.target 0 (remap_pages ptr size wanted) (destination base) w)
+  run _ w (request (inl (on_world (atomic order o ptr size))) k) ks =
+      resumed k ks (perform p.declarations.target 0 (atomic order o ptr size) 0 w)
+  run _ w (request (inl (on_world fence)) k) ks =
+      resumed k ks (perform p.declarations.target 0 fence tt w)
+  run _ w (branch (fin zero) k) ks =
+      found state (live (k (0, silent)) ks w)
+        λ i. some (running [ at_node (exposed (k (0, silent)) i) (stack ks) ] w)
+  run _ w (value v) (k ∷ ks) =
+      found state (live (k v) ks w) λ i. some (running [ at_node (exposed (k v) i) (stack ks) ] w)
+  run _ w (value v) [] = found state (final (halted (returned v) w.trace)) refl
+  run _ _ _ _ = refuse state
+
+  mod _ (mode : TraceMode) where
+    abbrev turn : (base : ℕ) (m : Snapshot) → Checked state (advance mode p base (state m))
+    turn base (live t ks w) = select state (blocked mode w) (refuse state) (run base w t ks)
+    turn _ (final _) = refuse state
+
+    abbrev more : (n : ℕ) (m : Snapshot) → Checked state (resolve mode p n (state m))
+    more zero m = found state m refl
+    more (suc n) m =
+        select state (lookup (state m)) (then_checked (turn 0 m) (more n)) (found state m refl)
+
+    abbrev pub batch :
+        (base : ℕ) (m : Snapshot) → Checked state ((lookups mode p 32).take base (state m))
+    batch base m = then_checked (turn base m) (more 32)

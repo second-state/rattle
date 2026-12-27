@@ -216,6 +216,7 @@ expression = tagged [
   (17, ty >>= λ t. pure (align_of t)),
   (20, number >>= λ i. pure (Rvalue.const_value i)),
   (25, little 8 >>= λ id. pure (static_pointer id)),
+  (26, little 8 >>= λ id. pure (Rvalue.thread_local_pointer id)),
   (27, do op ← intrinsic_value; args ← items arg; pure (Rvalue.intrinsic op args)),
 ]
 

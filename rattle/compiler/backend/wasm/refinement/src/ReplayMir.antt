@@ -45,16 +45,17 @@ abbrev pub Advances : TraceMode → Program → State → Option State → Type 
 Advances mode p m (some next) = TurnFor mode p m next × (Separated m → Separated next)
 Advances _ _ _ none = Unit
 
-abbrev destination : ℕ → Option ℕ
+abbrev pub destination : ℕ → Option ℕ
 destination zero = none
 destination (suc n) = some (suc n)
 
-abbrev placement : (o : MemoryOp) → ℕ → MemoryChoice o
+abbrev pub placement : (o : MemoryOp) → ℕ → MemoryChoice o
 placement (allocate_stack _ _) base = base
 placement (map_pages _) base = destination base
 placement _ _ = tt
 
-abbrev resume : {A : Type 0} → (A → Computation) → List Caller → Result (A × World) → Option State
+abbrev pub resume :
+    {A : Type 0} → (A → Computation) → List Caller → Result (A × World) → Option State
 resume k ks (done (a, after)) = some (running [ at_node (root (k a)) ks ] after)
 resume _ _ _ = none
 
@@ -125,7 +126,7 @@ mod _ (mode : TraceMode) (p : Program) (w : World) (request : Request)
       go _ _ = tt
 
 mod _ (p : Program) (base : ℕ) (w : World) where
-  abbrev dispatch : Thread → Option State
+  abbrev pub dispatch : Thread → Option State
   dispatch (at_node (op (inr fn) k) ks) = some (running [ at_node (root (enter p fn)) (k ∷ ks) ] w)
   dispatch (at_node (op (inl (reserve _)) k) ks) = some (running [ at_node (root (k tt)) ks ] w)
   dispatch (at_node (op (inl (on_world (plain o))) k) ks) =
@@ -170,7 +171,7 @@ mod _ (p : Program) (base : ℕ) (w : World) where
       (turn allowed awake (halts (at_node (ret v) []) (returned v) refl) refl, λ _. tt)
   sound _ _ _ _ = tt
 
-abbrev blocked : TraceMode → World → Bool
+abbrev pub blocked : TraceMode → World → Bool
 blocked silent_only w = elim w.trace [ [] ↦ is_asleep w 0 | _ ∷ _ ↦ true ]
 blocked recorded w = is_asleep w 0
 
@@ -206,11 +207,11 @@ pub record PolicyFor (mode : TraceMode) (p : Program) : Type 0 where
 -- A leaf returning no components can begin with the return instruction.
 -- Consume its real frame reservation in the call batch. No other request
 -- may share that slot and both steps keep their original history.
-mod _ {mode : TraceMode} {p : Program} (policy : PolicyFor mode p) where
-  abbrev frame : State → Bool
-  frame (running [ at_node (op (inl (reserve for_frame)) _) _ ] _) = true
-  frame _ = false
+abbrev pub frame : State → Bool
+frame (running [ at_node (op (inl (reserve for_frame)) _) _ ] _) = true
+frame _ = false
 
+mod _ {mode : TraceMode} {p : Program} (policy : PolicyFor mode p) where
   -- Fuse a second policy batch only after checking its actual node.
   -- Both turns retain their own memory history and separation proofs.
   abbrev second : (State → Bool) → State → Option State
@@ -262,7 +263,7 @@ single_turn mode p = record {
 -- A static address can disappear into a Wasm memory offset. Spend the
 -- actual table reservations and lookup turns after the preceding
 -- event, never a frame reservation, load or store.
-abbrev lookup : State → Bool
+abbrev pub lookup : State → Bool
 lookup (running [ at_node (op (inl (reserve for_tables)) _) _ ] _) = true
 lookup (running [ at_node (op (inl (on_world (plain (find_static _)))) _) _ ] _) = true
 -- A fence emits no instruction, but publishes the actual MIR view.
@@ -270,7 +271,7 @@ lookup (running [ at_node (op (inl (on_world fence)) _) _ ] _) = true
 lookup _ = false
 
 mod _ (mode : TraceMode) (p : Program) where
-  abbrev resolve : ℕ → State → Option State
+  abbrev pub resolve : ℕ → State → Option State
   resolve zero m = some m
   resolve (suc n) m = cond (lookup m) (bind (advance mode p 0 m) (resolve n)) (some m)
 

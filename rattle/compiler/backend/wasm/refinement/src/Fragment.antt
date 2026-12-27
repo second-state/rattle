@@ -1,0 +1,92 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Compute a finite part of an interaction tree. A suspended subtree
+-- retains its exact denotation. It cannot be used as evidence of a turn.
+from Prim.Native.Nat use ℕ, zero, suc
+from RattleTrees.Node use Arity, Choice, Node, Signature, choose, fault, fin, map_children, op, ret
+from RattleTrees.Proofs.Tree use again, iterate_unfold, node-bind, pure-bind, root-node
+from RattleTrees.Tree use Tree, iterate, node, pure, root, trigger, ◌>>=◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+pub data Fragment (E : Signature) (A : Type 0) : Type 0 where
+  suspended : Tree E A → Fragment E A
+  value : A → Fragment E A
+  failed : Fragment E A
+  branch : (a : Arity) → (Choice a → Fragment E A) → Fragment E A
+  request : (o : E.Operation) → (E.Answer o → Fragment E A) → Fragment E A
+
+mod _ {E : Signature} {A : Type 0} where
+  abbrev pub tree : Fragment E A → Tree E A
+  tree (suspended t) = t
+  tree (value a) = pure a
+  tree failed = node fault
+  tree (branch a k) = node (choose a λ x. tree (k x))
+  tree (request o k) = node (op o λ x. tree (k x))
+
+  abbrev pub view : Fragment E A → Node E A (Tree E A)
+  view (suspended t) = root t
+  view (value a) = ret a
+  view failed = fault
+  view (branch a k) = choose a λ x. tree (k x)
+  view (request o k) = op o λ x. tree (k x)
+
+  pub exposed : (x : Fragment E A) → root (tree x) ≡ view x
+  exposed (suspended _) = refl
+  exposed (value _) = root-node _
+  exposed failed = root-node _
+  exposed (branch _ _) = root-node _
+  exposed (request _ _) = root-node _
+
+  abbrev pub Of : Tree E A → Type 0
+  Of t = (x : Fragment E A) × (tree x ≡ t)
+
+  abbrev pub defer : (t : Tree E A) → Of t
+  defer t = (suspended t, refl)
+
+  abbrev pub result : (a : A) → Of (pure a)
+  result a = (value a, refl)
+
+  abbrev pub lift : {X : Type 0} (n : Node E A X) (k : X → Tree E A)
+      → ((x : X) → Of (k x))
+      → Of (node (map_children k n))
+  lift (ret a) _ _ = result a
+  lift fault _ _ = (failed, refl)
+  lift (choose a k) _ next =
+      (branch a λ x. (next (k x)).0, λ i. node (choose a λ x. (next (k x)).1 i))
+  lift (op o k) _ next = (request o λ x. (next (k x)).0, λ i. node (op o λ x. (next (k x)).1 i))
+
+mod _ {E : Signature} {A B : Type 0} where
+  mod _ (f : A → Fragment E B) where
+    abbrev chain : Fragment E A → Fragment E B
+    chain (suspended t) = suspended (t >>= λ a. tree (f a))
+    chain (value a) = f a
+    chain failed = failed
+    chain (branch a k) = branch a λ x. chain (k x)
+    chain (request o k) = request o λ x. chain (k x)
+
+    pub chained : (x : Fragment E A) → tree (chain x) ≡ (tree x >>= λ a. tree (f a))
+    chained (suspended _) = refl
+    chained (value a) = sym (pure-bind a _)
+    chained failed = sym (node-bind fault _)
+    chained (branch a k) =
+        (λ i. node (choose a λ x. chained (k x) i)) ∙ sym (node-bind (choose a λ x. tree (k x)) _)
+    chained (request o k) =
+        (λ i. node (op o λ x. chained (k x) i)) ∙ sym (node-bind (op o λ x. tree (k x)) _)
+
+  abbrev pub bind : {t : Tree E A} {k : A → Tree E B} → Of t → ((a : A) → Of (k a)) → Of (t >>= k)
+  bind x f = (chain (λ a. (f a).0) x.0, chained (λ a. (f a).0) x.0 ∙ λ i. x.1 i >>= λ a. (f a).1 i)
+
+abbrev pub ask : {E : Signature} (o : E.Operation) → Of {E = E} (trigger o)
+ask o = (request o value, refl)
+
+mod _ {E : Signature} {A B : Type 0} (body : A → Tree E (A ⊎ B)) (run : (a : A) → Of (body a)) where
+  abbrev pub loop : ℕ → (a : A) → Of (iterate body a)
+  loop zero a = defer (iterate body a)
+  loop (suc n) a =
+      let next : (v : A ⊎ B) → Of (again body v) = elim [
+        | inl b ↦ (branch (fin 0) λ _. (loop n b).0, λ i. node (choose (fin 0) λ _. (loop n b).1 i))
+        | inr b ↦ result b
+      ] in
+      let step = bind {k = again body} (run a) next in
+      (step.0, step.1 ∙ sym (iterate_unfold body a))

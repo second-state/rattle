@@ -198,8 +198,8 @@ def projected_tables(output):
             declarations.locations[key] = address
         if size is not None:
             declarations.sizes[key] = size
-    if not 1 <= len(functions) <= 32:
-        raise ValueError("expected 1 to 32 projected MIR functions")
+    if not 1 <= len(functions) <= 256:
+        raise ValueError("expected 1 to 256 projected MIR functions")
     return functions, declarations
 
 
@@ -230,7 +230,9 @@ from RattleWasm.Module use
     shl64, shr_u32, shr_u64, store16_with, store32_with, store64_16, store64_32, store64_8, store64_with,
     store8, sub, sub64, unreachable, wrap_i64, xor32, xor64
 from RattleWasm.Placement use Bases, infer, supplied
-from RattleWasm.Replay use prove, replay
+from RattleWasm.Replay use prove, replay, sync
+from RattleWasm.Serial use silent_only
+use RattleWasm.Compute
 from RattleWasm.Simulation use last
 from RattleWasm.Status use expected
 from RattleWasm.Termination use terminal
@@ -310,8 +312,8 @@ def replay_claim(module, table, stack, expected, *, budget=512, override=None, b
     return header + f"""
 checked : replay (source entries {main} {stack}).program entries program ticks false bases
     (Entry.initial {main}) (initial program {entry} {stack}) ≡ some (last {expected})
-unfolding RattleTrees.Tree.iterate
-checked = simp (pure-bind, root-bind, root-node, root-generate)
+checked = Compute.replay ticks (source entries {main} {stack}).program silent_only sync entries program
+    {main} bases Entry.world ticks launch (last {expected}) true refl refl refl
 
 before_exit : outcome (run program (duration - 1) (initial program {entry} {stack})) ≡ none
 before_exit = refl
@@ -413,7 +415,7 @@ use RattleWasm.Protected
 from RattleWasm.File use with_data
 from RattleWasm.Memory use empty
 from RattleWasm.Module use Segments
-from RattleWasm.Replay use replay_with, sync
+from RattleWasm.Replay use replay_with
 use RattleWasm.Observation
 use RattleWasm.Statics
 use RattleWasmReference.Loaded
@@ -556,14 +558,15 @@ sample = Loaded.verify {loaded} encoded aligned packed declared initialized apar
 
 def static_return(args, main, stack, pages, expected, replay, declarations, bodies):
     goal = f"checked : {replay} ≡ some (last {expected})"
+    compute = f"Compute.replay ticks (Statics.src {args}).program silent_only"
+    first = f"(Statics.first {args} locations)"
     if static_extent(declarations) < 512:
         return f"""{goal}
-unfolding RattleTrees.Tree.iterate
-checked = simp (pure-bind, root-bind, root-node, root-generate)"""
+checked = {compute} sync entries program {main} infer
+    (Compute.initial_world {first}) ticks launch (last {expected}) true refl refl refl"""
 
     statics = [(key, data) for key, data in declarations.items() if data[4] == DECLARATION_TAGS["static"]]
     count = len(statics)
-    first = f"(Statics.first {args} locations)"
     blocks = f"(Statics.blocks {args} locations)"
     memory = f"(Data.load (empty {pages}) segments)"
     start = f"ReplayRange.prepared contents {first}"
@@ -577,6 +580,7 @@ checked = simp (pure-bind, root-bind, root-node, root-generate)"""
                        f"{str(bool(data[-1])).lower()})" for key, data in statics]
             start = f"Protected.placed {main} contents {reference.literal(headers)}"
         interval = f"{1024 + stack} {65536 * pages}"
+        guard = f"(Protected.guard {interval} {memory} {count})"
         audit = f"""protected : Protected.Checked {interval} program ticks launch
 protected = refl
 
@@ -585,13 +589,10 @@ protected = refl
     {policy} (last {expected}) ticks infer start launch refl protected"""
     else:
         audit = ""
+        guard = f"(ReplayRange.cached {count})"
         proof = f"ReplayRange.reuse {policy} ticks false infer start launch (last {expected}) {count}"
     return f"""unfoldable contents : ℕ → RattleLanguage.Bytes.Bytes
 contents = ReplayRange.contents {blocks}
-
-read : (i q : ℕ) → contents i q ≡ ReplayRange.contents {blocks} i q
-unfolding contents
-read _ _ = refl
 
 abbrev start : RattleMachine.Machine.State
 start = {start}
@@ -601,9 +602,10 @@ unfolding contents
 saved = ReplayRange.remember {first} {memory} agrees
 
 {audit}reused : replay_with {policy} ticks false infer start launch ≡ some (last {expected})
-unfolding RattleTrees.Tree.iterate
+unfolding contents
 reused = {proof}
-    (simp (pure-bind, root-bind, root-node, root-generate, saved, read) steps 32000000)
+    ({compute} {guard} entries program {main} infer
+        (Compute.initial_world start) ticks launch (last {expected}) _ saved refl refl)
 
 {goal}
 unfolding contents
@@ -894,6 +896,7 @@ sample = (Reference.verify (Reference.diverges certificate),
 
 REPLAY_MODULES = SIMULATION | reference.REFERENCE | {
     "RattleWasm.Packed", "RattleWasm.Command", "RattleWasm.File", "RattleWasm.Entry", "RattleWasm.Status",
+    "RattleWasm.Fragment", "RattleWasm.Preview", "RattleWasm.Snapshot", "RattleWasm.Compute",
     "WasmCertificate", "RattleWasm.Placement", "RattleWasm.Replay", "RattleWasm.ReplayMir", "RattleWasm.Atomics",
     "RattleWasm.Instances", "RattleWasm.Abi", "RattleWasm.ReplayEvent", "RattleWasm.Serial", "RattleWasm.Divergence",
 }

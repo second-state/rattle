@@ -455,9 +455,8 @@ same_image = refl
     print(f"AnTT replay and WasmEdge agree for {(source or module).stem} {timing}, {status}.")
 
 
-def reject_replay(theory, claim, change, lemma="checked"):
+def reject_replay(theory, claim, change, lemma="checked", *, diagnostic="TypeMismatch"):
     (theory / "Lib.antt").write_text(claim)
-    diagnostic = "NoProofFound" if lemma in ("checked", "audited") else "TypeMismatch"
     reference.expect_failure(theory, lemma, "certificate", "sample", diagnostic=diagnostic)
     print(f"AnTT rejected {change} at {lemma} despite the matching sample exit.")
 
@@ -929,6 +928,30 @@ def check_recursion(theory):
         print("AnTT rejected a changed MIR or Wasm decrement even on the inactive branch.")
 
 
+def check_empty_vec(theory):
+    with tempfile.TemporaryDirectory() as work:
+        source = ROOT / "tests/wasm/replay_empty_vec.rt"
+        module = Path(work) / "vec.wasm"
+        table, rows = compile_tables(source, module, 512)
+        if len(table) != 145 or len(rows.sizes) != 11 or max(rows.sizes.values()) != 82432:
+            raise SystemExit("expected the Vec drop path and the allocator statics")
+        verify_statics(theory, module, table, rows, 512, 42, budget=237, source=source)
+
+        # The zero-sized allocator still has an address. The empty Vec
+        # bypasses deallocation, so changing only that argument is invisible
+        # to WasmEdge. Replay compares the call to the original MIR pointer.
+        body = module.read_bytes()
+        before = bytes.fromhex("42 01 20 08 20 09 10 07")
+        if body.count(before) != 1:
+            raise SystemExit("expected the zero-sized allocator argument at call 7")
+        module.write_bytes(body.replace(before, bytes.fromhex("42 02") + before[2:]))
+        check_modes(module, 42, trap=False)
+        claim = static_claim(module, table, rows, 512, 42, budget=237)
+        (theory / "Lib.antt").write_text(claim.split("checked : replay_with")[0])
+        reference.expect_failure(theory, "reused")
+        print("AnTT rejected a changed allocator address despite the same empty Vec result.")
+
+
 def check_repeated_static(theory):
     with tempfile.TemporaryDirectory() as work:
         source = ROOT / "tests/wasm/replay_repeated.rt"
@@ -960,7 +983,7 @@ def check_repeated_static(theory):
         check_modes(module, 42, trap=False)
         claim = static_claim(module, table, rows, 512, 42, budget=34)
         (theory / "Lib.antt").write_text(claim.split("checked : replay_with")[0])
-        reference.expect_failure(theory, "reused", diagnostic="NoProofFound")
+        reference.expect_failure(theory, "reused")
         print("AnTT rejected an incorrect repeat count and a load from the adjacent equal slot.")
 
 
@@ -1028,7 +1051,7 @@ def check_static_buffer(theory):
         header, launch = original.split("launch = ", 1)
         changed_start = header + "launch = " + launch.replace(" segments", " " + segments, 1)
         (theory / "Lib.antt").write_text(changed_start.split("checked : replay_with")[0])
-        reference.expect_failure(theory, "reused", diagnostic="NoProofFound")
+        reference.expect_failure(theory, "reused")
         print("AnTT rejected a changed final byte and reuse of the old image after a memory change.")
 
 
@@ -1082,6 +1105,7 @@ def check_static_addresses(theory):
 
 
 def check_initializers(theory):
+    check_empty_vec(theory)
     check_repeated_static(theory)
     check_static_stack(theory)
     check_static_buffer(theory)
@@ -1319,7 +1343,7 @@ timeline = (refl, refl, refl, refl, refl, refl, refl)
         # exactly the same ledger entry and leave the exit status unchanged.
         wrong = reference.literal([sizes[0] + 1, sizes[1]])
         reject_replay(theory, claim.replace("Refusal.last 42 sizes", f"Refusal.last 42 {wrong}", 1),
-                      "a different unrounded refusal size in MIR")
+                      "a different unrounded refusal size in MIR", diagnostic="NoProofFound")
         reversed_sizes = reference.literal(sizes[::-1])
         (theory / "Lib.antt").write_text(
             claim.replace("≡ Refusal.complete sizes", f"≡ Refusal.complete {reversed_sizes}"))
@@ -1358,7 +1382,7 @@ timeline = (refl, refl, refl, refl, refl, refl, refl, refl)
         source = ROOT / "tests/wasm/replay_pages.rt"
         table = compile_projected(source, module, 512)
         claim = refusal_claim(module, table, 512, 42, [], growth=65536, budget=964)
-        reject_replay(theory, claim, "growth beyond the current MIR allowance", "audited")
+        reject_replay(theory, claim, "growth beyond the current MIR allowance", "audited", diagnostic="NoProofFound")
         verify_refusals(theory, module, table, 512, 42, [], growth=65536, growth_budget="wasm",
                         budget=964, source=source)
         # Dividing the request by 32 KiB instead of 64 KiB asks the host
@@ -1370,7 +1394,7 @@ timeline = (refl, refl, refl, refl, refl, refl, refl, refl)
         module.write_bytes(original.replace(before, bytes.fromhex("42 80 80 02 80")))
         check_modes(module, 42, trap=False)
         excessive = refusal_claim(module, table, 512, 42, [], growth=131072, growth_budget="wasm", budget=964)
-        reject_replay(theory, excessive, "a second page beyond the rounded budget", "audited")
+        reject_replay(theory, excessive, "a second page beyond the rounded budget", "audited", diagnostic="NoProofFound")
 
 
 def check_full_page(theory):
@@ -1388,7 +1412,7 @@ def check_full_page(theory):
         module.write_bytes(original.replace(before, bytes.fromhex("41 28 3a 00 00")))
         check_modes(module, 42, trap=False)
         changed = refusal_claim(module, table, 512, 42, [], growth=65536, budget=932)
-        reject_replay(theory, changed, "a different unread byte at offset 65535")
+        reject_replay(theory, changed, "a different unread byte at offset 65535", diagnostic="NoProofFound")
 
 
 def check_remap_growth(theory):

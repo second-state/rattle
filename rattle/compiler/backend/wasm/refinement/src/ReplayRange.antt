@@ -137,7 +137,7 @@ matches_prefix mem bs = leb mem.pages 65536 && all (present mem) bs
 
 abbrev pub cached : ℕ → Guard
 cached n (running _ w) mem =
-    matches_prefix mem (take n w.memory) && all (present mem) (drop n w.memory)
+    all (present mem) (drop n w.memory) && matches_prefix mem (take n w.memory)
 cached _ _ _ = false
 
 pub remember : (m : State) (mem : Memory)

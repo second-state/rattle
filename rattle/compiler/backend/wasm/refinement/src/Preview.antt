@@ -1,0 +1,182 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Compute finite fragments of MIR denotations, carrying equality to
+-- the original tree at each combinator. A suspended case fails closed.
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Bulk use Transfer, bulk_transfer, finally, loading
+from RattleDenotation.Context use Action, Context, as_bits, as_bool, concrete, have_types
+use RattleDenotation.Denotation as D
+from RattleDenotation.Denotation use Flow, normally
+from RattleDenotation.Expressions use
+    Locals, begin_storage, callee_too_deep, end_storage, evaluate, holds_of, read, read_callee,
+    store_action
+from RattleDenotation.Operations use
+    AtomicOp, Call, Invocation, Op, Room, atomic, atomic_load, call, for_frame, for_tables,
+    on_memory, on_world, reserve, update_if
+from RattleDenotation.Program use Program, enter, tree_for
+from RattleDenotation.Tables use builds_tables, late_method
+from RattleLanguage.Bytes use Bytes, read_number
+from RattleLanguage.MemoryOp use load
+from RattleLanguage.Options use bind, find, is_some, only_if, traverse
+from RattleLanguage.Syntax use
+    Arms, BinaryOp, Body, Function, Ordering, Rvalue, Statement, Ty, add, arm, assign, block, bulk,
+    call, exit, fetch, intrinsic, label, local_types, loop, otherwise, return, skip, store, sub,
+    switch, type_overflow, with_storage, ◌⨾◌
+from RattleLanguage.Target use Target
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Pointer, Value, has_nan
+from RattleTrees.Node use op, ω, ◌⊕◌
+from RattleTrees.Tree use Tree, node
+use RattleWasm.Fragment as F
+from RattleWasm.Fragment use Of, ask, branch, defer, failed, lift, request, result, value
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use refl
+
+abbrev T : Type 0 → Type 0
+T = Tree (Op ⊕ Call)
+
+mod _ {A : Type 0} where
+  abbrev check : (x : Option A) → Of (D.or_fault x)
+  check (some a) = result a
+  check none = (failed, refl)
+
+  abbrev select : (b : Bool) {yes no : T A} → Of yes → Of no → Of (cond b yes no)
+  select true x _ = x
+  select false _ x = x
+
+  abbrev reserving : (b : Bool) (room : Room) {t : T A} → Of t → Of (D.reserving b room t)
+  reserving true room x =
+      (request (inl (reserve room)) λ _. x.0, λ i. node (op (inl (reserve room)) λ _. x.1 i))
+  reserving false _ x = x
+
+abbrev action : (x : Option Action) → Of (D.run_action x)
+action (some a) = lift a D.or_fault check
+action none = (failed, refl)
+
+-- Preserve both the target's single instruction and the semantics of
+-- a compare-exchange retry loop. Exhausting the loop bound suspends it.
+mod _ (limit : ℕ) where
+  abbrev tries : (t : Target) (order : Ordering) (change : Bytes → Bytes) (ptr : Pointer) (size : ℕ)
+      → Of (D.by_tries t order change ptr size)
+  tries t order change ptr size =
+      F.bind (ask (inl (on_world (atomic order atomic_load ptr size)))) λ initial.
+        F.loop _
+          (λ guess. F.bind (check (read_number t.endianness size guess)) λ expected.
+            F.bind (ask (inl (on_world (atomic order (update_if expected change) ptr size))))
+              λ found.
+                F.bind (check (read_number t.endianness size found))
+                  λ n. result (cond (eqb n expected) (inr found) (inl found)))
+          limit initial
+
+  abbrev fetch_action : (t : Target) (how : BinaryOp) (x : Option Action) → Of (D.run_fetch t how x)
+  fetch_action t how
+        (some (op (inl (on_world (atomic order (AtomicOp.update change) ptr size))) k)) =
+      F.bind
+        (select (t.has_fetch how size)
+          (ask (inl (on_world (atomic order (AtomicOp.update change) ptr size))))
+          (tries t order change ptr size))
+        λ old. check (k old)
+  fetch_action _ _ _ = (failed, refl)
+
+abbrev evaluate_action :
+    (limit : ℕ) (t : Target) (r : Rvalue) (x : Option Action) → Of (D.run_rvalue t r x)
+evaluate_action _ _ (intrinsic (fetch (add _) _ _) _) x = action x
+evaluate_action _ _ (intrinsic (fetch (sub _) _ _) _) x = action x
+evaluate_action limit t (intrinsic (fetch how _ _) _) x = fetch_action limit t how x
+evaluate_action _ _ _ x = action x
+
+abbrev nans : (x : Option Value) → Of (D.choose_nans x)
+nans x = select (holds_of x has_nan) (branch ω value, refl) (result 0)
+
+abbrev transfer : (t : Transfer) → Of (D.run_transfer t)
+transfer (finally a) = action a
+transfer (loading from size k) =
+    let o = inl (on_memory (load from size 1)) in
+    (request o λ b. (transfer (k b)).0, λ i. node (op o λ b. (transfer (k b)).1 i))
+
+abbrev finish :
+    (c : Context) (ts : List Ty) (m : Locals) (i : ℕ) (v : Value) → Of (D.finish_with c ts m i v)
+finish c ts m i v = check (bind (D.write c ts m i v) λ changed. some (normally changed))
+
+abbrev continuing : {rest : Locals → T Flow}
+    → ((m : Locals) → Of (rest m))
+    → (flow : Flow) → Of (D.and_then rest flow)
+continuing f (normally m) = f m
+continuing _ other = result other
+
+mod _ (limit : ℕ) (c : Context) (ts : List Ty) where
+  abbrev mutual
+    statement : (s : Statement) (m : Locals) → Of (D.run_statement c ts s m)
+    statement (assign i r) m =
+        F.bind (evaluate_action limit c.declarations.target r (evaluate c m r)) (finish c ts m i)
+    statement (store place source) m =
+        F.bind (nans (read c m source))
+          λ n. F.bind (action (store_action c m place source n)) λ _. result (normally m)
+    statement (bulk i operation sources) m =
+        F.bind (check (bind (traverse (read c m) sources) (bulk_transfer c operation)))
+          λ t. F.bind (transfer t) (finish c ts m i)
+    statement (call i name args) m =
+        F.bind
+          (select (callee_too_deep c m name) (defer (D.aborting type_overflow))
+            (check (read_callee c m name)))
+          λ callee. F.bind (check (traverse (read c m) args)) λ vs.
+            F.bind (check (bind (get_elem? ts i) (concrete c)))
+              λ ty. F.bind (ask (inr (call callee vs ty))) (finish c ts m i)
+    statement (with_storage i ty inner) m = F.bind (action (begin_storage c ty)) λ ptr.
+        F.bind (check (D.write c ts m i ptr)) λ changed.
+          F.bind (body inner changed)
+            λ flow. F.bind (action (end_storage c ty ptr)) λ _. result flow
+    statement (Statement.cond test left right) m =
+        F.bind (check (bind (read c m test) as_bool)) λ b. select b (body left m) (body right m)
+    statement (switch source cases) m =
+        F.bind (check (bind (read c m source) as_bits)) λ n. arms cases n m
+    statement (block inner) m = F.bind (body inner m) λ flow. result (D.after_block flow)
+    statement (loop inner) m =
+        F.loop _ (λ current. F.bind (body inner current) λ flow. result (D.after_iteration flow))
+          limit m
+    statement (exit depth) m = result (Flow.exiting depth m)
+    statement (return source) m = check (bind (read c m source) λ v. some (Flow.returning v))
+    statement (label _) m = result (normally m)
+    statement other m = defer (D.run_statement c ts other m)
+
+    body : (b : Body) (m : Locals) → Of (D.run_body c ts b m)
+    body skip m = result (normally m)
+    body (s ⨾ rest) m =
+        F.bind (reserving (is_some (late_method s)) for_tables (statement s m))
+          (continuing (body rest))
+
+    arms : (cases : Arms) (n : ℕ) (m : Locals) → Of (D.run_arms c ts cases n m)
+    arms (arm keys inner rest) n m =
+        select (is_some (find (eqb n) keys)) (body inner m) (arms rest n m)
+    arms (otherwise inner) _ m = body inner m
+
+mod _ (limit : ℕ) where
+  abbrev function : (c : Context) (f : Function) (args : List Value) → Of (D.run_function c f args)
+  function c f args =
+      F.bind (check (only_if (have_types c args f.parameters) (get_elem? args))) λ m.
+        F.bind (body limit c (local_types f) f.body m)
+          λ flow. check (D.returned_value c f.result flow)
+
+  abbrev denotation :
+      (d : Declarations) (f : Function) (params : List Concrete) (args : List Value)
+      (result : Concrete)
+      → Of (D.denotation d f params args result)
+  denotation d f params args ty = reserving true for_frame (
+      reserving (builds_tables f) for_tables (
+        F.bind (check (D.context_of d f params)) λ c.
+          select (D.goes_on c f args ty)
+            (F.bind (check (D.check_result c f ty)) λ _. function c f args)
+            (defer (D.aborting type_overflow))))
+
+  mod _ (p : Program) where
+    abbrev start : (f : Option Function) (fn : Invocation) → Of (tree_for p f fn)
+    start (some f) (call callee args ty) = denotation p.declarations f callee.generic_args args ty
+    start none fn = defer (tree_for p none fn)
+
+    abbrev pub invoke : (fn : Invocation) → Of (enter p fn)
+    invoke (call callee args ty) = start (p.functions callee.id) (call callee args ty)

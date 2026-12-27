@@ -219,7 +219,7 @@ The [machine test](../../../../tests/wasm/machine.py) passes `--project-mir main
 
 After the function rows, the projection prints [named types](#checking-named-type-layouts) as `["type", id, payload]`, [trait implementations](#resolving-static-trait-methods) as `["impl", id, payload]` and [statics](#following-pointers-between-statics) as `["static", id, payload, address, size]`. A static that codegen never placed has only the first three fields. The reader also accepts earlier rows with an address alone. Addresses propose memory32 placements. Sizes guide proof splitting and can propose a block header. Both are separate from the packed declarations.
 
-The projection visits at most 1024 concrete function instances, with at most 32 declarations of each kind and 4096 payload bytes per item. A generic declaration appears once regardless of how many instances codegen emits. The decoder accepts direct and method calls with known generic arguments, `Entry::Start` and up to 16 nested body levels including the outermost body. It reads type, named, array, const, impl, part and apply terms. Unsupported tags, malformed lengths and trailing bytes fail the lookup.
+The projection visits at most 1024 concrete function instances and includes up to 256 distinct functions, 32 named types, 32 impls and 32 statics. Each payload can use up to 4096 bytes. A generic declaration appears once regardless of how many instances codegen emits. The decoder accepts direct and method calls with known generic arguments, `Entry::Start` and up to 16 nested body levels including the outermost body. It reads type, named, array, const, impl, part and apply terms. Unsupported tags, malformed lengths and trailing bytes fail the lookup.
 
 The scalar fragment includes strict and wrapping arithmetic, `repeat`, `size_of`, `align_of`, address operations and the three page operations. For `store`, `address_of` and `load`, the decoder applies each `Field`, `Element`, `Further` or `Unaligned` projection in order. Decoding a place still requires the MIR machine to resolve its type and validate the access.
 
@@ -463,6 +463,24 @@ python3 -B tests/wasm/replay.py tests/wasm/replay_copy.rt --expect 42
 Each branching module includes both arms. One uses a loaded word as the argument of a recursive call. The other calls a separate function. Both paths reload a live caller byte after the call. A further test allocates a byte and a word in every recursive frame and reads the saved byte after each child returns. The tests cross builds with different computed indices or recursive arguments, shift an all-zero array, overlap allocations and edit an unused function. All of these changes preserve the sample exit and must fail the corresponding proof.
 
 Replay covers a concrete run of each closed command. The general theorem is conditional on successful replay and a matching machine outcome. It assumes the ordinary `proc_exit` layout and the projected root first. Missing or extra placements, unsupported operations and exhausted fuel before termination cannot establish the certificate.
+
+### Computing finite MIR executions
+
+```sh
+./wasm.sh verify-mir tests/wasm/replay_empty_vec.rt build/empty.wasm --stack-size 512 --expect 42 --fuel 237
+./wasm.sh recheck-mir tests/wasm/replay_empty_vec.rt build/empty.wasm --stack-size 512 --expect 42 --fuel 237
+```
+
+The [empty vector](../../../../tests/wasm/replay_empty_vec.rt) calls `Vec::<u8>::new()`, checks `is_empty()` and drops the vector. The drop path brings in 145 packed functions, 24 named types, two impls and 11 statics, including an 82,432-byte array. The command returns 42 in 237 Wasm steps. The empty vector never needs a heap allocation. The checker decodes thread-local pointer expressions in inactive functions. Executing a thread-local lookup still requires a separate rule.
+
+For ordinary returning commands the checker computes a finite part of the MIR tree. This avoids applying tree laws repeatedly to the full program inside a single tactic.
+
+- [Fragment.antt](src/Fragment.antt) relates each finite tree to the original interaction tree. Sequencing preserves equality. Loop expansion uses the tree's iteration law and keeps the silent choice between iterations. At the bound it retains the remaining tree as a suspended subtree.
+- [Preview.antt](src/Preview.antt) constructs these proofs for MIR bodies and calls. The Wasm step count bounds each loop expansion. A suspended subtree cannot supply a scheduling step. An unsupported operation on an inactive branch can stay suspended.
+- [Snapshot.antt](src/Snapshot.antt) projects the pending fragment, callers and world back to the MIR machine. Every successful step must have the same result as the original scheduler, including its memory history.
+- [Compute.antt](src/Compute.antt) uses the same instruction decisions and batch boundaries as [Replay.antt](src/Replay.antt). It records a memory check at each move. For large statics each check must reduce to the same proved initial comparison after checking dynamic blocks. The proof checks the entire list and derives the original `scan` equation. The ordinary simulation and file correspondence theorems then apply unchanged.
+
+A zero-sized stack object still receives a fresh MIR block. Its address follows the alignment rule in [the compiler](../src/function.rt). MIR checks each zero-byte access even when codegen emits no load or store. The replay keeps an explicit zero-length bulk transfer pending for its Wasm instruction. Changing the allocator argument from 1 to 2 preserves the sample exit in all three WasmEdge modes and fails the call check.
 
 ### Checking named type layouts
 
@@ -911,6 +929,7 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] [Combine separate byte range checks](#splitting-the-memory-checks) into a full replay proof for a live Wasm page.
 - [x] Include growth requests made during remapping in the cumulative host ledger.
 - [x] [Bound the difference between 4 KiB and 64 KiB page budgets](#allowing-whole-wasm-pages) for cumulative host growth.
+- [x] [Compute finite MIR trees](#computing-finite-mir-executions) and replay the compiled creation, inspection and drop of an empty vector.
 - [ ] Verify the higher-level heap allocator.
 - [x] [Observe the whole pure execution](#observing-the-full-execution) through one fair MIR run for every nondecreasing, unbounded sampling of the Wasm machine.
 - [x] [Prove silent divergence](#proving-silent-divergence) for productive serial invariants, including replayed cycles with branching, calls and live memory.

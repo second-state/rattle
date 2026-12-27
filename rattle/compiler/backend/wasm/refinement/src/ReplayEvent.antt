@@ -145,6 +145,14 @@ allocate next (supplied (base ∷ rest)) _ = move base (supplied rest) (next bas
 allocate next infer (base ∷ _) = move base infer (next base)
 allocate _ _ _ = reject
 
+-- Do not consume an empty bulk operation early. The explicit
+-- memory.copy or memory.fill must still match both addresses and size.
+abbrev before_bulk : Code → Bool
+before_bulk [] = false
+before_bulk (memory_copy ∷ _) = true
+before_bulk (memory_fill ∷ _) = true
+before_bulk (ins ∷ rest) = cond (quiet [ ins ]) (before_bulk rest) false
+
 abbrev placed : Thread → Bases → List ℕ → Next
 placed (at_node (op (inl (on_world (plain (allocate_stack _ _)))) _) _) = allocate λ _. free
 placed _ = λ bases _. move 0 bases free
@@ -301,7 +309,9 @@ mod _ (r : Area) (ds : Destinations) (decls : Declarations) (entries : Table) (c
       | n ∷ _ ∷ dst ∷ _ ↦ cond (writes && eqb dst a && eqb n size) (move 0 bases free) reject
       | _ ↦ reject
     ]
-    | _ ↦ part f writes a size (move 0 bases) free
+    | _ ↦
+        cond (eqb size 0 && quiet f.code && not (before_bulk f.code)) (move 0 bases free)
+          (part f writes a size (move 0 bases) free)
   ]
 
   abbrev start : Thread → Phase → Action

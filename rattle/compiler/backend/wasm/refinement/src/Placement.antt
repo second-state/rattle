@@ -2,7 +2,7 @@
 
 -- Propose stack and remapping placements for Replay. The ordinary replay checks each
 -- proposal against both machines before accepting the certificate.
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌
 from RattleDenotation.Operations use on_world, plain, remap_pages
 from RattleLanguage.Bytes use end_of
 from RattleLanguage.MemoryOp use allocate_stack
@@ -63,6 +63,9 @@ predict code (suc n) depth (active st f back) =
     ]
 predict _ _ _ _ = []
 
+-- A zero-sized slot gets the non-null alignment address used by
+-- Function.room, capped at MOST_FRAME_BYTES. MIR still allocates its
+-- distinct block and checks the proposed address and alignment.
 abbrev pub propose : Image → ℕ → Wasm → List Block → Thread → List ℕ
 propose code fuel (active st f back) _ (at_node (op (inl (on_world (remap_pages _ _ _))) _) _) =
     predict code fuel (suc (length back)) (step code (active st f back))
@@ -71,7 +74,8 @@ propose code _ (active st f back) memory
     elim st.globals [
       | top ∷ _ ↦
           let base = floor code 16 (active st f back) top in
-          [ spot memory (align_up base align) size align ]
+          [ cond (eqb size 0) (min align 1073741824)
+              (spot memory (align_up base align) size align) ]
       | [] ↦ []
     ]
 propose _ _ _ _ _ = []

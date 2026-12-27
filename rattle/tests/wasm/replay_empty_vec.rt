@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+
+fn main() -> u8 {
+    let v = Vec::<u8>::new();
+    if v.is_empty() { 42 } else { 0 }
+}

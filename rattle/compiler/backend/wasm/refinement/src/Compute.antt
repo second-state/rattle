@@ -1,0 +1,132 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Compute the serial replay on finite fragments. Success gives the
+-- original replay equation, with the same guard, schedule and transfers.
+from Prim.Native.Nat use ℕ, suc, zero
+from RattleDenotation.Program use Program
+from RattleLanguage.Options use all, bind, only_if, repeat
+from RattleMachine.Machine use State, running
+from RattleMachine.World use World
+from RattleWasm.Entry use world
+from RattleWasm.Fragment use request, value
+from RattleWasm.Machine use Image, State as Wasm, active, step
+from RattleWasm.Mir use entry_call
+from RattleWasm.Packed use Table
+from RattleWasm.Placement use Bases
+from RattleWasm.Replay use
+    Cursor, Extra, Guard, action, choose_batch, cursor, exposed, extra, forced, guarded, scan,
+    schedule
+from RattleWasm.ReplayEvent use Action, Transfer, idle, move, wait
+from RattleWasm.ReplayMir use lookups
+from RattleWasm.Serial use TraceMode
+from RattleWasm.Snapshot use Checked, Snapshot, batch, found, live, refuse, state, then_checked
+from native.List use length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inr
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev require : {A B : Type 0} (f : A → B) (b : Bool) {o : Option B}
+    → Checked f o
+    → Checked f (bind (only_if b tt) λ _. o)
+require f true x = x
+require f false _ = refuse f
+
+pub data Mark : Type 0 where
+  mark : Transfer → Bases → Snapshot → Mark
+
+abbrev project : Mark → Cursor
+project (mark t bs m) = cursor t bs (state m)
+
+-- Record the guard at each move, without forcing a large static image
+-- while computing the next instruction. The whole list must be true.
+abbrev valid : List Bool → Bool
+valid = all λ b. b
+
+abbrev Result : Option State → Type 0
+Result expected =
+    (end : Option State) × (checks : List Bool) × (valid checks ≡ true
+      → (m : State) → end ≡ some m
+      → expected ≡ some m)
+
+abbrev replace : {o v : Option State} → o ≡ v → Result v → Result o
+replace eq c = (c.0, c.1, λ good y ok. eq ∙ c.2 good y ok)
+
+abbrev proceed : {o : Option Cursor} {k : Cursor → Option State}
+    → Checked project o
+    → ((x : Mark) → Result (k (project x)))
+    → Result (bind o k)
+proceed {k = k} (some x, ok) next = replace (ap (λ v. bind v k) (ok x refl)) (next x)
+proceed (none, _) _ = (none, [], λ _ m bad. absurd (none-ne-some m bad))
+
+abbrev record_check : (b : Bool) {o : Option Cursor} (k : Cursor → Option State)
+    → Result (bind o k)
+    → Result (bind (bind (only_if b tt) λ _. o) k)
+record_check b k r = (r.0, b ∷ r.1,
+    λ ok m accepted.
+      let good : b ≡ true = grind_qf only ok in rw good (r.2 (grind_qf only ok) m accepted))
+
+pub repeated : (n : ℕ) → valid (repeat n true) ≡ true
+repeated zero = refl
+repeated (suc n) = repeated n
+
+-- The replay conclusion still names the projected start state. A
+-- different thread, caller stack or initial world fails that equality.
+abbrev pub initial_world : State → World
+initial_world (running _ w) = w
+initial_world _ = world
+
+abbrev start : (main : ℕ) (bs : Bases) (w : World) → Mark
+start main bs w = mark idle bs (live (request (inr (entry_call main)) value) [] w)
+
+mod _ (limit : ℕ) (p : Program) (mode : TraceMode) where
+  abbrev chosen : (e : Extra) (base : ℕ) (m : Snapshot)
+      → Checked state ((choose_batch (lookups mode p 32) e).take base (state m))
+  chosen none base m = batch limit p mode base m
+  chosen (some test) base m =
+      then_checked (batch limit p mode base m)
+        λ x. require state (test (state x)) (batch limit p mode 0 x)
+
+  mod _ (check : Guard) (entries : Table) (code : Image) where
+    abbrev follow :
+        (delay : Bool) (bases : Bases) (m : Snapshot) (s : Wasm) (a : Action)
+        (k : Cursor → Option State)
+        → ((x : Mark) → Result (k (project x)))
+        → Result (
+            bind
+              (guarded check (schedule (lookups mode p 32) code s).take delay bases (state m) s a)
+              k)
+    follow true bases m _ (wait t) _ next = next (mark t bases m)
+    follow _ _ m (active st f back) (move base rest t) k next =
+        record_check (check (state m) st.memory) k (
+          proceed {k = k}
+            (then_checked {k = λ y. some (cursor t rest y)}
+              (chosen (extra code (active st f back) (state m)) base m)
+              λ x. found project (mark t rest x) refl)
+            next)
+    follow _ _ _ _ _ _ _ = (none, [], λ _ m bad. absurd (none-ne-some m bad))
+
+    abbrev pub walk : (n : ℕ) (delay : Bool) (s : Wasm) (cur : Mark)
+        → Result (scan check (lookups mode p 32) entries code n delay s (project cur))
+    walk zero delay s (mark t bs m) =
+        let accept =
+          scan check (lookups mode p 32) entries code 0 delay s (cursor t bs (state m)) in
+        (accept, [], λ _ _ ok. ok)
+    walk (suc n) delay s (mark t bs m) =
+        let plan = action p.declarations entries code n bs (state m) s t in
+        let later = step code s in
+        let k = scan check (lookups mode p 32) entries code n true later in
+        replace (rw (forced s _, exposed (state m) _) refl)
+          (follow delay bs m s plan k (walk n true later))
+
+    pub replay : (main : ℕ) (bs : Bases) (w : World) (ticks : ℕ) (s : Wasm) (end : State) (b : Bool)
+        → b ≡ true
+        → let checked = walk ticks false s (start main bs w) in
+          checked.0 ≡ some end
+          → checked.1 ≡ repeat (length checked.1) b
+          → scan check (lookups mode p 32) entries code ticks false s (project (start main bs w))
+            ≡ some end
+    replay main bs w ticks s end b good found all_good =
+        let run = walk ticks false s (start main bs w) in
+        run.2 (rw (all_good, good) (repeated (length run.1))) end found
