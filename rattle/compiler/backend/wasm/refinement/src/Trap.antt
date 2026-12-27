@@ -1,0 +1,67 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The first MIR reservation and the Wasm stack guard have the same failure
+-- boundary. This is deliberately a small theorem until trap handling for
+-- every memory and arithmetic fault is defined.
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleBehavior.Behavior use Shows, has_aborted, status_for
+from RattleDenotation.Operations use reserve, for_frame
+from RattleIntegers.Integer use pos
+from RattleLanguage.Syntax use u8, stack_overflow
+from RattleLanguage.Value use int
+from RattleMachine.Machine use StepBy, Steps, aborted, exhausts, first_step, halted, no_steps, moves, running, schedules
+from RattleMachine.Thread use Thread, ThreadStep, at_node, calls, new_thread
+from RattleTrees.Node use op
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Proofs.Tree use pure-bind, root-bind
+from RattleTrees.Tree use pure, root
+from RattleWasm.Command use initial
+from RattleWasm.Entry use world
+from RattleWasm.Mir use Returns, entry_call, source as mir_source
+from RattleWasm.Slot use image, short
+from RattleWasm.Execution use outcome, trap
+from RattleWasm.Machine use run
+from std.Logic use inl
+from std.List use [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+abbrev pub reservation : Thread
+reservation = at_node (op (inl (reserve for_frame)) λ _. pure (int u8 (pos 0))) [ pure ]
+
+tree : (stack : ℕ) → Returns 0 stack
+tree stack = simp (pure-bind, root-bind, root-node)
+
+pub mir_enters_frame : (stack : ℕ)
+    → ThreadStep (mir_source 0 stack).program (new_thread (entry_call 0)) reservation
+mir_enters_frame stack =
+    subst (λ own. ThreadStep (mir_source 0 stack).program
+        (new_thread (entry_call 0)) (at_node own [ pure ]))
+      (ap root (tree stack) ∙ root-node (op (inl (reserve for_frame)) λ _. pure (int u8 (pos 0))))
+      (calls (entry_call 0) pure [])
+
+pub mir_stack_overflow : (stack : ℕ) → stack < 16
+    → StepBy (mir_source 0 stack).program [ reservation ] world 0 reservation
+        (halted (aborted stack_overflow) [])
+mir_stack_overflow stack small =
+    exhausts reservation refl
+
+pub mir_traps : (stack : ℕ) → stack < 16
+    → Steps (mir_source 0 stack).program
+        (running [ new_thread (entry_call 0) ] world)
+        (halted (aborted stack_overflow) [])
+mir_traps stack small =
+    first_step
+      (schedules _ _ 0 _ refl refl (moves (mir_enters_frame stack)))
+      (first_step
+        (schedules _ _ 0 _ refl refl (mir_stack_overflow stack small))
+        (no_steps _))
+
+pub wasm_stack_trap : (stack a b : ℕ)
+    → stack < 16
+    → outcome (run (image a b) 8 (initial (image a b) 3 stack)) ≡ some trap
+wasm_stack_trap stack a b small = short stack a b small
+
+pub same_status : (stack : ℕ) (small : stack < 16)
+    → Shows (halted (aborted stack_overflow) []) (status_for stack_overflow) []
+same_status stack small = has_aborted

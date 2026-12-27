@@ -26,6 +26,12 @@ For a pointer spanning a whole live stack block, `free_matches` proves that MIR 
 
 The machine assumes a validated, instantiated module with i32 parameters and mutable i32 globals, zero or one i32 function result, and empty block signatures. The only modeled host call here is a terminating `proc_exit`. It distinguishes a live state, an invalid step, a trap, a normal return and a host exit. A finite evaluation budget can leave a live state. The model does not validate arbitrary binary input or model engine resource limits.
 
+[`Trap.antt`](src/Trap.antt) now records the first failure boundary. A MIR
+`for_frame` reservation below the supported room becomes `aborted
+stack_overflow`, while the corresponding Wasm guard theorem produces `trap`.
+These are separate boundary lemmas. They do not yet establish a general
+trap-to-abort correspondence for arbitrary compiled bodies.
+
 ### P0.2 · Simulation
 
 [Simulation.antt](src/Simulation.antt) follows the native [function simulation](../../refinement/function/src/Function.antt) design. The native [Processor](../../refinement/function/src/Processor.antt) interface expects a byte-addressed executable image, per-instruction memory rights and a witness table cache. Wasm has indexed functions, structured labels and separate linear memory. We relate its states directly to [RattleMachine](../../../../logic/semantics/machine/src/Machine.antt) and reuse [RattleBehavior.Allows](../../refinement/behavior/src/Behavior.antt).
@@ -335,6 +341,7 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] Define a reusable MIR state and Wasm state invariant for execution simulations.
 - [x] Define the explicit MIR block and provenance pointer boundary for Wasm32 linear memory.
 - [x] Require disjoint memory images at simulation synchronization points.
+- [x] State the first stack-reservation failure boundary on both machines.
 - [x] Match one-byte and four-byte MIR stores and loads with [Wasm instruction steps](src/ByteAccess.antt), including the access history, little-endian word decoding and preservation of unaffected bytes.
 - [x] [Derive the memory requests from a compiled entry with a mutable byte](#checking-a-compiled-stack-slot). Prove allocation at the frame base, both stores, the load, release and return from the initial machine states.
 - [x] [Check two live slots in one compiled frame](#checking-two-live-stack-slots), including four-byte stores and a load at offset 4, preservation of a neighboring byte and both outcomes of a full-word comparison.
