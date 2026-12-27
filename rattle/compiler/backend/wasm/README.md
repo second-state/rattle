@@ -100,7 +100,7 @@ The [execution replay proof](refinement/README.md#replaying-a-compiled-command) 
 
 For [commands with statics](refinement/README.md#loading-statics-and-active-data-segments), all three replay outcomes check the packed initializers and the complete active data section. The MIR loader checks placement hints from codegen. Its memory and the Wasm model must agree on every initialized byte, including bytes the command never reads. The projection [follows pointers between statics](refinement/README.md#following-pointers-between-statics), including cycles and offsets into arrays. Returning and overflowing commands can also use proved recursive calls.
 
-The checker can [split large initial images](refinement/README.md#checking-large-static-objects) into separate AnTT proofs. The final range includes every remaining byte regardless of the size hint. Read-only replay can reuse an unchanged prefix of static blocks while checking the other blocks on every move.
+The checker can [split large initial images](refinement/README.md#checking-large-static-objects) into separate AnTT proofs. The final range includes every remaining byte regardless of the size hint. Replay can reuse the comparison for unchanged statics [across stack writes](refinement/README.md#preserving-statics-across-writes) by checking the memory after each instruction.
 
 [Switch replay](refinement/README.md#following-a-switch) follows the MIR arm selected by the real value. It checks variant tags, optional pointer niches, constant branches and dense Wasm branch tables.
 

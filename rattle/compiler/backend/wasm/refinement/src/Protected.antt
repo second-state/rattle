@@ -1,0 +1,255 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Prove that the actual execution preserves a selected range of Wasm
+-- memory, including across stack writes and growth. A candidate update
+-- only describes writes outside that range. Its entire result is compared
+-- against the machine after each instruction.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌≤◌, ◌<◌
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Bytes, range
+from RattleLanguage.Options use all, bind, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleMachine.Machine use State, running
+from RattleMachine.Thread use new_thread
+from RattleMemory.Memory use Block, new_block, static
+from RattleWasm.Entry use world
+from RattleWasm.Machine use Image, Stack, State as Wasm, active, invalid, step, stopped
+from RattleWasm.Memory use
+    Memory, copy, empty, extend, fill, fits, put, put_half, put_word, put_word128, put_word64
+from RattleWasm.Mir use entry_call
+from RattleWasm.Module use
+    Instruction, memory_copy, memory_fill, memory_grow, memory_op, store128_with, store16_with,
+    store32_with, store64_with, store8
+from RattleWasm.Packed use Table
+from RattleWasm.Placement use Bases
+from RattleWasm.Replay use
+    Cursor, Guard, action, cursor, exposed, forced, guarded, present, replay_with, same_byte, scan,
+    schedule
+from RattleWasm.ReplayEvent use Action, idle, move, wait
+from RattleWasm.ReplayMir use PolicyFor
+use RattleWasm.ReplayRange
+from RattleWasm.ReplayRange use cached, matches_prefix
+from RattleWasm.Serial use TraceMode
+from native.Bool use all_below, all_below_of_forall, eqb, leb, ltb, of_all_below
+from native.List use drop, take
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none-ne-some, some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+-- Keep the small block headers explicit during rewriting. The final
+-- replay must type-check at the original loader state, including all
+-- addresses, lengths, permissions and contents.
+abbrev pub Description : Type 0
+Description = ℕ × ℕ × ℕ × Bool
+
+abbrev blocks : (ℕ → Bytes) → ℕ → List Description → List Block
+blocks _ _ [] = []
+blocks read i ((id, base, size, writable) ∷ more) =
+    record (new_block (static id) (range base size) (read i)) { writable = writable }
+    ∷ blocks read (suc i) more
+
+abbrev pub placed : ℕ → (ℕ → Bytes) → List Description → State
+placed main read items =
+    running [ new_thread (entry_call main) ] (record world { memory = blocks read 0 items })
+
+abbrev memory : Wasm → Memory
+memory (active st _ _) = st.memory
+memory (stopped st _) = st.memory
+memory invalid = empty 0
+
+mod _ (lo hi : ℕ) where
+  abbrev Inside : ℕ → Type 0
+  Inside q = (lo ≤ q) × (q < hi)
+
+  abbrev Keeps : Memory → Memory → Type 0
+  Keeps m next = (q : ℕ) → Inside q → next.contents q ≡ m.contents q
+
+  abbrev misses : ℕ → ℕ → Bool
+  misses a n = leb (a + n) lo || leb hi a
+
+  abbrev Update : Memory → Type 0
+  Update m = (after : Memory) × Keeps m after
+
+  mod _ (m : Memory) where
+    abbrev same : Update m
+    same = (m, λ _ _. refl)
+
+    abbrev allow : (b : Bool) (next : Memory) → (b ≡ true → Keeps m next) → Update m
+    allow false _ _ = same
+    allow true next ok = (next, ok refl)
+
+    pub away : (a n q : ℕ) → misses a n ≡ true → Inside q → leb a q && ltb q (a + n) ≡ false
+    away a n q clear inside = grind_qf only (clear, inside.0, inside.1)
+
+    diff : (a n q k : ℕ) → k < n → misses a n ≡ true → Inside q → eqb (a + k) q ≡ false
+    diff a n q k small clear inside = grind_qf only (small, clear, inside.0, inside.1)
+
+    pub old8 : (a x : ℕ) → misses a 1 ≡ true → Keeps m (put m a x)
+    old8 a x ok q inside =
+        let no : eqb a q ≡ false = grind_qf only (ok, inside.0, inside.1) in rw no refl
+
+    pub old16 : (a x : ℕ) → misses a 2 ≡ true → Keeps m (put_half m a x)
+    old16 a x ok q inside =
+        let no : eqb a q ≡ false = grind_qf only (ok, inside.0, inside.1) in
+        rw (diff a 2 q 1 omega ok inside, no) refl
+
+    pub old32 : (a x : ℕ) → misses a 4 ≡ true → Keeps m (put_word m a x)
+    old32 a x ok q inside =
+        let no : eqb a q ≡ false = grind_qf only (ok, inside.0, inside.1) in
+        rw (diff a 4 q 3 omega ok inside, diff a 4 q 2 omega ok inside,
+            diff a 4 q 1 omega ok inside, no)
+          refl
+
+    pub old_pages : (delta : ℕ) → leb hi (m.pages * 65536) ≡ true → Keeps m (extend m delta)
+    old_pages delta enough q inside =
+        let old : ltb q (m.pages * 65536) ≡ true = grind_qf only (enough, inside.1) in
+        rw old (choose (eqb delta 0) _)
+      where
+        choose : (b : Bool) (v : ℕ) → cond b v v ≡ v
+        choose true _ = refl
+        choose false _ = refl
+
+    abbrev change : Instruction → Stack → Update m
+    change (store8 off) (x ∷ p ∷ _) = let a = p + off in allow (misses a 1) (put m a x) (old8 a x)
+    change (store16_with _ off) (x ∷ p ∷ _) =
+        let a = p + off in allow (misses a 2) (put_half m a x) (old16 a x)
+    change (store32_with _ off) (x ∷ p ∷ _) =
+        let a = p + off in allow (misses a 4) (put_word m a x) (old32 a x)
+    change (store64_with _ off) (x ∷ p ∷ _) =
+        let a = p + off in
+        allow (misses a 8) (put_word64 m a x) λ ok q inside. rw (away a 8 q ok inside) refl
+    change (store128_with _ off) (x ∷ p ∷ _) =
+        let a = p + off in
+        allow (misses a 16) (put_word128 m a x) λ ok q inside. rw (away a 16 q ok inside) refl
+    change memory_fill (n ∷ x ∷ a ∷ _) =
+        allow (misses a n) (fill m a x n) λ ok q inside. rw (away a n q ok inside) refl
+    change memory_copy (n ∷ src ∷ a ∷ _) =
+        allow (misses a n) (copy m a src n) λ ok q inside. rw (away a n q ok inside) refl
+    change memory_grow (delta ∷ _) =
+        allow (leb hi (m.pages * 65536)) (extend m delta) (old_pages delta)
+    change _ _ = same
+
+  abbrev propose : (s : Wasm) → Update (memory s)
+  propose (active st f _) = elim f.code [
+    | inst ∷ _ ↦ change st.memory (memory_op inst) f.stack
+    | [] ↦ same st.memory
+  ]
+  propose s = same (memory s)
+
+  mod _ (code : Image) where
+    -- Both lists follow the same actual steps. At each position compare
+    -- the allowed effect on the pre-state with the whole post-state
+    -- memory. A later write cannot mask an intermediate disagreement.
+    abbrev states : Bool → ℕ → Wasm → List Memory
+    states _ zero _ = []
+    states predicted (suc n) s =
+        let next = step code s in
+        cond predicted (propose s).0 (memory next) ∷ states predicted n next
+
+    abbrev pub Checked : ℕ → Wasm → Type 0
+    Checked n s = states true n s ≡ states false n s
+
+    follows : (n : ℕ) (s : Wasm)
+        → Checked (suc n) s
+        → Keeps (memory s) (memory (step code s)) × Checked n (step code s)
+    follows n s ok = (subst (Keeps (memory s)) (ap first ok) (propose s).1, ap rest ok)
+      where
+        first : List Memory → Memory
+        first (m ∷ _) = m
+        first [] = empty 0
+
+        rest : List Memory → List Memory
+        rest (_ ∷ xs) = xs
+        rest [] = []
+
+  mod _ (initial : Memory) (count : ℕ) where
+    abbrev covers : Memory → Block → Bool
+    covers mem b =
+        leb lo b.addresses.start
+        && leb (b.addresses.start + b.addresses.size) hi
+        && fits mem b.addresses.start b.addresses.size
+
+    -- The prefix must still have its original contents and locations.
+    -- Check the remaining blocks against the current Wasm memory.
+    abbrev guard : Guard
+    guard (running _ w) mem =
+        let bs = take count w.memory in
+        matches_prefix initial bs
+        && leb mem.pages 65536
+        && all (covers mem) bs
+        && all (present mem) (drop count w.memory)
+    guard _ _ = false
+
+    mod _ (mem : Memory) (kept : Keeps initial mem) where
+      good : (b : Block) → covers mem b ≡ true → present initial b ≡ true → present mem b ≡ true
+      good b inside old =
+          let valid : fits mem b.addresses.start b.addresses.size ≡ true = grind_qf only inside in
+          let holds : b.live ≡ true → all_below b.addresses.size (same_byte mem b) ≡ true = λ live.
+            all_below_of_forall b.addresses.size (same_byte mem b) λ i small.
+              let q = b.addresses.start + i in
+              let before : all_below b.addresses.size (same_byte initial b) ≡ true =
+                grind_qf only (old, live) in
+              let same = kept q (grind_qf only inside, grind_qf only (inside, small)) in
+              rw same (of_all_below b.addresses.size (same_byte initial b) before i small) in
+          grind_qf only (valid, holds)
+
+      good_all : (bs : List Block)
+          → all (covers mem) bs ≡ true
+          → all (present initial) bs ≡ true
+          → all (present mem) bs ≡ true
+      good_all [] _ _ = refl
+      good_all (b ∷ bs) inside old =
+          let head = good b (grind_qf only inside) (grind_qf only old) in
+          let tail = good_all bs (grind_qf only inside) (grind_qf only old) in rw (head, tail) refl
+
+      accept : (m : State) → guard m mem ≡ true → cached count m mem ≡ true
+      unfolding matches_prefix
+      accept (running _ w) ok =
+          let all_ok = good_all (take count w.memory) (grind_qf only ok) (grind_qf only ok) in
+          grind_qf only (ok, all_ok)
+      accept _ bad = absurd (false≢true bad)
+
+    upgrade :
+        (perform : ℕ → State → Option State) (delay : Bool) (bases : Bases) (m : State) (s : Wasm)
+        (a : Action) (cur : Cursor)
+        → Keeps initial (memory s)
+        → guarded guard perform delay bases m s a ≡ some cur
+        → guarded (cached count) perform delay bases m s a ≡ some cur
+    upgrade _ true _ _ _ (wait _) _ _ ok = ok
+    upgrade perform delay bases m (active st f back) (move base rest pending) cur kept ok =
+        let save = λ (x : State). some (cursor pending rest x) in
+        let test = guard m st.memory in
+        let hit = bind_found (only_if test tt) (λ _. bind (perform base m) save) ok in
+        let yes = (only_if_found test tt hit.1).0 in rw (accept st.memory kept m yes) hit.2
+    upgrade _ _ _ _ _ _ cur _ bad = absurd (none-ne-some cur bad)
+
+    mod _ {mode : TraceMode} {p : Program} (policy : PolicyFor mode p) (entries : Table)
+        (code : Image) (end : State) where
+      lift : (ticks : ℕ) (delay : Bool) (s : Wasm) (cur : Cursor)
+          → Keeps initial (memory s)
+          → Checked code ticks s
+          → scan guard policy entries code ticks delay s cur ≡ some end
+          → scan (cached count) policy entries code ticks delay s cur ≡ some end
+      lift zero _ _ (cursor _ _ _) _ _ ok = ok
+      lift (suc n) delay s (cursor pending bases m) kept checked ok =
+          let plan = action p.declarations entries code n bases m s pending in
+          let perform = (schedule policy code s).take in
+          let later = step code s in
+          let next = scan guard policy entries code n true later in
+          let tick = guarded guard perform delay bases m s plan in
+          let hit = bind_found tick next (rw (forced s _, exposed m _) at ok) in
+          let yes = upgrade perform delay bases m s plan hit.0 kept hit.1 in
+          let safe = follows code n s checked in
+          rw (forced s _, exposed m _, yes)
+            (lift n true later hit.0 (λ q inside. safe.0 q inside ∙ kept q inside) safe.1 hit.2)
+
+      pub reuse : (ticks : ℕ) (bases : Bases) (m : State) (s : Wasm)
+          → memory s ≡ initial
+          → Checked code ticks s
+          → scan guard policy entries code ticks false s (cursor idle bases m) ≡ some end
+          → replay_with policy entries code ticks false bases m s ≡ some end
+      reuse ticks bases m s same verified ok =
+          ReplayRange.reuse policy entries code ticks false bases m s end count (
+            lift ticks false s (cursor idle bases m) (λ q _. ap (λ (a : Memory). a.contents q) same)
+              verified ok)

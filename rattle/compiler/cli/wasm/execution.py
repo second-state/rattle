@@ -335,7 +335,8 @@ sample = (Reference.verify (Reference.returns certificate),
 """
 
 
-STATIC_MODULES = {"RattleWasm.Data", "RattleWasm.ReplayRange", "RattleWasm.Statics", "RattleWasmReference.Loaded",
+STATIC_MODULES = {"RattleWasm.Data", "RattleWasm.Protected", "RattleWasm.ReplayRange",
+                  "RattleWasm.Statics", "RattleWasmReference.Loaded",
                   "Rattle-mir-specs.Formats.PackedPackedDeclaration", "Rattle-mir-specs.Constants"}
 STATIC_CHECKS = {"packed", "declared", "initialized", "apart", "fits", "agrees"}
 
@@ -407,6 +408,7 @@ from RattleWasm.Packed use Item
 from RattleMemory.Result use done
 use RattleWasm.Data
 use RattleWasm.ReplayRange
+use RattleWasm.Protected
 from RattleWasm.File use with_data
 from RattleWasm.Memory use empty
 from RattleWasm.Module use Segments
@@ -551,21 +553,38 @@ sample = Loaded.verify {loaded} encoded aligned packed declared initialized apar
 """
 
 
-def static_return(args, pages, expected, replay, declarations, bodies):
+def static_return(args, main, stack, pages, expected, replay, declarations, bodies):
     goal = f"checked : {replay} ≡ some (last {expected})"
-    # A store can change the Wasm memory even outside the static prefix.
-    # Only propose reusing the initial equality for read-only images.
-    writes = ("store", "memory_copy", "memory_fill", "memory_grow")
-    if static_extent(declarations) < 512 or any(
-            op.startswith(writes) for body in bodies.values() for op in body):
+    if static_extent(declarations) < 512:
         return f"""{goal}
 unfolding RattleTrees.Tree.iterate
 checked = simp (pure-bind, root-bind, root-node, root-generate)"""
 
-    count = sum(payload[4] == DECLARATION_TAGS["static"] for payload in declarations.values())
+    statics = [(key, data) for key, data in declarations.items() if data[4] == DECLARATION_TAGS["static"]]
+    count = len(statics)
     first = f"(Statics.first {args} locations)"
     blocks = f"(Statics.blocks {args} locations)"
     memory = f"(Data.load (empty {pages}) segments)"
+    start = f"ReplayRange.prepared contents {first}"
+    policy = f"(Statics.policy {args}) entries program"
+    writes = ("store", "memory_copy", "memory_fill", "memory_grow")
+    if any(op.startswith(writes) for body in bodies.values() for op in body):
+        # The last byte of a packed static proposes its writable flag.
+        # AnTT compares the entire proposed state to the actual MIR loader.
+        if all(key in declarations.sizes for key, _ in statics):
+            headers = [f"({key}, {declarations.locations[key]}, {declarations.sizes[key]}, "
+                       f"{str(bool(data[-1])).lower()})" for key, data in statics]
+            start = f"Protected.placed {main} contents {reference.literal(headers)}"
+        interval = f"{1024 + stack} {65536 * pages}"
+        audit = f"""protected : Protected.Checked {interval} program ticks launch
+protected = refl
+
+"""
+        proof = f"""Protected.reuse {interval} {memory} {count}
+    {policy} (last {expected}) ticks infer start launch refl protected"""
+    else:
+        audit = ""
+        proof = f"ReplayRange.reuse {policy} ticks false infer start launch (last {expected}) {count}"
     return f"""unfoldable contents : ℕ → RattleLanguage.Bytes.Bytes
 contents = ReplayRange.contents {blocks}
 
@@ -574,16 +593,15 @@ unfolding contents
 read _ _ = refl
 
 abbrev start : RattleMachine.Machine.State
-start = ReplayRange.prepared contents {first}
+start = {start}
 
 saved : ReplayRange.matches_prefix {memory} (ReplayRange.prefix {count} start) ≡ true
 unfolding contents
 saved = ReplayRange.remember {first} {memory} agrees
 
-reused : replay_with (Statics.policy {args}) entries program ticks false infer start launch ≡ some (last {expected})
+{audit}reused : replay_with {policy} ticks false infer start launch ≡ some (last {expected})
 unfolding RattleTrees.Tree.iterate
-reused = ReplayRange.reuse (Statics.policy {args}) entries program ticks false infer
-    start launch (last {expected}) {count}
+reused = {proof}
     (simp (pure-bind, root-bind, root-node, root-generate, saved, read) steps 32000000)
 
 {goal}
@@ -652,7 +670,7 @@ from RattleWasm.Command use ExecutionFrom
 abbrev ticks : ℕ
 ticks = duration
 
-{static_return(args, pages, expected, replay, declarations, bodies)}
+{static_return(args, main, stack, pages, expected, replay, declarations, bodies)}
 
 before_exit : outcome (run program (duration - 1) launch) ≡ none
 before_exit = refl

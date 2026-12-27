@@ -929,6 +929,37 @@ def check_recursion(theory):
         print("AnTT rejected a changed MIR or Wasm decrement even on the inactive branch.")
 
 
+def check_static_stack(theory):
+    with tempfile.TemporaryDirectory() as work:
+        source = ROOT / "tests/wasm/replay_static_stack.rt"
+        module = Path(work) / "stack.wasm"
+        table, rows = compile_tables(source, module, 512)
+        verify_statics(theory, module, table, rows, 512, 42, budget=167, source=source)
+
+        # A proposed larger header must disagree with the actual MIR
+        # allocation before the saved image can justify any replay move.
+        first = next(iter(rows.sizes))
+        rows.sizes[first] += 1
+        claim = static_claim(module, table, rows, 512, 42, budget=167)
+        (theory / "Lib.antt").write_text(claim.split("protected : Protected.Checked")[0])
+        reference.expect_failure(theory, "saved")
+        rows.sizes[first] -= 1
+
+        # The array initializer is overwritten by fill and copy. Redirect
+        # its eight-byte store from the stack to the first static. The exit
+        # stays the same, but the memory after this instruction has changed.
+        body = module.read_bytes()
+        store = bytes.fromhex("37 00 00")
+        if body.count(store) != 1 or rows.locations[first] != 1536:
+            raise SystemExit("expected an unaligned stack store 16 bytes below DATA")
+        module.write_bytes(body.replace(store, bytes.fromhex("37 00 10")))
+        check_modes(module, 42, trap=False)
+        claim = static_claim(module, table, rows, 512, 42, budget=167)
+        (theory / "Lib.antt").write_text(claim.split("reused : replay_with")[0])
+        reference.expect_failure(theory, "protected")
+        print("AnTT rejected a false block size and a stack store redirected into a static.")
+
+
 def check_static_buffer(theory):
     with tempfile.TemporaryDirectory() as work:
         source = ROOT / "tests/wasm/replay_static_buffer.rt"
@@ -1016,6 +1047,7 @@ def check_static_addresses(theory):
 
 
 def check_initializers(theory):
+    check_static_stack(theory)
     check_static_buffer(theory)
     check_static_addresses(theory)
     with tempfile.TemporaryDirectory() as work:
