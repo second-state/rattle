@@ -28,17 +28,17 @@ def main():
         module = Path(work) / "candidate.wasm"
         table, statics = machine.compile_tables(source, module, stack)
         theory = reference.prepare(Path(project))
-        if statics:
-            if args.expect is None or args.summarize:
-                parser.error("projected statics require --expect without --summarize")
-            machine.verify_statics(theory, module, table, statics, stack, args.expect,
-                                   budget=args.fuel, source=source)
+        expected = "overflow" if args.overflow else args.expect
+        if args.summarize:
+            machine.verify_summaries(theory, module, table, stack, expected, args.fuel,
+                                     source=source, statics=statics)
+        elif statics:
+            machine.verify_statics(theory, module, table, statics, stack, expected,
+                                   cycle=args.cycle, budget=args.fuel, source=source)
         elif args.cycle:
             machine.verify_cycle(theory, module, table, stack, *args.cycle, source=source)
         else:
-            expected = "overflow" if args.overflow else args.expect
-            verify = machine.verify_summaries if args.summarize else machine.verify_replay
-            verify(theory, module, table, stack, expected, budget=args.fuel, source=source)
+            machine.verify_replay(theory, module, table, stack, expected, budget=args.fuel, source=source)
 
 
 if __name__ == "__main__":

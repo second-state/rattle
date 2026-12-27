@@ -139,6 +139,8 @@ def main():
                   "floor code 0 (active st f back)", "inferred", diagnostic="NoProofFound")
     reject_change("machine", "Trap", "run code 7 (active st f back)",
                   "run code 6 (active st f back)", "forced")
+    reject_change("machine", "Serial", "pop (_, a, cons t more) = ((_, a, more), t)",
+                  "pop (_, a, cons t more) = (begin a, t)", "pop")
     reject_change("machine", "Descend", "before = λ _. 21", "before = λ _. 20", "rule")
     reject_change("machine", "Descend", "until spec n ticks k ≡ 21 * k + ticks",
                   "until spec n ticks k ≡ 21 * k + 7", "prefix_cost", diagnostic="TacticRefused")

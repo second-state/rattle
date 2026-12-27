@@ -7,8 +7,8 @@ from RattleDenotation.Operations use Invocation, for_frame, reserve
 from RattleDenotation.Program use Program, enter
 from RattleIntegers.Integer use eqb_ℤ, pos, ◌-ℤ◌
 from RattleLanguage.Syntax use
-    Function, Statement, Ty, assign, binary, constant, copy, eq, function, non_null, operand,
-    raw_pointer, return, skip, stack_overflow, strict, sub, u32, u8, usize, ◌⨾◌
+    Function, Statement, Static, Ty, assign, binary, constant, copy, eq, function, non_null,
+    operand, raw_pointer, return, skip, stack_overflow, strict, sub, u32, u8, usize, ◌⨾◌
 from RattleLanguage.Types use scalar
 from RattleLanguage.Value use fits, from_bits, int
 from RattleMachine.Machine use aborted, exhausts, halted, is_asleep, moves, running
@@ -31,6 +31,7 @@ from RattleWasm.Recursion use
 from RattleWasm.Scalar use value
 from RattleWasm.Simulation use Move, compose, schedule
 from RattleWasm.SlotMir use Top, exact, small, typed
+use RattleWasm.Statics
 use RattleWasm.Trap
 from RattleWasm.Unary use store
 from native.Bool use eqb, leb, ltb
@@ -134,9 +135,10 @@ mod _ (id index result : ℕ) where
     labels = [ record { target = suffix; saved = [] } ];
   }
 
-  mod _ (entries : Table) (main stack : ℕ) (found : lookup entries id ≡ some (body id result)) where
+  mod _ (entries : Table) (main stack : ℕ) (items : List Static)
+      (found : lookup entries id ≡ some (body id result)) where
     abbrev p : Program
-    p = (source entries main stack).program
+    p = (Statics.src entries main stack items).program
 
     enters :
         (n : ℕ) → enter p (invoke id n) ≡ node (op (inl (reserve for_frame)) λ _. computation n)
@@ -267,15 +269,16 @@ pub record Bounds (p : Program) (image : Image) (id index result : ℕ) : Type 0
                 (start s (n + k) top bottom globals memory f back)
                 (21 * k + 1))
 
-pub prove : (entries : Table) (main stack : ℕ) (image : Image) (id index result : ℕ)
+pub prove_with :
+    (items : List Static) (entries : Table) (main stack : ℕ) (image : Image) (id index result : ℕ)
     → lookup entries id ≡ some (body id result)
     → get_elem? image index ≡ some (defined 1 4 true (code index result))
     → result < 256
-    → Bounds (source entries main stack).program image id index result
-prove entries main stack image id index result found compiled bound =
+    → Bounds (Statics.src entries main stack items).program image id index result
+prove_with items entries main stack image id index result found compiled bound =
     let s = site id index result in
-    let prog = (source entries main stack).program in
-    let proof = rule id index result entries main stack found image compiled bound in
+    let prog = (Statics.src entries main stack items).program in
+    let proof = rule id index result entries main stack items found image compiled bound in
     record {
       returns = λ n valid w awake k ks top bottom room fits_top globals memory f back.
           let pair =
@@ -283,7 +286,7 @@ prove entries main stack image id index result found compiled bound =
               (omega (size id index result n)) fits_top globals memory f back in
           (pair.0, rw (cost id index result n) at pair.1);
       overflow = λ n k valid w awake caller ks top bottom room lacks fits_top globals memory f back.
-          let leaf = short id index result entries main stack found image compiled n in
+          let leaf = short id index result entries main stack items found image compiled n in
           let total = occupied id index result n k in
           let pair =
             refused prog image s proof n 8 leaf k valid w awake caller ks top bottom (omega total)
@@ -291,3 +294,10 @@ prove entries main stack image id index result found compiled bound =
           (pair.0, rw (prefix_cost id index result n 8 k, total) at pair.1,
             rw (prefix_cost id index result n 1 k) at pair.2);
     }
+
+pub prove : (entries : Table) (main stack : ℕ) (image : Image) (id index result : ℕ)
+    → lookup entries id ≡ some (body id result)
+    → get_elem? image index ≡ some (defined 1 4 true (code index result))
+    → result < 256
+    → Bounds (source entries main stack).program image id index result
+prove = prove_with []

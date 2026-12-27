@@ -11,7 +11,7 @@ from RattleMachine.Fairness use Run, in_calls, is_runnable, missed_writes, mover
 from RattleMachine.Machine use State, Step, StepBy, is_asleep, running, schedules
 from RattleMachine.Thread use Thread
 from RattleMachine.World use World
-from RattleWasm.Simulation use Move, schedule
+from RattleWasm.Simulation use Move, compose, schedule
 from RattleWasm.Termination use terminal_status
 from std.Bool use false, false≢true, true
 from std.List use [], ◌∷◌
@@ -79,3 +79,36 @@ mod _ (src : Source) (A : Type 0) (first : A) (state : A → State) (next : A �
     never_stops = λ n. (n, omega);
     explains = explains;
   } ∣₁
+
+-- A synchronization point can consume several silent turns. Keep the
+-- individual actions, including their evidence about missed writes.
+pub data Batch (p : Program) : State → State → Type 0 where
+  one : {a b : State} → Turn p a b → Batch p a b
+  cons : {a b c : State} → Turn p a b → Batch p b c → Batch p a c
+
+mod _ {p : Program} where
+  pub append : {a b c : State} → Batch p a b → Batch p b c → Batch p a c
+  append (one first) rest = cons first rest
+  append (cons first tail) rest = cons first (append tail rest)
+
+  pub moves : {a b : State} → Batch p a b → Move p a b
+  moves (one t) = move t
+  moves (cons t more) = compose (move t) (moves more)
+
+-- Flatten an infinite succession of nonempty batches into an actual
+-- MIR run. Each transition of the cursor spends exactly one Turn.
+mod _ (src : Source) (A : Type 0) (first : A) (state : A → State) (next : A → A)
+    (starts : StartsIn src (state first))
+    (progress : (a : A) → Batch src.program (state a) (state (next a))) where
+  abbrev Cursor : Type 0
+  Cursor = (m : State) × (target : A) × Batch src.program m (state target)
+
+  abbrev begin : A → Cursor
+  begin a = (state a, next a, progress a)
+
+  pop : (at : Cursor) → (after : Cursor) × Turn src.program at.0 after.0
+  pop (_, a, one t) = (begin a, t)
+  pop (_, a, cons t more) = ((_, a, more), t)
+
+  pub fair_batches : Allows src (λ _ _. false) (terminal_status live [])
+  fair_batches = fair src Cursor (begin first) (λ c. c.0) (λ c. (pop c).0) starts λ c. (pop c).1

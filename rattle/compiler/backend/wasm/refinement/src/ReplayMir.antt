@@ -19,8 +19,7 @@ from RattleMemory.Proofs.Memory use Disjoint, IfDone, if_done-bind, stays_disjoi
 from RattleMemory.Result use Result, done
 from RattleTrees.Node use choose, fin, op, ret
 from RattleTrees.Tree use root
-from RattleWasm.Serial use Turn, move, turn
-from RattleWasm.Simulation use Move, compose
+from RattleWasm.Serial use Batch, Turn, append, one, turn
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr
@@ -126,22 +125,19 @@ advances p base (running [ t ] w) = check (blocked w) refl
     check false good = sound p base w t (grind_qf only good) (grind_qf only good)
 advances _ _ _ = tt
 
--- A replay step can use either one fair serial turn, or a proved
--- sequence of scheduling steps. Only the former is used for cycles.
-pub record Policy (p : Program) : Type 1 where
-  pub relation : State → State → Type 0
+-- Every policy must produce a nonempty sequence of real turns. Keeping
+-- all fairness evidence lets us use the same policy for infinite runs.
+pub record Policy (p : Program) : Type 0 where
   pub take : ℕ → State → Option State
   pub sound : (base : ℕ) (m after : State)
       → take base m ≡ some after
-      → relation m after × (Separated m → Separated after)
-  pub scheduled : {m after : State} → relation m after → Move p m after
+      → Batch p m after × (Separated m → Separated after)
 
 abbrev pub serial : (p : Program) → Policy p
 serial p = record {
-  relation = Turn p;
   take = advance p;
-  sound = λ base m after ok. subst (Advances p m) ok (advances p base m);
-  scheduled = move;
+  sound = λ base m after ok.
+      let tick = subst (Advances p m) ok (advances p base m) in (one tick.0, tick.1);
 }
 
 -- A static address can disappear into a Wasm memory offset. Spend the
@@ -158,7 +154,7 @@ mod _ (p : Program) where
   resolve (suc n) m = cond (lookup m) (bind (advance p 0 m) (resolve n)) (some m)
 
   abbrev Preserved : State → State → Type 0
-  Preserved m end = Move p m end × (Separated m → Separated end)
+  Preserved m end = Batch p m end × (Separated m → Separated end)
 
   extend : (first m end : State) (base : ℕ)
       → Preserved first m
@@ -166,7 +162,7 @@ mod _ (p : Program) where
       → Preserved first end
   extend first m end base prior ok =
       let tick = (serial p).sound base m end ok in
-      (compose prior.0 (move tick.0), λ apart. tick.1 (prior.1 apart))
+      (append prior.0 tick.0, λ apart. tick.1 (prior.1 apart))
 
   pub resolves : (n : ℕ) (first m end : State)
       → Preserved first m
@@ -186,11 +182,8 @@ mod _ (p : Program) where
 
   abbrev pub lookups : ℕ → Policy p
   lookups n = record {
-    relation = Move p;
     take = λ base m. bind (advance p base m) (resolve n);
     sound = λ base m end ok.
         let first = bind_found (advance p base m) (resolve n) ok in
-        let tick = (serial p).sound base m first.0 first.1 in
-        resolves n m first.0 end (move tick.0, tick.1) first.2;
-    scheduled = λ steps. steps;
+        let tick = (serial p).sound base m first.0 first.1 in resolves n m first.0 end tick first.2;
   }

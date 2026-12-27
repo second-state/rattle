@@ -26,7 +26,7 @@ from RattleWasm.Module use Segments
 from RattleWasm.Packed use Table, decode_static
 from RattleWasm.Placement use infer
 from RattleWasm.Replay use prove_from, replay_with
-from RattleWasm.ReplayMir use lookups
+from RattleWasm.ReplayMir use Policy, lookups
 from RattleWasm.Simulation use last
 from RattleWasm.Status use expected
 from RattleWasm.Unary use store
@@ -66,6 +66,9 @@ mod _ (entries : Table) (main stack : ℕ) (items : List Static) where
   abbrev pub src : Source
   src = attach items (source entries main stack)
 
+  abbrev pub policy : Policy src.program
+  policy = lookups src.program 32
+
   abbrev places : Placement x86_64
   places = record {
     of_static = addresses src.program (1024 + stack) items;
@@ -91,10 +94,9 @@ mod _ (entries : Table) (main stack : ℕ) (items : List Static) where
       → initial ≡ done blocks
       → separate blocks ≡ true
       → let s = entry code root stack pages segments in
-        replay_with (lookups src.program 32) entries code ticks false infer first s ≡ some (last n)
+        replay_with policy entries code ticks false infer first s ≡ some (last n)
         → outcome (run code ticks s) ≡ some (expected (1024 + stack) n)
         → (exec : ExecutionFrom src stack code s ticks) × (exec.code ≡ n)
   prove code root pages segments n ticks bound loaded apart =
-      prove_from src (lookups src.program 32) entries stack code
-        (entry code root stack pages segments) first n ticks infer bound (starts loaded)
-        (disjoint blocks apart)
+      prove_from src policy entries stack code (entry code root stack pages segments) first n ticks
+        infer bound (starts loaded) (disjoint blocks apart)

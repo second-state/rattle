@@ -370,11 +370,19 @@ def check_claim(theory, module, stack, claim, modules, extra, source):
     check_ordinary(module, stack, source)
 
 
-def verify_statics(theory, module, table, statics, stack, expected, *, budget=512, source=None):
-    claim = static_claim(module, table, statics, stack, expected, budget=budget)
-    check_claim(theory, module, stack, claim, STATIC_MODULES, STATIC_CHECKS, source)
-    check_modes(module, expected, trap=False)
-    print(f"AnTT and WasmEdge agree for {len(statics)} statics, stack {stack}, exit {expected}.")
+def verify_statics(theory, module, table, statics, stack, expected, *, cycle=None, budget=512, source=None):
+    claim = static_claim(module, table, statics, stack, expected, cycle=cycle, budget=budget)
+    if cycle:
+        check_claim(theory, module, stack, claim, STATIC_MODULES | {"RattleWasm.Cycle"}, STATIC_CHECKS, source)
+        check_silence(module, source, *cycle)
+        return
+    overflow = expected == "overflow"
+    modules = STATIC_MODULES | ({"RattleWasm.Trap"} if overflow else set())
+    required = STATIC_CHECKS | {"before_trap" if overflow else "before_exit"}
+    check_claim(theory, module, stack, claim, modules, required, source)
+    check_modes(module, 134 if overflow else expected, trap=overflow)
+    status = "stack overflow" if overflow else f"exit {expected}"
+    print(f"AnTT and WasmEdge agree for {len(statics)} static item(s), stack {stack}, {status}.")
 
 
 def verify_replay(theory, module, table, stack, expected, *, budget=512, exact=None,
@@ -455,6 +463,10 @@ def reject_replay(theory, claim, change, lemma="checked"):
 def verify_cycle(theory, module, table, stack, prefix, period, *, source=None):
     claim = cycle_claim(module, table, stack, prefix, period)
     check_claim(theory, module, stack, claim, {"RattleWasm.Cycle"}, set(), source)
+    check_silence(module, source, prefix, period)
+
+
+def check_silence(module, source, prefix, period):
     print(f"AnTT proved silent divergence for {(source or module).stem} with prefix {prefix}, period {period}.")
     # Independent engine smoke test. Only the proof above establishes divergence.
     for mode, command in mode_commands(module):
@@ -644,11 +656,14 @@ def check_overflows(theory):
         print("AnTT rejected an earlier successful guard despite the eventual stack trap.")
 
 
-def verify_summaries(theory, module, table, stack, expected, budget, *, source=None, exact=None):
-    claim, helpers = summary_claim(module, table, stack, expected, budget=budget)
+def verify_summaries(theory, module, table, stack, expected, budget, *, source=None, exact=None, statics=None):
+    claim, helpers = summary_claim(module, table, stack, expected, budget=budget, statics=statics)
     overflow = expected == "overflow"
     modules = SUMMARY_MODULES | ({"RattleWasm.SummaryGuard", "RattleWasm.Trap"} if overflow else set())
     required = {"summarized"}
+    if statics:
+        modules.update(STATIC_MODULES)
+        required.update(STATIC_CHECKS)
     if exact:
         total, replayed = exact
         claim += f"""
@@ -745,6 +760,32 @@ def check_recursion(theory):
 def check_statics(theory):
     with tempfile.TemporaryDirectory() as work:
         folder = Path(work)
+        source = ROOT / "tests/wasm/replay_static_tree.rt"
+        tree = folder / "tree.wasm"
+        for stack, expected in [(64, 42), (32, "overflow")]:
+            table, statics = compile_tables(source, tree, stack)
+            verify_statics(theory, tree, table, statics, stack, expected, source=source)
+        claim = static_claim(tree, table, statics, 32, "overflow")
+        (theory / "Lib.antt").write_text(claim.replace("ticks = duration - 7", "ticks = 1"))
+        reference.expect_failure(theory, "checked", "certificate", "sample", diagnostic="NoProofFound")
+        print("AnTT rejected a successful guard before a later refusal with statics.")
+
+        # A static load supplies the actual depth at the summarized call.
+        deep = folder / "loaded.rt"
+        deep.write_text(source.read_text().replace("DEPTH: u32 = 2", "DEPTH: u32 = 4096"))
+        for stack, expected, cost, replayed in [(65568, 42, 118851, 41), (65552, "overflow", 86039, 15)]:
+            table, statics = compile_tables(deep, tree, stack)
+            verify_summaries(theory, tree, table, stack, expected, cost, statics=statics,
+                             source=deep, exact=(cost, replayed))
+
+        source = ROOT / "tests/wasm/replay_static_loop.rt"
+        loop = folder / "loop.wasm"
+        table, statics = compile_tables(source, loop, 32)
+        verify_statics(theory, loop, table, statics, 32, None, cycle=(9, 2), source=source)
+        (theory / "Lib.antt").write_text(static_claim(loop, table, statics, 32, None, cycle=(9, 1)))
+        reference.expect_failure(theory, "observed", "certificate", "sample")
+        print("AnTT rejected a one-step period for the loop with repeated static lookups.")
+
         source = folder / "replay_static.rt"
         source.write_text((ROOT / "tests/wasm/replay_static.rt").read_text())
         module = folder / "mixed.wasm"

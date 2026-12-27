@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0
+
+static VALUE: u8 = 42;
+
+fn main() -> u8 {
+    if VALUE == 42 {
+        loop {
+            // MIR looks up the static on every trip. Wasm needs no load.
+            let _ = &VALUE;
+        }
+    }
+    VALUE
+}

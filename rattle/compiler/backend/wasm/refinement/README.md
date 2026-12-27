@@ -256,6 +256,9 @@ Replay covers a concrete run of each closed command. The general theorem is cond
 ./wasm.sh verify-mir tests/wasm/replay_static.rt build/static.wasm --stack-size 64512 --expect 42
 ./wasm.sh recheck-mir tests/wasm/replay_static.rt build/static.wasm --stack-size 64512 --expect 42
 python3 -B tests/wasm/replay.py tests/wasm/replay_static.rt --expect 42
+python3 -B tests/wasm/replay.py tests/wasm/replay_static_tree.rt --stack-size 64 --expect 42 --summarize --fuel 125
+python3 -B tests/wasm/replay.py tests/wasm/replay_static_tree.rt --stack-size 32 --overflow --summarize --fuel 44
+python3 -B tests/wasm/replay.py tests/wasm/replay_static_loop.rt --cycle 9 2
 ```
 
 [The example](../../../../tests/wasm/replay_static.rt) reads a four-byte word, two elements of the same array and a zero-initialized byte. With a 64,512-byte stack the first static starts at address 65,536, so the file must provide a second page. The execution report records three projected statics.
@@ -264,7 +267,9 @@ python3 -B tests/wasm/replay.py tests/wasm/replay_static.rt --expect 42
 - [Statics.antt](src/Statics.antt) proposes aligned addresses above the stack using the MIR type layouts. MIR's `initial_memory` checks the placement and builds the initial blocks, including access permissions. [Data.antt](src/Data.antt) applies the actual active segments to zero-filled memory in file order. The proof checks segment bounds, stack separation, block disjointness and every initialized byte before execution. Zero-filled objects may have no segment.
 - [ReplayMir.antt](src/ReplayMir.antt) allows a finite sequence of real MIR turns at a synchronization point. A Wasm load can encode the static address as an offset. Up to 32 consecutive type-table reservations and static lookups can therefore follow a turn without spending another Wasm instruction. Loads, stores, calls and frame reservations retain their own checks. The final theorem relates the entire file to the compiler's MIR semantics with the loaded statics attached.
 
-The tests cross initializers from two builds that differ only at an unread byte. They also shift a load between two elements with the same value. Both changes preserve the exit byte and fail different proof obligations. The current driver accepts statics with `--expect` and ordinary replay. Pointer initializers, general relocation and dynamic linking remain open.
+The [recursive example](../../../../tests/wasm/replay_static_tree.rt) reads its depth from a static. At depth 2 the command returns 42 in 125 Wasm steps on a 64-byte stack. With 32 bytes it traps on step 44. Both outcomes use the same initialized states for direct replay and for [proved calls](#composing-replay-with-call-proofs). The [loop example](../../../../tests/wasm/replay_static_loop.rt) reads its condition once and then takes a static address on every iteration. The lookup is present in MIR even though only loop control remains in the Wasm body.
+
+The tests cross initializers from two builds that differ only at an unread byte. They also shift a load between two elements with the same value. Both changes preserve the exit byte and fail different proof obligations. Pointer initializers, general relocation and dynamic linking remain open.
 
 ### Proving bounds for recursive calls
 
@@ -339,7 +344,7 @@ Changing the global read by the guard can preserve both trap and step count. The
 
 ### Proving silent divergence
 
-[Serial.antt](src/Serial.antt) constructs a fair infinite MIR run from a relation that supplies a real turn at every point. The only thread is awake and scheduled, its world has an empty trace and the step passes over no write. The clock advances at each turn. [Divergence.antt](src/Divergence.antt) requires the memory relation and one or more Wasm steps for each turn. Any invariant closed under this rule gives a simulation, a proof that Wasm is active at every fuel and an `Allows` witness for the continuously running behavior.
+[Serial.antt](src/Serial.antt) constructs a fair infinite MIR run from a relation that supplies a nonempty finite sequence of turns at every point. The only thread is awake and scheduled, its world has an empty trace and each step passes over no write. `fair_batches` expands every sequence into individual MIR steps in order. The clock advances at each turn. [Divergence.antt](src/Divergence.antt) requires the memory relation and one or more Wasm steps per sequence. Any invariant closed under this rule gives a simulation, a proof that Wasm is active at every fuel and an `Allows` witness for the continuously running behavior.
 
 [Cycle.antt](src/Cycle.antt) constructs such an invariant from a finite prefix and a positive period. The driver accepts `--cycle PREFIX PERIOD` in Wasm steps with their sum bounded by `--fuel`. Replay checks the prefix from launch, then replays a full period from the resulting pair. Both complete states must return to the loop head, including locals, call stacks, memory and MIR access history. The first step of the period must schedule a MIR turn. The rule therefore excludes a halted or trapped fixed point. The driver can infer placements in the prefix and supplies no new allocations in the period. Loops with a growing access history need a different invariant.
 
@@ -349,6 +354,7 @@ Changing the global read by the guard can preserve both trap and step count. The
 | Alternating branches assigning a local | 4 | 20 |
 | Repeated call to a wrapping multiplication helper | 30 | 12 |
 | [Loop with a live stack byte](../../../../tests/wasm/replay_loop.rt) | 26 | 2 |
+| [Loop with repeated static lookups](../../../../tests/wasm/replay_static_loop.rt) | 9 | 2 |
 
 The certificate checks the full file and the compiler's packed MIR semantics. Negative tests shorten the period, pair a looping file with terminating MIR and treat a stack trap as a fixed point. WasmEdge validation and one second of silent execution per mode provide independent smoke tests. Only the AnTT proof establishes divergence.
 

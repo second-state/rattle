@@ -248,7 +248,7 @@ sample = (Reference.verify (Reference.returns certificate),
 
 STATIC_MODULES = {"RattleWasm.Data", "RattleWasm.Statics", "RattleWasmReference.Loaded",
                   "Rattle-mir-specs.Formats.PackedPackedDeclaration", "Rattle-mir-specs.Constants"}
-STATIC_CHECKS = {"packed", "declared", "initialized", "apart", "fits", "agrees", "before_exit"}
+STATIC_CHECKS = {"packed", "declared", "initialized", "apart", "fits", "agrees"}
 
 
 def wat_bytes(text):
@@ -271,8 +271,8 @@ def wat_bytes(text):
     return bytes(result)
 
 
-def static_claim(module, table, statics, stack, expected, *, budget=512, binary=None):
-    entry, main, _, wat, header = image_input(module, table, binary=binary)
+def static_input(module, table, statics, stack, *, binary=None):
+    entry, main, bodies, wat, header = image_input(module, table, binary=binary)
     memory = re.findall(r"^  \(memory \(;0;\) (\d+)\)", wat, re.MULTILINE)
     if len(memory) != 1:
         raise ValueError("expected one memory32")
@@ -284,16 +284,15 @@ def static_claim(module, table, statics, stack, expected, *, budget=512, binary=
     rows = [f"({key}, {reference.literal(data)})" for key, data in statics.items()]
     args = f"entries {main} {stack} items"
     loaded = f"bytes entries rows {main} {stack} items program {entry} {pages} segments labels"
-    return """use Rattle.mir.specs.Constants
+    common = """use Rattle.mir.specs.Constants
 from RattleLanguage.Syntax use Static
 from RattleMemory.Result use done
-from RattleWasm.Command use ExecutionFrom
 use RattleWasm.Data
 from RattleWasm.File use with_data
 from RattleWasm.Memory use empty
 from RattleWasm.Module use Segments
 from RattleWasm.Replay use replay_with, sync
-from RattleWasm.ReplayMir use lookups
+use RattleWasm.Observation
 use RattleWasm.Statics
 use RattleWasmReference.Loaded
 """ + header + f"""
@@ -333,6 +332,26 @@ agrees = refl
 abbrev launch : State
 launch = Statics.entry program {entry} {stack} {pages} segments
 
+"""
+    return entry, main, bodies, common, pages, loaded
+
+
+def static_sample(loaded, result):
+    return f"""
+sample : Loaded.Verified {loaded}
+sample = Loaded.verify {loaded} encoded aligned packed declared initialized apart fits agrees
+    (Observation.{result} certificate)
+"""
+
+
+def static_claim(module, table, statics, stack, expected, *, cycle=None, budget=512, binary=None):
+    if cycle and (cycle[0] < 0 or cycle[1] < 1 or sum(cycle) > budget):
+        raise ValueError("invalid static cycle bounds")
+    if cycle:
+        budget = cycle[0]
+    entry, main, _, header, pages, loaded = static_input(module, table, statics, stack, binary=binary)
+    args = f"entries {main} {stack} items"
+    common = header + f"""
 abbrev duration : ℕ
 duration = elapsed program {budget} launch
 
@@ -342,8 +361,58 @@ bounded = within program {budget} launch
 stable : run program duration launch ≡ run program {budget} launch
 stable = same_end program {budget} launch
 
-checked : replay_with (lookups (Statics.src {args}).program 32) entries program duration false infer
-    (Statics.first {args}) launch ≡ some (last {expected})
+"""
+    proof = f"""(Statics.src {args}) (Statics.policy {args}) entries program (Statics.first {args}) launch"""
+    start = f"""(Statics.starts {args} initialized) (Data.disjoint (Statics.blocks {args}) apart)"""
+    replay = f"replay_with (Statics.policy {args}) entries program ticks false infer (Statics.first {args}) launch"
+    if cycle:
+        prefix, period = cycle
+        result = "diverges"
+        claim = """use RattleWasm.Cycle
+from RattleWasm.Divergence use Diverges
+""" + common + f"""
+abbrev ticks : ℕ
+ticks = {prefix}
+
+checked : Cycle.RepeatsWith (Statics.policy {args}) entries program {period - 1} infer
+    ({replay}) (run program ticks launch)
+unfolding RattleTrees.Tree.iterate
+checked = simp (pure-bind, root-bind, root-node, root-generate, Cycle.shadow, Cycle.shadow_across)
+
+observed : run program {period} (run program ticks launch) ≡ run program ticks launch
+observed = refl
+
+certificate : Diverges (Statics.src {args}) program launch
+certificate = Cycle.prove_from {proof} ticks {period - 1} infer infer {start} checked observed
+"""
+    elif expected == "overflow":
+        result = "overflow_from"
+        claim = """from RattleWasm.Execution use trap
+use RattleWasm.Trap
+""" + common + f"""
+abbrev ticks : ℕ
+ticks = duration - 7
+
+checked : Trap.refused ({replay}) (run program ticks launch) ≡ true
+unfolding RattleTrees.Tree.iterate
+checked = simp (pure-bind, root-bind, root-node, root-generate)
+
+before_trap : outcome (run program (duration - 1) launch) ≡ none
+before_trap = refl
+
+observed : outcome (run program duration launch) ≡ some trap
+observed = refl
+
+certificate : Trap.OverflowFrom (Statics.src {args}) (Statics.first {args}) program launch ticks
+certificate = Trap.prove_from {proof} ticks infer {start} checked
+"""
+    else:
+        result = "returns_from"
+        claim = "from RattleWasm.Command use ExecutionFrom\n" + common + f"""
+abbrev ticks : ℕ
+ticks = duration
+
+checked : {replay} ≡ some (last {expected})
 unfolding RattleTrees.Tree.iterate
 checked = simp (pure-bind, root-bind, root-node, root-generate)
 
@@ -356,18 +425,38 @@ observed = refl
 certificate : ExecutionFrom (Statics.src {args}) {stack} program launch duration
 certificate = (Statics.prove {args} program {entry} {pages} segments {expected} duration
     omega initialized apart checked observed).0
-
-sample : Loaded.Verified {loaded}
-sample = Loaded.verify {loaded} duration encoded aligned packed declared fits agrees certificate
 """
+    return claim + static_sample(loaded, result)
 
 
 SUMMARY_MODULES = {"RattleWasm.Summary", "RattleWasm.SummaryCall", "RattleWasm.Descend",
                    "RattleWasm.Recursion"}
 
 
-def summary_claim(module, table, stack, expected, *, budget=512, binary=None):
-    entry, main, bodies, header = command_input(module, table, stack, binary=binary)
+def summary_claim(module, table, stack, expected, *, budget=512, binary=None, statics=None):
+    overflow = expected == "overflow"
+    if statics:
+        entry, main, bodies, header, _, loaded = static_input(module, table, statics, stack, binary=binary)
+        args = f"entries {main} {stack} items"
+        src = f"(Statics.src {args})"
+        first = f"(Statics.first {args})"
+        policy = f"(Statics.policy {args})"
+        began = f"(Statics.starts {args} initialized) (Data.disjoint (Statics.blocks {args}) apart)"
+        check = f"Summary.check_with {policy} entries plan false {first} launch"
+        bounds = "Descend.prove_with items"
+        result = "certificate"
+        sample = static_sample(loaded, "overflow_from" if overflow else "returns_from")
+    else:
+        entry, main, bodies, header = command_input(module, table, stack, binary=binary)
+        src = f"(source entries {main} {stack})"
+        check = f"Summary.check entries plan false (Entry.initial {main}) launch"
+        bounds = "Descend.prove"
+        result = "certificate.refines"
+        outcome = "overflows" if overflow else "returns"
+        sample = f"""
+sample : Verified bytes entries {main} {stack} program {entry} labels
+sample = Reference.verify (Reference.{outcome} certificate)
+"""
     # Propose the constant in the base case of a self-call. Descend.prove
     # checks the entire helper on both sides, including the recursive edge.
     helpers = []
@@ -383,7 +472,7 @@ def summary_claim(module, table, stack, expected, *, budget=512, binary=None):
         value = constants[0]
         helpers.append({"index": index, "result": value})
         args = f"{ident} {index} {value}"
-        proof = f"Descend.prove entries {main} {stack} program {args} refl refl omega"
+        proof = f"{bounds} entries {main} {stack} program {args} refl refl omega"
         picker = f"(Summary.prefer (SummaryCall.select {args} ({proof})) {picker})"
     if not helpers:
         raise ValueError("no candidate for a descending recursive call")
@@ -392,19 +481,40 @@ use RattleWasm.Summary
 use RattleWasm.SummaryCall
 from Prim.Native.Nat use ◌<◌
 """ + header
-    overflow = expected == "overflow"
     if overflow:
         header = """from Prim.Native.Nat use ◌+◌
 from RattleWasm.Execution use trap
+use RattleWasm.Trap
 use RattleWasm.SummaryGuard
 from RattleWasmReference use OverflowCertificate, certify_overflow
 """ + header
+        if statics:
+            certificate = f"""certificate : Trap.OverflowFrom {src} {first} program launch (SummaryGuard.at route)
+certificate = SummaryGuard.prove_from {src} {policy} entries program {first} launch route
+    {began} checked"""
+        else:
+            certificate = f"""certificate : OverflowCertificate bytes entries {main} {stack} program {entry} (SummaryGuard.at route) labels
+certificate = certify_overflow aligned encoded
+    (SummaryGuard.prove entries {main} {stack} program {entry} route checked)"""
+    elif statics:
+        header = "from RattleWasm.Command use ExecutionFrom\n" + header
+        prove = (f"Summary.prove_from {src} {policy} entries {stack} program {first} launch "
+                 f"{expected} plan omega {began} checked")
+        certificate = f"""certificate : ExecutionFrom {src} {stack} program launch duration
+certificate = ({prove}).0"""
+    else:
+        prove = f"Summary.prove entries {main} {stack} program {entry} {expected} plan omega checked"
+        certificate = f"""certificate : Certificate bytes entries {main} {stack} program {entry} duration labels
+certificate = certify aligned (record {{
+    emitted = encoded;
+    refines = ({prove}).0;
+}})"""
     duration = "SummaryGuard.at route + 7" if overflow else "Summary.ticks plan"
     claim = header + f"""
-abbrev route : Summary.Route {{p = (source entries {main} {stack}).program}} {{code = program}}
+abbrev route : Summary.Route {{p = {src}.program}} {{code = program}}
 route = Summary.route {picker} {budget} launch
 
-abbrev plan : Summary.Plan (source entries {main} {stack}).program program
+abbrev plan : Summary.Plan {src}.program program
 plan = route.0
 
 abbrev duration : ℕ
@@ -418,50 +528,40 @@ bounded = omega
 """
     if overflow:
         return claim + f"""
-checked : SummaryGuard.reached route.1 (Summary.check entries plan false (Entry.initial {main}) launch)
+checked : SummaryGuard.reached route.1 ({check})
     ≡ true
 unfolding RattleTrees.Tree.iterate
 checked = simp (pure-bind, root-bind, root-node, root-generate)
 
-certificate : OverflowCertificate bytes entries {main} {stack} program {entry} (SummaryGuard.at route) labels
-certificate = certify_overflow aligned encoded
-    (SummaryGuard.prove entries {main} {stack} program {entry} route checked)
+{certificate}
 
 observed : outcome (run program duration launch) ≡ some trap
-observed = SummaryGuard.observed (run program duration launch) certificate.refines.trapped_at
+observed = SummaryGuard.observed (run program duration launch) {result}.trapped_at
 
 stable : run program duration launch ≡ run program {budget} launch
-stable = SummaryGuard.stable program launch duration {budget} bounded certificate.refines.trapped_at
+stable = SummaryGuard.stable program launch duration {budget} bounded {result}.trapped_at
 
-sample : Verified bytes entries {main} {stack} program {entry} labels
-sample = Reference.verify (Reference.overflows certificate)
-""", helpers
+""" + sample, helpers
     claim += f"""
 
-checked : Summary.observe (Summary.check entries plan false (Entry.initial {main}) launch)
+checked : Summary.observe ({check})
     ≡ some (last {expected}, some (expected {1024 + stack} {expected}))
 unfolding RattleTrees.Tree.iterate
 checked = simp (pure-bind, root-bind, root-node, root-generate)
 
-certificate : Certificate bytes entries {main} {stack} program {entry} duration labels
-certificate = certify aligned (record {{
-    emitted = encoded;
-    refines = (Summary.prove entries {main} {stack} program {entry} {expected} plan omega checked).0;
-}})
+{certificate}
 
 observed : outcome (run program duration launch) ≡ some (expected {1024 + stack} {expected})
-observed = let proof = Summary.prove entries {main} {stack} program {entry} {expected} plan omega checked in
+observed = let proof = {prove} in
     subst (λ n. outcome (run program duration launch) ≡ some (expected {1024 + stack} n))
       proof.1 proof.0.observed
 
 stable : run program duration launch ≡ run program {budget} launch
-stable = Summary.stable program launch duration {budget} certificate.refines.code bounded
-    certificate.refines.reaches
+stable = Summary.stable program launch duration {budget} {result}.code bounded
+    {result}.reaches
 
-sample : Verified bytes entries {main} {stack} program {entry} labels
-sample = Reference.verify (Reference.returns certificate)
 """
-    return claim, helpers
+    return claim + sample, helpers
 
 
 def overflow_claim(module, table, stack, *, budget=512, guard_at=None, binary=None):
@@ -583,17 +683,29 @@ def certify(candidate, module, stack, options):
     }
     modules = set()
     required = set()
-    if statics and (args.expect is None or args.summarize):
-        raise ValueError("projected statics require --expect without --summarize")
+    expected = "overflow" if args.overflow else args.expect
+    if statics:
+        modules.update(STATIC_MODULES)
+        required.update(STATIC_CHECKS)
+        details["projected_statics"] = len(statics)
     if args.summarize:
-        expected = "overflow" if args.overflow else args.expect
-        claim, helpers = summary_claim(candidate, table, stack, expected, budget=args.fuel, binary=module)
+        claim, helpers = summary_claim(candidate, table, stack, expected, statics=statics,
+                                       budget=args.fuel, binary=module)
         modules.update(SUMMARY_MODULES)
         required.add("summarized")
         details["recursive_helpers"] = helpers
+    elif statics:
+        claim = static_claim(candidate, table, statics, stack, expected, cycle=args.cycle,
+                             budget=args.fuel, binary=module)
+    elif args.cycle:
+        claim = cycle_claim(candidate, table, stack, *args.cycle, binary=module)
+    elif args.overflow:
+        claim = overflow_claim(candidate, table, stack, budget=args.fuel, binary=module)
+    else:
+        claim = replay_claim(candidate, table, stack, expected, budget=args.fuel, binary=module)
+
     if args.cycle:
         prefix, period = args.cycle
-        claim = cycle_claim(candidate, table, stack, prefix, period, binary=module)
         modules.add("RattleWasm.Cycle")
         details.update(outcome="diverges", prefix=prefix, period=period)
         summary = "silent divergence"
@@ -601,19 +713,12 @@ def certify(candidate, module, stack, options):
         if args.summarize:
             modules.add("RattleWasm.SummaryGuard")
         else:
-            claim = overflow_claim(candidate, table, stack, budget=args.fuel, binary=module)
             required.add("before_trap")
         modules.add("RattleWasm.Trap")
         details.update(outcome="stack_overflow")
         summary = "stack overflow"
     else:
-        if statics:
-            claim = static_claim(candidate, table, statics, stack, args.expect, budget=args.fuel, binary=module)
-            modules.update(STATIC_MODULES)
-            required.update(STATIC_CHECKS)
-            details["projected_statics"] = len(statics)
-        elif not args.summarize:
-            claim = replay_claim(candidate, table, stack, args.expect, budget=args.fuel, binary=module)
+        if not args.summarize:
             required.add("before_exit")
         details.update(outcome="exited", exit_status=args.expect)
         summary = f"exit {args.expect}"

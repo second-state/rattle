@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
+
+static DEPTH: u32 = 2;
+
+fn descend(n: u32) -> u8 {
+    if n == 0 { 42 } else { descend(n - 1) }
+}
+
+fn main() -> u8 {
+    descend(DEPTH)
+}

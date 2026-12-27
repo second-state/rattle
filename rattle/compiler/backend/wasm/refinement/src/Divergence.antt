@@ -9,23 +9,19 @@ from RattleMachine.Machine use State
 from RattleWasm.Invariant use MemoryRelation, Relation
 from RattleWasm.Machine use
     Frame, Image, State as Wasm, Store, active, invalid, run, steady, step, stopped
-from RattleWasm.Serial use Turn, fair, move
+from RattleWasm.Serial use Batch, fair_batches, moves
 from RattleWasm.Simulation use Next, Simulation, follow
 from RattleWasm.Termination use terminal_status
 from std.Bool use false
 from std.List use List, []
 from std.Path use refl, subst
 
-pub data ProgressBy (rel : State → State → Type 0) (code : Image) (inv : Relation)
-    : State → Wasm → Type 0 where
+pub data Progress (p : Program) (code : Image) (inv : Relation) : State → Wasm → Type 0 where
   progress : {m after : State} {st : Store} {f : Frame} {back : List Frame}
       → MemoryRelation m (active st f back)
-      → rel m after
+      → Batch p m after
       → (d : ℕ) → inv after (run code d (step code (active st f back)))
-      → ProgressBy rel code inv m (active st f back)
-
-abbrev pub Progress : Program → Image → Relation → State → Wasm → Type 0
-Progress p = ProgressBy (Turn p)
+      → Progress p code inv m (active st f back)
 
 abbrev pub Active : Wasm → Type 0
 Active (active _ _ _) = Unit
@@ -51,7 +47,7 @@ mod _ {p : Program} {code : Image} {inv : Relation} where
   memory (progress image _ _ _) = image
 
   advance : {m : State} {s : Wasm} → Progress p code inv m s → Next p code inv m s
-  advance (progress _ tick d later) = (_, move tick, d, later)
+  advance (progress _ tick d later) = (_, moves tick, d, later)
 
   active_now : {m : State} {s : Wasm} → Progress p code inv m s → Active s
   active_now (progress _ _ _ _) = tt
@@ -59,7 +55,7 @@ mod _ {p : Program} {code : Image} {inv : Relation} where
   abbrev next : {m : State} {s : Wasm} → Progress p code inv m s → Point inv
   next (progress _ _ d later) = (_, _, later)
 
-  turn : {m : State} {s : Wasm} (go : Progress p code inv m s) → Turn p m (next go).0
+  turn : {m : State} {s : Wasm} (go : Progress p code inv m s) → Batch p m (next go).0
   turn (progress _ tick _ _) = tick
 
 mod _ (src : Source) (code : Image) (entry : Wasm) (initial : State) (starts : StartsIn src initial)
@@ -86,6 +82,6 @@ mod _ (src : Source) (code : Image) (entry : Wasm) (initial : State) (starts : S
     simulation = sim;
     forever = forever;
     explains =
-        fair src (Point inv) (initial, entry, first) (λ a. a.0) (λ a. next (productive a.0 a.1 a.2))
-          starts λ a. turn (productive a.0 a.1 a.2);
+        fair_batches src (Point inv) (initial, entry, first) (λ a. a.0)
+          (λ a. next (productive a.0 a.1 a.2)) starts λ a. turn (productive a.0 a.1 a.2);
   }

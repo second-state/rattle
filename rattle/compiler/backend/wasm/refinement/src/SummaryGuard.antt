@@ -3,14 +3,18 @@
 -- Compose replay and any number of returning segments with a final
 -- segment that proves arrival at a particular failing stack guard.
 from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from RattleBehavior.Behavior use Source, StartsIn
 from RattleDenotation.Program use Program
-from RattleWasm.Command use initial, source
+from RattleMachine.Machine use State as Mir
+from RattleWasm.Command use initial, source, starts
 use RattleWasm.Entry
 from RattleWasm.Execution use outcome, trap
 from RattleWasm.Machine use Image, State, run, run_after, step, stopped, trapped
 from RattleWasm.Packed use Table
-from RattleWasm.Summary use Barrier, Pair, Route, Target, after_stop, check, follow, ticks
-from RattleWasm.Trap use Overflow, Path, conclude, did_trap, guard, segment
+from RattleWasm.ReplayMir use Policy, Separated, serial
+from RattleWasm.Summary use
+    Barrier, Pair, Route, Target, after_stop, check, check_with, follow, ticks
+from RattleWasm.Trap use Overflow, OverflowFrom, Path, conclude_from, did_trap, guard, segment
 from std.Bool use Bool, false, false≢true, true
 from std.Option use Option, none, some
 from std.Path use ap, refl, ◌∙◌, ◌≡◌
@@ -27,35 +31,44 @@ mod _ {p : Program} {code : Image} where
   reached (some stop) (some (m, s)) = stop.test m s
   reached _ _ = false
 
+pub prove_from :
+    (src : Source) (policy : Policy src.program) (entries : Table) (code : Image) (first : Mir)
+    (entry : State) (route : Route {p = src.program} {code = code})
+    → StartsIn src first
+    → Separated first
+    → reached route.1 (check_with policy entries route.0 false first entry) ≡ true
+    → OverflowFrom src first code entry (at route)
+prove_from src policy entries code first entry route began apart ok =
+    go route.1 (check_with policy entries route.0 false first entry) refl ok
+  where
+    p : Program
+    p = src.program
+
+    go : (b : Option (Barrier p code)) (result : Option Pair)
+        → check_with policy entries route.0 false first entry ≡ result
+        → reached b result ≡ true
+        → OverflowFrom src first code entry (ticks route.0 + position b)
+    go (some stop) (some (m, s)) checked has =
+        let end = stop.sound m s has in
+        let target : Target p code = record { holds = Path p code; extend = segment } in
+        let prefix =
+          follow target policy entries route.0 false first entry (m, s) apart checked end.1 in
+        let time = ticks route.0 in
+        let same = run_after code time stop.ticks entry ∙ ap (run code stop.ticks) prefix.0 in
+        conclude_from src first code entry (time + stop.ticks) began prefix.1
+          (ap guard same ∙ end.0)
+    go _ _ _ bad = absurd (false≢true bad)
+
 pub prove :
     (entries : Table) (main stack : ℕ) (code : Image) (start : ℕ)
     (route : Route {p = (source entries main stack).program} {code = code})
     → let entry = initial code start stack in
       reached route.1 (check entries route.0 false (Entry.initial main) entry) ≡ true
       → Overflow (source entries main stack) main stack code start (at route)
-prove entries main stack code start route ok =
-    go route.1 (check entries route.0 false (Entry.initial main) entry) refl ok
-  where
-    p : Program
-    p = (source entries main stack).program
-
-    entry : State
-    entry = initial code start stack
-
-    go : (b : Option (Barrier p code)) (result : Option Pair)
-        → check entries route.0 false (Entry.initial main) entry ≡ result
-        → reached b result ≡ true
-        → Overflow (source entries main stack) main stack code start (ticks route.0 + position b)
-    go (some stop) (some (m, s)) checked has =
-        let end = stop.sound m s has in
-        let target : Target p code = record { holds = Path p code; extend = segment } in
-        let prefix =
-          follow target entries route.0 false (Entry.initial main) entry (m, s)
-            (λ _ _ _ has _. absurd (false≢true has)) checked end.1 in
-        let time = ticks route.0 in
-        let same = run_after code time stop.ticks entry ∙ ap (run code stop.ticks) prefix.0 in
-        conclude entries main stack code start (time + stop.ticks) prefix.1 (ap guard same ∙ end.0)
-    go _ _ _ bad = absurd (false≢true bad)
+prove entries main stack code start route =
+    let src = source entries main stack in
+    prove_from src (serial src.program) entries code (Entry.initial main) (initial code start stack)
+      route (starts entries main stack) λ _ _ _ has _. absurd (false≢true has)
 
 pub observed : (s : State) → did_trap s ≡ true → outcome s ≡ some trap
 observed (stopped _ trapped) _ = refl

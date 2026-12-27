@@ -3,7 +3,7 @@
 -- Replay from launch to a synchronization point and then back to the
 -- exact same pair. A period pays for at least one real turn on both sides.
 from Prim.Native.Nat use suc, ℕ
-from RattleBehavior.Behavior use Source
+from RattleBehavior.Behavior use Source, StartsIn
 from RattleDenotation.Expressions use Locals, update
 from RattleDenotation.Program use Program
 from RattleLanguage.Value use Value
@@ -16,9 +16,9 @@ from RattleWasm.Invariant use MemoryRelation
 from RattleWasm.Machine use Frame, Image, State as Wasm, Store, active, run, step
 from RattleWasm.Packed use Table
 from RattleWasm.Placement use Bases
-from RattleWasm.Replay use Continuation, first, prefix, replay
-from RattleWasm.ReplayMir use Separated
-from RattleWasm.Serial use Turn
+from RattleWasm.Replay use Continuation, first, prefix, replay, replay_with
+from RattleWasm.ReplayMir use Policy, Separated, serial
+from RattleWasm.Serial use Batch
 from std.Bool use false, false≢true
 from std.List use List
 from std.Option use Option, none, some
@@ -39,7 +39,7 @@ data Path (p : Program) (code : Image) (head : State) (target : Wasm) : State �
   again : Separated head → Path p code head target head target
   segment : {m after : State} {st : Store} {f : Frame} {back : List Frame}
       → MemoryRelation m (active st f back)
-      → Turn p m after
+      → Batch p m after
       → (d : ℕ) → Path p code head target after (run code d (step code (active st f back)))
       → Path p code head target m (active st f back)
 
@@ -59,43 +59,55 @@ mod _ {p : Program} {code : Image} (head : State) (target : Wasm) where
   productive _ _ _ (segment memory tick d tail) = progress memory tick d tail
 
 -- Neither a failed prefix nor a failed second replay witnesses a cycle.
+abbrev pub RepeatsWith :
+    {p : Program} → Policy p → Table → Image → ℕ → Bases → Option State → Wasm → Type 0
+RepeatsWith _ _ _ _ _ none _ = ⊥
+RepeatsWith policy entries code n bases (some m) s =
+    replay_with policy entries code (suc n) false bases m s ≡ some m
+
 abbrev pub Repeats : Program → Table → Image → ℕ → Bases → Option State → Wasm → Type 0
-Repeats _ _ _ _ _ none _ = ⊥
-Repeats p entries code n bases (some m) s = replay p entries code (suc n) false bases m s ≡ some m
+Repeats p = RepeatsWith (serial p)
 
-mod _ (entries : Table) (main stack : ℕ) (code : Image) (start ticks n : ℕ)
-    (bases more : Bases) where
-  abbrev src : Source
-  src = source entries main stack
-
-  abbrev launch : Wasm
-  launch = initial code start stack
-
+mod _ (src : Source) (policy : Policy src.program) (entries : Table) (code : Image)
+    (initial_mir : State) (launch : Wasm) (ticks n : ℕ) (bases more : Bases)
+    (began : StartsIn src initial_mir) (apart : Separated initial_mir) where
   abbrev top : Wasm
   top = run code ticks launch
 
   abbrev middle : Option State
-  middle = replay src.program entries code ticks false bases (Entry.initial main) launch
+  middle = replay_with policy entries code ticks false bases initial_mir launch
 
-  pub prove :
-      Repeats src.program entries code n more middle top
+  pub prove_from :
+      RepeatsWith policy entries code n more middle top
       → run code (suc n) top ≡ top
       → Diverges src code launch
-  prove checked loops = go middle refl checked
+  prove_from checked loops = go middle refl checked
     where
       go : (r : Option State)
           → middle ≡ r
-          → Repeats src.program entries code n more r top
+          → RepeatsWith policy entries code n more r top
           → Diverges src code launch
       go none _ bad = absurd bad
       go (some head) ok cycle =
           let inv = Path src.program code head top in
           let c = rule {p = src.program} {code = code} head top in
-          let apart : Separated (Entry.initial main) = λ _ _ _ has _. absurd (false≢true has) in
           let path =
-            prefix c entries ticks false bases (Entry.initial main) launch head apart ok again in
+            prefix c policy entries ticks false bases initial_mir launch head apart ok again in
           let turn =
-            first c entries n more head top head (separated head top path) cycle
+            first c policy entries n more head top head (separated head top path) cycle
               λ d. subst (inv head) (sym loops) (again d) in
-          Divergence.prove src code launch (Entry.initial main) (starts entries main stack) inv path
-            (productive head top turn)
+          Divergence.prove src code launch initial_mir began inv path (productive head top turn)
+
+pub prove :
+    (entries : Table) (main stack : ℕ) (code : Image) (start ticks n : ℕ) (bases more : Bases)
+    → let src = source entries main stack in
+      let launch = initial code start stack in
+      let top = run code ticks launch in
+      let middle = replay src.program entries code ticks false bases (Entry.initial main) launch in
+      Repeats src.program entries code n more middle top
+      → run code (suc n) top ≡ top
+      → Diverges src code launch
+prove entries main stack code start ticks n bases more =
+    let src = source entries main stack in
+    prove_from src (serial src.program) entries code (Entry.initial main) (initial code start stack)
+      ticks n bases more (starts entries main stack) λ _ _ _ has _. absurd (false≢true has)

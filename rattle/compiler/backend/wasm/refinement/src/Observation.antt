@@ -22,7 +22,7 @@ from RattleWasm.Machine use
     trapped
 from RattleWasm.Simulation use Exits, host, success
 from RattleWasm.Termination use terminal_status
-from RattleWasm.Trap use Overflow, did_trap, guard
+from RattleWasm.Trap use Overflow, OverflowFrom, did_trap, guard
 from native.Decide use ℕ_discrete
 from std.Bool use Bool, cond, false, false≢true, true, ◌||◌
 from std.List use List, []
@@ -254,16 +254,19 @@ trap : (s : Wasm) → did_trap s ≡ true → Ends s true overflowed
 trap (stopped _ trapped) _ = refused
 trap _ bad = absurd (false≢true bad)
 
+pub overflow_from : {src : Source} {first : State} {code : Image} {entry : Wasm} {ticks : ℕ}
+    → OverflowFrom src first code entry ticks
+    → Refines src code entry
+overflow_from {src} {code = code} {entry = entry} {ticks = ticks} it = sample (
+    finite src code entry false (ticks + 7) overflowed
+      (rw (marked code entry false ticks it.at_guard)
+        (trap (run code (ticks + 7) entry) it.trapped_at))
+      it.explains)
+
 pub overflow : {src : Source} {main stack : ℕ} {code : Image} {root ticks : ℕ}
     → Overflow src main stack code root ticks
     → Refines src code (initial code root stack)
-overflow {src} {main} {stack} {code} {root} {ticks} it =
-    let entry = initial code root stack in
-    sample (
-      finite src code entry false (ticks + 7) overflowed
-        (rw (marked code entry false ticks it.at_guard)
-          (trap (run code (ticks + 7) entry) it.trapped_at))
-        it.explains)
+overflow it = overflow_from it
 
 -- Even though the target can report the same process exit byte, the
 -- model distinguishes an unclassified trap from a host exit.

@@ -9,15 +9,15 @@ from Rattle.mir.specs.Items use static_of
 from Rattle.mir.types use item-Declaration as Declaration
 from RattleLanguage.Options use only_if, traverse
 from RattleLanguage.Syntax use Static
-from RattleWasm.Command use ExecutionFrom
-from RattleWasm.Data use load, valid
+from RattleMemory.Result use done
+from RattleWasm.Data use load, separate, valid
 from RattleWasm.File use with_data
 from RattleWasm.Memory use empty
 from RattleWasm.Module use Bytes, Image, Segments
-from RattleWasm.Observation use Refines, returns_from
+from RattleWasm.Observation use Refines
 from RattleWasm.Packed use Table
 from RattleWasm.Replay use sync
-from RattleWasm.Statics use attach, decoded, entry, first, src
+from RattleWasm.Statics use attach, blocks, decoded, entry, first, initial, src
 from RattleWasmReference use Aligned, same_source, source
 from native.Bool use eqb
 from std.Bool use true
@@ -41,6 +41,8 @@ mod _ (bytes : Bytes) (entries rows : Table) (main stack : ℕ) (items : List St
     pub aligned : Aligned entries
     pub packed : decoded rows ≡ some items
     pub declared : declarations rows ≡ some items
+    pub initialized : initial entries main stack items ≡ done (blocks entries main stack items)
+    pub apart : separate (blocks entries main stack items) ≡ true
     pub fits : valid (1024 + stack) pages segments ≡ true
     pub agrees : sync (first entries main stack items) (load (empty pages) segments) ≡ true
     pub behavior :
@@ -49,20 +51,20 @@ mod _ (bytes : Bytes) (entries rows : Table) (main stack : ℕ) (items : List St
           code
           (entry code root stack pages segments)
 
-  pub verify : (ticks : ℕ)
-      → with_data code root stack pages segments labels ≡ some bytes
+  pub verify :
+      with_data code root stack pages segments labels ≡ some bytes
       → Aligned entries
       → decoded rows ≡ some items
       → declarations rows ≡ some items
+      → initial entries main stack items ≡ done (blocks entries main stack items)
+      → separate (blocks entries main stack items) ≡ true
       → valid (1024 + stack) pages segments ≡ true
       → sync (first entries main stack items) (load (empty pages) segments) ≡ true
-      → ExecutionFrom
-          (src entries main stack items)
-          stack code
-          (entry code root stack pages segments)
-          ticks
+      → Refines (src entries main stack items) code (entry code root stack pages segments)
       → Verified
-  verify ticks emitted aligned packed declared fits agrees execution = record {
+  verify emitted aligned packed declared initialized apart fits agrees behavior = record {
+    initialized = initialized;
+    apart = apart;
     emitted = emitted;
     aligned = aligned;
     packed = packed;
@@ -71,5 +73,5 @@ mod _ (bytes : Bytes) (entries rows : Table) (main stack : ℕ) (items : List St
     agrees = agrees;
     behavior =
         subst (λ base. Refines (attach items base) code (entry code root stack pages segments))
-          (same_source entries main stack aligned) (returns_from execution);
+          (same_source entries main stack aligned) behavior;
   }

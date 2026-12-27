@@ -104,6 +104,16 @@ def exercise_replay(folder):
          {"stack": 48, "recursive_helpers": [{"index": 3, "result": 41}]}),
         ("tests/wasm/replay_static.rt", ["--stack-size", "64512"], "exited", ["--expect", "42"],
          {"exit_status": 42, "stack": 64512, "projected_statics": 3}),
+        ("tests/wasm/replay_static_tree.rt", ["--stack-size", "32"], "stack_overflow", ["--overflow"],
+         {"projected_statics": 1}),
+        ("tests/wasm/replay_static_tree.rt", ["--stack-size", "64"], "exited",
+         ["--expect", "42", "--summarize", "--fuel", "125"],
+         {"projected_statics": 1, "recursive_helpers": [{"index": 3, "result": 42}]}),
+        ("tests/wasm/replay_static_tree.rt", ["--stack-size", "32"], "stack_overflow",
+         ["--overflow", "--summarize", "--fuel", "44"],
+         {"projected_statics": 1, "recursive_helpers": [{"index": 3, "result": 42}]}),
+        ("tests/wasm/replay_static_loop.rt", ["--stack-size", "32"], "diverges", ["--cycle", "9", "2"],
+         {"projected_statics": 1, "prefix": 9, "period": 2}),
         ("tests/wasm/replay_copy.rt", [], "exited", ["--expect", "42"],
          {"exit_status": 42, "stack": 8388608, "fuel": 512}),
     ]:
@@ -123,7 +133,7 @@ def exercise_replay(folder):
                 or ("exit_status" in report) != (outcome == "exited")
                 or any(report[k] != v for k, v in fields.items())):
             raise SystemExit(f"bad execution proof report for {source}")
-        if "projected_statics" in fields:
+        if source == "tests/wasm/replay_static.rt":
             data = bytes.fromhex("78 56 34 12 01 02 00 28")
             if body.count(data) != 1:
                 raise SystemExit("missing static data segment")
@@ -131,7 +141,7 @@ def exercise_replay(folder):
             build("recheck-mir", source, module, *stack, *options, error="TypeMismatch: in `encoded`")
             module.write_bytes(body)
             build("verify-mir", source, module, *stack, *options, "--summarize",
-                  error="projected statics require --expect")
+                  error="no candidate")
 
     # Keep the larger copied-array module in place for failed rechecks and builds.
     module.write_bytes(body[:-1] + bytes([body[-1] ^ 1]))
