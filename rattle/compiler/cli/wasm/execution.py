@@ -582,7 +582,20 @@ checked = {compute} sync entries program {main} infer
             headers = [f"({key}, {declarations.locations[key]}, {declarations.sizes[key]}, "
                        f"{str(bool(data[-1])).lower()})" for key, data in statics]
             start = f"Protected.placed {main} contents {reference.literal(headers)}"
-        interval = f"{1024 + stack} {65536 * pages}"
+        # Select a contiguous run of large blocks. Small writable
+        # statics and thread locals may sit on either side of the run.
+        # The proof rechecks each block against the actual interval.
+        spans = []
+        for address, size in sorted((declarations.locations[key], declarations.sizes[key])
+                                    for key, _ in statics if key in declarations.sizes
+                                    and declarations.sizes[key] >= 512):
+            if spans and spans[-1][1] == address:
+                spans[-1] = (spans[-1][0], address + size)
+            else:
+                spans.append((address, address + size))
+        lo, hi = max(spans, key=lambda span: span[1] - span[0])
+        interval = f"{lo} {hi}"
+        retained = f"(Protected.remember {interval} {memory} {count} start saved)"
         guard = f"(Protected.guard {interval} {memory} {count})"
         audit = f"""protected : Protected.Checked {interval} program ticks launch
 protected = refl
@@ -592,6 +605,7 @@ protected = refl
     {policy} (last {expected}) ticks infer start launch refl protected"""
     else:
         audit = ""
+        retained = "saved"
         guard = f"(ReplayRange.cached {count})"
         proof = f"ReplayRange.reuse {policy} ticks false infer start launch (last {expected}) {count}"
     return f"""unfoldable contents : ℕ → RattleLanguage.Bytes.Bytes
@@ -608,7 +622,7 @@ saved = ReplayRange.remember {first} {memory} agrees
 unfolding contents
 reused = {proof}
     ({compute} {guard} entries program {main} infer
-        (Compute.initial_world start) ticks launch (last {expected}) _ saved refl refl)
+        (Compute.initial_world start) ticks launch (last {expected}) _ {retained} refl refl)
 
 {goal}
 unfolding contents

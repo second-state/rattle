@@ -170,15 +170,43 @@ mod _ (lo hi : ℕ) where
         && leb (b.addresses.start + b.addresses.size) hi
         && fits mem b.addresses.start b.addresses.size
 
-    -- The prefix must still have its original contents and locations.
-    -- Check the remaining blocks against the current Wasm memory.
+    -- Keep only whole blocks inside the protected interval. A small
+    -- writable static can sit before or after a large array regardless
+    -- of the order in which the MIR loader assigned their block IDs.
+    abbrev within : Memory → List Block → List Block
+    within _ [] = []
+    within mem (b ∷ bs) = let more = within mem bs in cond (covers mem b) (b ∷ more) more
+
+    abbrev outside : Memory → Block → Bool
+    outside mem b = covers mem b || present mem b
+
+    retain : (bs : List Block)
+        → all (present initial) bs ≡ true
+        → all (present initial) (within initial bs) ≡ true
+    retain [] _ = refl
+    retain (b ∷ bs) ok = keep (covers initial b) (retain bs (grind_qf only ok))
+      where
+        keep : (yes : Bool)
+            → all (present initial) (within initial bs) ≡ true
+            → all (present initial) (cond yes (b ∷ within initial bs) (within initial bs)) ≡ true
+        keep true rest = rw rest (grind_qf only ok)
+        keep false rest = rest
+
+    pub remember : (m : State)
+        → matches_prefix initial (ReplayRange.prefix count m) ≡ true
+        → matches_prefix initial (within initial (ReplayRange.prefix count m)) ≡ true
+    unfolding matches_prefix
+    remember m ok =
+        let kept = retain (ReplayRange.prefix count m) (grind_qf only ok) in
+        grind_qf only (ok, kept)
+
     abbrev pub guard : Guard
     guard (running _ w) mem =
         let bs = take count w.memory in
         leb mem.pages 65536
-        && all (covers mem) bs
+        && all (outside mem) bs
         && all (present mem) (drop count w.memory)
-        && matches_prefix initial bs
+        && matches_prefix initial (within mem bs)
     guard _ _ = false
 
     mod _ (mem : Memory) (kept : Keeps initial mem) where
@@ -195,13 +223,23 @@ mod _ (lo hi : ℕ) where
           grind_qf only (valid, holds)
 
       good_all : (bs : List Block)
-          → all (covers mem) bs ≡ true
-          → all (present initial) bs ≡ true
+          → all (outside mem) bs ≡ true
+          → all (present initial) (within mem bs) ≡ true
           → all (present mem) bs ≡ true
       good_all [] _ _ = refl
-      good_all (b ∷ bs) inside old =
-          let head = good b (grind_qf only inside) (grind_qf only old) in
-          let tail = good_all bs (grind_qf only inside) (grind_qf only old) in rw (head, tail) refl
+      good_all (b ∷ bs) now old =
+          keep (covers mem b) refl (grind_qf only now) old
+            λ rest. good_all bs (grind_qf only now) rest
+        where
+          keep : (yes : Bool)
+              → covers mem b ≡ yes
+              → yes || present mem b ≡ true
+              → all (present initial) (cond yes (b ∷ within mem bs) (within mem bs)) ≡ true
+              → (all (present initial) (within mem bs) ≡ true → all (present mem) bs ≡ true)
+              → all (present mem) (b ∷ bs) ≡ true
+          keep true here _ saved tail =
+              rw (good b here (grind_qf only saved), tail (grind_qf only saved)) refl
+          keep false _ checked saved tail = rw (checked, tail saved) refl
 
       accept : (m : State) → guard m mem ≡ true → cached count m mem ≡ true
       unfolding matches_prefix

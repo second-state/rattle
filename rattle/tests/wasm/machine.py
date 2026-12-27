@@ -964,6 +964,27 @@ def check_thread_locals(theory):
                       "a shifted zero store to a thread local")
 
 
+def check_static_updates(theory):
+    with tempfile.TemporaryDirectory() as work:
+        source = ROOT / "tests/wasm/replay_tls_array.rt"
+        module = Path(work) / "array.wasm"
+        table, rows = compile_tables(source, module, 512)
+        verify_statics(theory, module, table, rows, 512, 42, budget=83, source=source)
+        # Keep the pointer, call, access width and address intact. Neither
+        # branch of the atomic helper should store 43. The program only
+        # reads CACHE again, leaving the wrong VALUE unobserved by the exit.
+        body = module.read_bytes()
+        before = bytes.fromhex("22 05 20 01 3a 00 00")
+        if body.count(before) != 2:
+            raise SystemExit("expected the two store arms in the atomic helper")
+        module.write_bytes(body.replace(before, bytes.fromhex("22 05 41 2b 3a 00 00")))
+        check_modes(module, 42, trap=False)
+        claim = static_claim(module, table, rows, 512, 42, budget=83)
+        (theory / "Lib.antt").write_text(claim.split("checked : replay_with")[0])
+        reference.expect_failure(theory, "reused")
+        print("AnTT rejected the changed unread static outside the protected array.")
+
+
 def check_empty_vec(theory):
     with tempfile.TemporaryDirectory() as work:
         source = ROOT / "tests/wasm/replay_empty_vec.rt"
@@ -1145,6 +1166,7 @@ def check_initializers(theory):
     check_empty_vec(theory)
     check_repeated_static(theory)
     check_static_stack(theory)
+    check_static_updates(theory)
     check_static_buffer(theory)
     check_static_addresses(theory)
     with tempfile.TemporaryDirectory() as work:

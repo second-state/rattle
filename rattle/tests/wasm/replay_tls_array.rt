@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use core::sync::atomic::{AtomicU8, Ordering};
+use std::cell::UnsafeCell;
+
+#[derive(Drop, Clone, Copy)]
+struct Slot {
+    state: u32,
+}
+
+static VALUE: AtomicU8 = AtomicU8::new(0);
+static SLOTS: [Slot; 20608] = [Slot { state: 0 }; 20608];
+
+#[thread_local]
+static CACHE: UnsafeCell<u8>;
+
+fn main() -> u8 {
+    if SLOTS[20607].state != 0 { return 1; }
+    unsafe {
+        let p = &raw const CACHE as *mut u8;
+        *p = 42;
+        VALUE.store(*p, Ordering::Release);
+        *p
+    }
+}

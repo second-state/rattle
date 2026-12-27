@@ -203,6 +203,10 @@ def exercise_replay(folder):
          ["--expect", "42", "--fuel", "50"],
          {"exit_status": 42, "stack": 512, "fuel": 50, "projected_functions": 4,
           "projected_statics": 1}),
+        ("tests/wasm/replay_tls_array.rt", ["--stack-size", "512"], "exited",
+         ["--expect", "42", "--fuel", "83"],
+         {"exit_status": 42, "stack": 512, "fuel": 83, "projected_thread_locals": 1,
+          "projected_functions": 2, "projected_types": 4, "projected_statics": 2}),
         ("tests/wasm/replay_copy.rt", [], "exited", ["--expect", "42"],
          {"exit_status": 42, "stack": 8388608, "fuel": 512}),
     ]:

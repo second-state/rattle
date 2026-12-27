@@ -593,7 +593,13 @@ The [stack example](../../../../tests/wasm/replay_static_stack.rt) stores eight 
 
 [Protected.antt](src/Protected.antt) checks the full Wasm memory after **every** instruction against a proposed update of the actual pre-state. Each proposal preserves the selected interval. It can describe a 1, 2, 4, 8 or 16 byte store, a bulk copy or fill outside the interval, or growth that preserves the old bytes. The changed first store fails this check before the later writes. An incorrect block length also fails when the proposed MIR block headers are compared with the loader.
 
-For ordinary exit replay with a static of at least 512 bytes, the CLI selects the interval from the stack top to the end of initial memory if the module contains a memory write or growth. At each synchronized move the prefix must match the initial image, fit current memory and lie in that interval. Replay still compares all remaining live blocks with current memory. The proof derives the ordinary replay equality. This fast path requires the selected interval to stay unchanged and does not cover writes to mutable statics in it.
+For ordinary exit replay with writes or growth, the CLI selects the largest contiguous run of statics whose individual sizes are at least 512 bytes. AnTT checks the proposed headers against the MIR loader. At each synchronized move [Protected.antt](src/Protected.antt) partitions the actual static prefix by address. Only whole blocks inside the protected interval that fit current memory can reuse the saved image. Blocks outside the interval and all dynamic blocks still have to match current memory. The proof recombines the two checks in MIR block order and derives the ordinary replay equality. Writes changing the protected interval remain unsupported.
+
+The [mixed example](../../../../tests/wasm/replay_tls_array.rt) reads the last slot of an 82,432-byte array and updates a thread local and an atomic static. The array alone uses the saved image. The command exits 42 in 83 steps. Making the atomic helper store 43 instead of 42 preserves the address, access width, call and final result. AnTT rejects the differing byte at the next synchronization, even though the program never reads the atomic static again.
+
+```sh
+./wasm.sh verify-mir tests/wasm/replay_tls_array.rt build/array.wasm --stack-size 512 --expect 42 --fuel 83
+```
 
 ### Following pointers between statics
 
