@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: Apache-2.0
+
+trait Weight {
+    fn weight() -> u8;
+}
+
+// Both methods deliberately have the same signature, code and result.
+impl Weight for u8 {
+    fn weight() -> u8 { 21 }
+}
+impl Weight for u32 {
+    fn weight() -> u8 { 21 }
+}
+
+fn choose<T: Weight>() -> u8 {
+    T::weight()
+}
+
+fn main() -> u8 {
+    choose::<u8>() + choose::<u32>()
+}

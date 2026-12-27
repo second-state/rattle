@@ -5,26 +5,64 @@
 
 use base::ItemId;
 use codegen::Unit;
+use layout::{Concrete, Environment, ItemMap, Types, View};
 use mir::{AllStatements, Declaration, FunctionRef, GenericArg, List, Rvalue, Statement, Term};
 
 pub struct Projection {
     pub functions: Vec<(u64, Vec<u8>)>,
     pub types: Vec<(u64, Vec<u8>)>,
+    pub impls: Vec<(u64, Vec<u8>)>,
     pub statics: Vec<(u64, Vec<u8>)>,
 }
 
-// Only named terms require type declarations. Follow references made
-// by other definitions too, keeping each packed declaration once.
-fn collect_types(terms: List<'_, Term<'_>>, ids: &mut Vec<ItemId>) -> Result<(), String> {
-    for term in terms {
-        if let Term::Named(id, _) = term && !ids.contains(&id) {
-            if ids.len() >= 32 {
-                return Err(String::from("error: too many named types in MIR projection"));
+// Ordinary calls can pass opaque witnesses. A Part term, even in a
+// declaration, can inspect any such argument. Keep the reachable impls
+// in that case, including those defining associated types and supertraits.
+struct References {
+    types: Vec<ItemId>,
+    impls: Vec<ItemId>,
+    witnesses: Vec<ItemId>,
+    parts: bool,
+}
+
+impl References {
+    fn implementation(&mut self, id: ItemId) -> Result<(), String> {
+        if !self.impls.contains(&id) {
+            if self.impls.len() >= 32 {
+                return Err(String::from("error: too many impls in MIR projection"));
             }
-            ids.push(id);
+            self.impls.push(id);
         }
+        Ok(())
     }
-    Ok(())
+
+    fn collect(&mut self, terms: List<'_, Term<'_>>) -> Result<(), String> {
+        for term in terms {
+            match term {
+                Term::Named(id, _) if !self.types.contains(&id) => {
+                    if self.types.len() >= 32 {
+                        return Err(String::from("error: too many named types in MIR projection"));
+                    }
+                    self.types.push(id);
+                }
+                Term::Impl(id, _) if !self.witnesses.contains(&id) => self.witnesses.push(id),
+                Term::Part(_, _) => self.parts = true,
+                _ => {}
+            }
+        }
+        if self.parts {
+            while let Some(id) = self.witnesses.pop() {
+                self.implementation(id)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+enum Kind {
+    Static,
+    Type,
+    Impl,
 }
 
 // Codegen indexes static declarations by the id stored inside them.
@@ -32,21 +70,22 @@ fn collect_types(terms: List<'_, Term<'_>>, ids: &mut Vec<ItemId>) -> Result<(),
 fn declaration(
     units: &[Unit],
     id: ItemId,
-    is_static: bool,
-    types: &mut Vec<ItemId>,
+    kind: Kind,
+    refs: &mut References,
 ) -> Result<Vec<u8>, String> {
     let mut found = None;
     for unit in units {
         for it in unit.declarations() {
-            let terms = match it.item().get() {
-                Declaration::Static(item) if is_static && item.id == id => item.terms,
-                Declaration::Type(item) if !is_static && it.id() == id => item.generics.terms,
+            let terms = match (&kind, it.item().get()) {
+                (Kind::Static, Declaration::Static(item)) if item.id == id => item.terms,
+                (Kind::Type, Declaration::Type(item)) if it.id() == id => item.generics.terms,
+                (Kind::Impl, Declaration::Impl(item)) if it.id() == id => item.generics.terms,
                 _ => continue,
             };
             if found.is_some() {
                 return Err(String::from("error: duplicate declaration in MIR projection"));
             }
-            collect_types(terms, types)?;
+            refs.collect(terms)?;
             found = Some(it.item());
         }
     }
@@ -58,15 +97,42 @@ fn declaration(
     Ok(bytes)
 }
 
-/// Root first, then direct callees in order of discovery. Bound the work
-/// for this diagnostic even for recursive or unexpectedly large programs.
-pub fn project(units: &[Unit], root: ItemId) -> Result<Projection, String> {
-    let mut ids = vec![root];
-    let mut type_ids = Vec::new();
+fn missing_argument(_: layout::Error) -> String {
+    String::from("error: could not resolve generic arguments in MIR projection")
+}
+
+fn argument(env: &Environment, arg: GenericArg) -> Result<Concrete, String> {
+    let GenericArg::Known(term) = arg else {
+        return Err(String::from("error: expected known generic arguments in MIR projection"));
+    };
+    env.lookup(term).map_err(missing_argument)
+}
+
+/// Visit each concrete call once. A generic body may dispatch to different
+/// methods on different visits, even when both calls share a signature.
+pub fn project(units: &[Unit], root: ItemId, options: &wasm::Options) -> Result<Projection, String> {
+    let mut items = ItemMap::new(options.limits);
+    for unit in units {
+        for it in unit.declarations() {
+            let item = it.item().get();
+            if !matches!(item, Declaration::Static(_)) {
+                items.insert(it.id(), &item);
+            }
+        }
+    }
+    let mut layout = Types::new(&items);
+    let mut pending = vec![(root, Vec::<Concrete>::new())];
+    let mut refs = References {
+        types: Vec::new(),
+        impls: Vec::new(),
+        witnesses: Vec::new(),
+        parts: false,
+    };
     let mut static_ids = Vec::new();
-    let mut result = Vec::new();
-    while result.len() < ids.len() {
-        let id = ids[result.len()];
+    let mut result: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut at = 0;
+    while at < pending.len() {
+        let id = pending[at].0;
         let mut found = None;
         for unit in units {
             for it in unit.functions() {
@@ -79,26 +145,45 @@ pub fn project(units: &[Unit], root: ItemId) -> Result<Projection, String> {
             }
         }
         let packed = found.ok_or_else(|| String::from("error: missing MIR function in projection"))?;
-        let bytes = encoding::to_payload(packed);
-        if bytes.len() > 4096 {
-            return Err(String::from("error: MIR function too large for projection"));
+        let function = packed.get();
+        let env = layout.instantiate(&function.generics, &pending[at].1).map_err(missing_argument)?;
+        at += 1;
+        if !result.iter().any(|entry| entry.0 == id.to_bits()) {
+            if result.len() >= 32 {
+                return Err(String::from("error: too many MIR functions in projection"));
+            }
+            let bytes = encoding::to_payload(packed);
+            if bytes.len() > 4096 {
+                return Err(String::from("error: MIR function too large for projection"));
+            }
+            refs.collect(function.generics.terms)?;
+            result.push((id.to_bits(), bytes));
         }
-        collect_types(packed.get().generics.terms, &mut type_ids)?;
-        for statement in AllStatements::new(packed.get().body) {
+        for statement in AllStatements::new(function.body) {
             if let Statement::Call(_, target, _) = statement {
-                let FunctionRef::Function(next, args) = target else {
-                    return Err(String::from("error: expected direct calls in MIR projection"));
+                let (next, mut own, args) = match target {
+                    FunctionRef::Function(next, args) => (next, Vec::new(), args),
+                    FunctionRef::Method(source, trait_id, index, args) => {
+                        let witness = argument(&env, source)?;
+                        let View::Witness(impl_id) = layout.view(witness) else {
+                            return Err(String::from("error: expected impl witness in MIR projection"));
+                        };
+                        refs.implementation(impl_id)?;
+                        let (next, own) =
+                            layout.method(witness, trait_id, index).map_err(missing_argument)?;
+                        (next, own, args)
+                    }
+                    _ => return Err(String::from("error: expected direct calls in MIR projection")),
                 };
                 for arg in args {
-                    if !matches!(arg, GenericArg::Known(_)) {
-                        return Err(String::from("error: expected known generic arguments in MIR projection"));
-                    }
+                    own.push(argument(&env, arg)?);
                 }
-                if !ids.contains(&next) {
-                    if ids.len() >= 32 {
-                        return Err(String::from("error: too many MIR functions in projection"));
+                let call = (next, own);
+                if !pending.contains(&call) {
+                    if pending.len() >= 1024 {
+                        return Err(String::from("error: too many MIR instances in projection"));
                     }
-                    ids.push(next);
+                    pending.push(call);
                 }
             } else if let Statement::Assign(_, Rvalue::StaticPointer(id)) = statement
                 && !static_ids.contains(&id)
@@ -109,16 +194,21 @@ pub fn project(units: &[Unit], root: ItemId) -> Result<Projection, String> {
                 static_ids.push(id);
             }
         }
-        result.push((id.to_bits(), bytes));
     }
     let mut statics = Vec::new();
     for id in static_ids {
-        statics.push((id.to_bits(), declaration(units, id, true, &mut type_ids)?));
+        statics.push((id.to_bits(), declaration(units, id, Kind::Static, &mut refs)?));
     }
     let mut types = Vec::new();
-    while types.len() < type_ids.len() {
-        let id = type_ids[types.len()];
-        types.push((id.to_bits(), declaration(units, id, false, &mut type_ids)?));
+    let mut impls = Vec::new();
+    while types.len() < refs.types.len() || impls.len() < refs.impls.len() {
+        if types.len() < refs.types.len() {
+            let id = refs.types[types.len()];
+            types.push((id.to_bits(), declaration(units, id, Kind::Type, &mut refs)?));
+        } else {
+            let id = refs.impls[impls.len()];
+            impls.push((id.to_bits(), declaration(units, id, Kind::Impl, &mut refs)?));
+        }
     }
-    Ok(Projection { functions: result, types, statics })
+    Ok(Projection { functions: result, types, impls, statics })
 }

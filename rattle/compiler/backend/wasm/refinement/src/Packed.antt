@@ -7,14 +7,15 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
 from RattleDenotation.Program use Program
 from RattleIntegers.Integer use negsuc, pos, ℤ
 from RattleLanguage.Syntax use
-    BinaryOp, Body, Constant, Constants, Function, GenericArg, IntTy, Mode, Operand, Place, Rvalue,
-    Statement, Static, Term, Ty, TypeDefinition, add, addr, address_of, aggregate_constant,
-    align_of, array_term, assign, binary, block, call, const_term, constant, construct, copy, deref,
-    element_of, eq, exit, expose_provenance, extract, field_of, function, further, impl_term, known,
-    load, loop, lt, map_pages, mul, named_term, ne, next_constant, no_constants, operand,
-    remap_pages, repeat, repeat_constant, return, scalar_constant, size_of, skip, static_pointer,
-    store, strict, sub, type_term, u16, u32, u64, u8, unaligned, unmap_pages, with_addr,
-    with_exposed_provenance, with_storage, wrapping, ◌⨾◌
+    BinaryOp, Body, Constant, Constants, Function, FunctionRef, GenericArg, Impl, ImplConstant,
+    IntTy, Mode, Operand, Place, Rvalue, Statement, Static, Term, Ty, TypeDefinition, add, addr,
+    address_of, aggregate_constant, align_of, apply_term, array_term, assign, binary, block, call,
+    const_term, constant, construct, copy, deref, element_of, eq, exit, expose_provenance, extract,
+    field_of, function, further, impl_term, known, load, loop, lt, map_pages, method, mul,
+    named_term, ne, next_constant, no_constants, operand, part_term, remap_pages, repeat,
+    repeat_constant, return, scalar_constant, size_of, skip, static_pointer, store, strict, sub,
+    type_term, u16, u32, u64, u8, unaligned, unmap_pages, with_addr, with_exposed_provenance,
+    with_storage, wrapping, ◌⨾◌
 from RattleWasm.Module use Bytes
 from native.Bool use eqb, ltb
 from native.List use length
@@ -95,6 +96,8 @@ term = tagged [
   (5, little 8 >>= λ n. pure (const_term n)),
   (6, do element ← number; length ← number; pure (array_term element length)),
   (8, do id ← little 8; arguments ← items number; pure (impl_term id arguments)),
+  (9, do witness ← number; index ← number; pure (part_term witness index)),
+  (10, do witness ← number; args ← items number; pure (apply_term witness args)),
 ]
 
 abbrev literal : Read Operand
@@ -176,14 +179,20 @@ storage nested = do i ← number; t ← ty; b ← nested; pure (with_storage i t
 abbrev generic_arg : Read GenericArg
 generic_arg = tagged [ (0, number >>= λ i. pure (known i)) ]
 
-abbrev direct : Read Statement
-direct = do
-  i ← number
-  _ ← expect 0
-  id ← little 8
-  terms ← items generic_arg
-  args ← items arg
-  pure (call i (function id terms) args)
+abbrev target : Read FunctionRef
+target = tagged [
+  (0, do id ← little 8; args ← items generic_arg; pure (function id args)),
+  (1,
+      do
+        witness ← generic_arg
+        trait ← little 8
+        index ← number
+        args ← items generic_arg
+        pure (method witness trait index args)),
+]
+
+abbrev invoke : Read Statement
+invoke = do i ← number; callee ← target; args ← items arg; pure (call i callee args)
 
 abbrev branch : Read Body → Read Statement
 branch nested = do test ← arg; left ← nested; right ← nested; pure (Statement.cond test left right)
@@ -192,7 +201,7 @@ abbrev statement : Read Body → Read Statement
 statement nested = tagged [
   (0, assignment),
   (1, write),
-  (4, direct),
+  (4, invoke),
   (6, storage nested),
   (8, branch nested),
   (10, nested >>= λ b. pure (block b)),
@@ -314,7 +323,38 @@ definition = do
     hides_niche = hides;
   })
 
+abbrev impl_constant : Read ImplConstant
+impl_constant = tagged [
+  (0, little 8 >>= λ id. pure (ImplConstant.in_static id)),
+  (1,
+      do
+        parameter ← number
+        trait ← little 8
+        index ← number
+        pure (ImplConstant.forwarded parameter trait index)),
+  (2, number >>= λ i. pure (ImplConstant.const_parameter i)),
+]
+
+-- The function id is only part of the target. An impl also supplies
+-- the first generic arguments, before those written at the call site.
+abbrev impl : Read Impl
+impl = do
+  trait ← little 8
+  count ← number
+  terms ← items term
+  parts ← items number
+  constants ← items impl_constant
+  methods ← items (do id ← little 8; args ← items number; pure (id, args))
+  pure (record {
+    trait = trait;
+    generics = record { parameter_count = count; terms = terms };
+    parts = parts;
+    constants = constants;
+    methods = methods;
+  })
+
 pub data Item : Type 0 where
+  implementation : ℕ → Impl → Item
   named : ℕ → TypeDefinition → Item
   global : Static → Item
 
@@ -322,6 +362,7 @@ abbrev pub decode_item : ℕ × Bytes → Option Item
 decode_item row =
     let reader = tagged [
       (0, definition >>= λ t. pure (named row.0 t)),
+      (1, impl >>= λ item. pure (implementation row.0 item)),
       (3, declaration >>= λ item. pure (global item)),
     ] in
     elim (sized reader row.1) [ some (item, []) ↦ some item | _ ↦ none ]

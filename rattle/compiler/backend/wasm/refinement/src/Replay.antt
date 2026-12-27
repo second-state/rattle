@@ -7,6 +7,7 @@ from RattleBehavior.Behavior use Source, StartsIn
 from RattleDenotation.Program use Program
 from RattleLanguage.Options use all, bind, only_if
 from RattleLanguage.Proofs.Options use All, all_at, bind_found, only_if_found
+from RattleLanguage.Types use Declarations
 from RattleLanguage.Value use Byte, byte, uninit
 from RattleMachine.Machine use State, halted, running
 from RattleMachine.Thread use at_node
@@ -90,11 +91,12 @@ image_at (running ts w) (active st f back) apart ok =
 image_at _ (active _ _ _) _ bad = absurd (false≢true bad)
 image_at _ _ _ bad = absurd (false≢true bad)
 
-abbrev pub action : Table → Image → ℕ → Bases → State → Wasm → Transfer → Action
-action entries code fuel bases (running [ t ] w) (active st f back) pending =
-    decide entries code t f back bases (propose code fuel (active st f back) w.memory t) pending
-action _ _ _ _ (halted _ _) _ idle = wait idle
-action _ _ _ _ _ _ _ = reject
+abbrev pub action : Declarations → Table → Image → ℕ → Bases → State → Wasm → Transfer → Action
+action decls entries code fuel bases (running [ t ] w) (active st f back) pending =
+    decide decls entries code t f back bases (propose code fuel (active st f back) w.memory t)
+      pending
+action _ _ _ _ _ (halted _ _) _ idle = wait idle
+action _ _ _ _ _ _ _ _ = reject
 
 -- Demand a concrete cursor before unfolding the next instruction.
 -- Otherwise normalization under a pending MIR tree rewrite can unfold
@@ -157,10 +159,10 @@ abbrev pub scan : {mode : TraceMode} {p : Program}
 scan _ _ _ _ zero _ _ (cursor idle infer m) = some m
 scan _ _ _ _ zero _ _ (cursor idle (supplied []) m) = some m
 scan _ _ _ _ zero _ _ _ = none
-scan check policy entries code (suc n) delay st (cursor pending bases m) = force st λ s.
+scan {p = p} check policy entries code (suc n) delay st (cursor pending bases m) = force st λ s.
     let tick = expose m λ current.
       guarded check policy.take delay bases current s
-        (action entries code n bases current s pending) in
+        (action p.declarations entries code n bases current s pending) in
     bind tick (scan check policy entries code n true (step code s))
 
 abbrev walk : {mode : TraceMode} {p : Program}
@@ -290,7 +292,7 @@ mod _ {mode : TraceMode} {p : Program} {code : Image} (c : ContinuationFor mode 
     continue _ zero _ _ _ _ _ end _ bad _ = absurd (none-ne-some end bad)
     continue entries (suc n) delay pending bases m s end apart ok tail =
         let later = step code s in
-        let plan = action entries code n bases m s pending in
+        let plan = action p.declarations entries code n bases m s pending in
         join delay (
           extend bases m end s delay (walk policy entries code n true later) plan apart
             (rw (forced s _, exposed m _) at ok)
@@ -312,7 +314,7 @@ mod _ {mode : TraceMode} {p : Program} {code : Image} (c : ContinuationFor mode 
         → ProgressFor mode p code c.holds m s
     first entries n bases m s end apart ok tail =
         let later = step code s in
-        let plan = action entries code n bases m s idle in
+        let plan = action p.declarations entries code n bases m s idle in
         extend bases m end s false (walk policy entries code n true later) plan apart
           (rw (forced s _, exposed m _) at ok)
           λ left bs x d accepted. continue entries n true left bs x later end d accepted tail

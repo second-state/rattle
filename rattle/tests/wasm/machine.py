@@ -1124,7 +1124,53 @@ def check_remapping(theory):
             reject_replay(theory, replay_claim(changed, table, 512, 42, budget=steps), change)
 
 
+def check_methods(theory):
+    cases = [("dispatch", 2, 87), ("method", 1, 73), ("generic_method", 1, 97),
+             ("associated", 1, 67), ("supertrait", 2, 59)]
+    with tempfile.TemporaryDirectory() as work:
+        for name, count, steps in cases:
+            source = ROOT / f"tests/wasm/replay_{name}.rt"
+            module = Path(work) / f"{name}.wasm"
+            table, rows = compile_tables(source, module, 512)
+            impls = [key for key, data in rows.items() if data[4] == 1]
+            if len(impls) != count:
+                raise SystemExit(f"missing or repeated impls for {name}")
+            verify_statics(theory, module, table, rows, 512, 42, budget=steps, source=source)
+            key = impls[0]
+            if name == "dispatch":
+                # Both methods return 21. Even the intermediate values match.
+                body = module.read_bytes()
+                call = bytes.fromhex("10 06 22 00")
+                other = bytes.fromhex("10 05 22 00")
+                if body.count(call) != 1 or body.count(other) != 1:
+                    raise SystemExit("expected two distinct concrete method calls")
+                module.write_bytes(body.replace(call, other))
+                check_modes(module, 42, trap=False)
+                reject_replay(theory, static_claim(module, table, rows, 512, 42),
+                              "a different method with the same code and result")
+                continue
+            if name == "method":
+                # The trait id follows the size and declaration tag.
+                data = bytearray(rows[key])
+                data[5] ^= 1
+                rows[key] = bytes(data)
+                change = "an impl for the wrong trait"
+            elif name == "generic_method":
+                # The selected method takes its first type from the impl
+                # and the second from the call. Replace the first by Self.
+                data = rows[key]
+                if not data.endswith(bytes.fromhex("02 01 00 00 00 00")):
+                    raise SystemExit("expected one generic argument supplied by the impl")
+                rows[key] = data[:-1] + bytes([1])
+                change = "a different type argument supplied by the impl"
+            else:
+                del rows[key]
+                change = f"a missing impl for {name} lookup"
+            reject_replay(theory, static_claim(module, table, rows, 512, 42), change)
+
+
 def check_instances(theory):
+    check_methods(theory)
     # Keep the byte result and the Wasm signature unchanged. The two
     # identity instances have the very same body. Both pointer helpers
     # compute the same address for the arguments used here.

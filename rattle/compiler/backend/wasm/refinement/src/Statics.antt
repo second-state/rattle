@@ -7,7 +7,7 @@ from RattleBehavior.Behavior use Source, StartsIn
 from RattleDenotation.Context use type_layout
 from RattleDenotation.Program use Program
 from RattleLanguage.Options use bind, traverse
-from RattleLanguage.Syntax use Static, TypeDefinition
+from RattleLanguage.Syntax use Impl, Static, TypeDefinition
 from RattleLanguage.Target use x86_64
 from RattleLanguage.Types use instantiate
 from RattleMachine.Machine use State, running
@@ -23,7 +23,7 @@ from RattleWasm.Machine use Image, State as Wasm, launch, run
 from RattleWasm.Memory use empty
 from RattleWasm.Mir use entry_call
 from RattleWasm.Module use Segments
-from RattleWasm.Packed use Item, Table, decode_item, global, named
+from RattleWasm.Packed use Item, Table, decode_item, global, implementation, named
 from RattleWasm.Placement use infer
 from RattleWasm.Replay use prove_from, replay_with
 from RattleWasm.ReplayMir use Policy, serial
@@ -46,10 +46,18 @@ definitions [] _ = none
 definitions (named index t ∷ rest) id = cond (eqb id index) (some t) (definitions rest id)
 definitions (_ ∷ rest) id = definitions rest id
 
+abbrev impls : List Item → ℕ → Option Impl
+impls [] _ = none
+impls (implementation index item ∷ rest) id = cond (eqb id index) (some item) (impls rest id)
+impls (_ ∷ rest) id = impls rest id
+
 abbrev pub attach : List Item → Source → Source
 attach items src = record src {
   program = record src.program {
-    declarations = record src.program.declarations { types = definitions items };
+    declarations = record src.program.declarations {
+      types = definitions items;
+      impls = impls items;
+    };
     statics = globals items;
   };
 }

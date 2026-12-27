@@ -6,7 +6,7 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
 from RattleDenotation.Operations use call as invoke, on_world, plain, remap_pages
 from RattleLanguage.MemoryOp use allocate_stack, load, map_pages, store, unmap_pages
 from RattleLanguage.Syntax use Ty, u16, u32, u64, u8
-from RattleLanguage.Types use Concrete, scalar
+from RattleLanguage.Types use Concrete, Declarations, scalar
 from RattleLanguage.Value use Value, bool, int, ptr, to_bits, unit
 from RattleMachine.Thread use Thread, at_node
 from RattleTrees.Node use op, ret
@@ -136,23 +136,23 @@ request (at_node (op (inl (on_world (plain (store p size _ _)))) _) _) = copying
 request _ = idle
 
 -- A return with no caller halts MIR and starts the WASI exit routine.
-abbrev ready : Table → Image → Thread → Frame → Bool
-ready entries image (at_node (op (inr (invoke target args output)) _) _) f = elim f.code [
+abbrev ready : Declarations → Table → Image → Thread → Frame → Bool
+ready decls entries image (at_node (op (inr (invoke target args output)) _) _) f = elim f.code [
   | call i ∷ _ ↦
-      linked entries image i (guest target)
+      linked decls entries image i (guest target)
       && calling image i args output
       && arguments (reverse args) f.stack
   | _ ↦ false
 ]
-ready _ _ (at_node (ret v) (_ ∷ _)) f = elim f.code [
+ready _ _ _ (at_node (ret v) (_ ∷ _)) f = elim f.code [
   | return ∷ _ ↦ result v f.results f.stack
   | _ ↦ false
 ]
-ready _ _ (at_node (ret v) []) f = elim f.code [
+ready _ _ _ (at_node (ret v) []) f = elim f.code [
   | call i ∷ _ ↦ eqb i 2 && result v 1 f.stack
   | _ ↦ false
 ]
-ready _ _ _ f = quiet f.code
+ready _ _ _ _ f = quiet f.code
 
 -- Each fresh allocation consumes exactly one placement. The MIR world
 -- validates size, alignment, liveness and provenance.
@@ -184,12 +184,12 @@ part f writes address remaining on_match pending =
 -- Wait inside the callee, including its nested calls and private memory
 -- accesses. The budget counts every instruction. Only a return at the
 -- original call depth can give the MIR allocation an address or a refusal.
-abbrev begin_map : Table → Image → Frame → ℕ → Action
-begin_map entries code f size = elim f.code [
+abbrev begin_map : Declarations → Table → Image → Frame → ℕ → Action
+begin_map decls entries code f size = elim f.code [
   | call i ∷ _ ↦ elim (get_elem? code i) [
     | some fn ↦ elim (signature fn) [
       | some ([ i64_local ], [ i64_local ]) ↦ elim f.stack [
-        | n ∷ _ ↦ cond (linked entries code i mapper && eqb n size) (wait mapping) reject
+        | n ∷ _ ↦ cond (linked decls entries code i mapper && eqb n size) (wait mapping) reject
         | _ ↦ reject
       ]
       | _ ↦ reject
@@ -212,12 +212,12 @@ releasing bases proposal address size (some new)
       (allocate (λ p. finishing (some p)) bases proposal) reject
 releasing _ _ _ _ _ _ _ = reject
 
-abbrev release : Table → Image → Frame → Bases → List ℕ → ℕ → ℕ → Option ℕ → Action
-release entries code f bases proposal address size wanted = elim f.code [
+abbrev release : Declarations → Table → Image → Frame → Bases → List ℕ → ℕ → ℕ → Option ℕ → Action
+release decls entries code f bases proposal address size wanted = elim f.code [
   | call i ∷ _ ↦ elim (get_elem? code i) [
     | some fn ↦
         let kind : Slot = elim wanted [ none ↦ unmapper | some _ ↦ remapper ] in
-        cond (linked entries code i kind)
+        cond (linked decls entries code i kind)
           (releasing bases proposal address size wanted (signature fn) f.stack) reject
     | none ↦ reject
   ]
@@ -241,23 +241,27 @@ end_map f bases = elim f.code [
   | _ ↦ wait mapping
 ]
 
-abbrev decide_next : Table → Image → Thread → Frame → Bases → List ℕ → Transfer → Action
-decide_next entries code (at_node (op (inl (on_world (plain (map_pages size)))) _) _) f _ _ idle =
-    begin_map entries code f size
-decide_next entries code (at_node (op (inl (on_world (plain (unmap_pages pointer size)))) _) _) f
-      bases proposal idle =
-    release entries code f bases proposal pointer.address size none
-decide_next entries code (at_node (op (inl (on_world (remap_pages pointer size wanted))) _) _) f
-      bases proposal idle =
-    release entries code f bases proposal pointer.address size (some wanted)
-decide_next entries code t f bases proposal idle =
-    cond (ready entries code t f) (placed t bases proposal) (cond (quiet f.code) (wait idle) reject)
-decide_next _ _ _ f bases _ (copying writes address size) =
+abbrev decide_next :
+    Declarations → Table → Image → Thread → Frame → Bases → List ℕ → Transfer → Action
+decide_next decls entries code (at_node (op (inl (on_world (plain (map_pages size)))) _) _) f _ _
+      idle =
+    begin_map decls entries code f size
+decide_next decls entries code
+      (at_node (op (inl (on_world (plain (unmap_pages pointer size)))) _) _) f bases proposal idle =
+    release decls entries code f bases proposal pointer.address size none
+decide_next decls entries code (at_node (op (inl (on_world (remap_pages pointer size wanted))) _) _)
+      f bases proposal idle =
+    release decls entries code f bases proposal pointer.address size (some wanted)
+decide_next decls entries code t f bases proposal idle =
+    cond (ready decls entries code t f) (placed t bases proposal)
+      (cond (quiet f.code) (wait idle) reject)
+decide_next _ _ _ _ f bases _ (copying writes address size) =
     part f writes address size (move 0 bases) idle
-decide_next _ _ _ _ _ _ _ = reject
+decide_next _ _ _ _ _ _ _ _ = reject
 
-abbrev pub decide : Table → Image → Thread → Frame → List Frame → Bases → List ℕ → Transfer → Action
-decide entries code (at_node node ks) f back bases proposal pending =
+abbrev pub decide :
+    Declarations → Table → Image → Thread → Frame → List Frame → Bases → List ℕ → Transfer → Action
+decide decls entries code (at_node node ks) f back bases proposal pending =
     let t = at_node node ks in
     let depth = length ks in
     let actual = length back in
@@ -270,7 +274,8 @@ decide entries code (at_node node ks) f back bases proposal pending =
             (elim f.code [ return ∷ _ ↦ finished expected f.stack | _ ↦ wait (finishing expected) ])
             (cond (leb (suc depth) actual) (wait (finishing expected)) reject)
       | idle ↦
-          cond (eqb depth actual) (decide_next entries code t f bases proposal (request t)) reject
+          cond (eqb depth actual) (decide_next decls entries code t f bases proposal (request t))
+            reject
       | copying writes address size ↦
           cond (eqb depth actual) (part f writes address size wait (copying writes address size))
             reject

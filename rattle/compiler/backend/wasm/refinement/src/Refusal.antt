@@ -342,9 +342,10 @@ mod _ (mode : Basis) (src : Source) (entries : Table) (code : Image) (index : Ho
   abbrev walk : ℕ → Wasm → Meter → Cursor → Option State
   walk zero _ _ (cursor _ _ m) = some m
   walk (suc n) st acc (cursor pending prior m) = force st λ s. pin acc.pending acc λ counts.
-      let tick = expose m λ current.
-        bind (only_if (valid mode src counts prior current s) tt) λ _.
-          take current prior (pick n current (action entries code n infer current s pending)) in
+      let tick = expose m λ current. bind (only_if (valid mode src counts prior current s) tt) λ _.
+        take current prior (
+          pick n current
+            (action src.program.declarations entries code n infer current s pending)) in
       bind tick (walk n (step code s) (observe index s counts))
 
   abbrev pub audit : ℕ → Wasm → Meter → Transfer → ℕ → State → Option State
@@ -403,7 +404,7 @@ mod _ (mode : Basis) (src : Source) (entries : Table) (code : Image) (index : Ho
     sound (suc k) s counts pending prior m accepted exit measured =
         let ok = rw (forced s _, pinned counts _, exposed m _) at accepted in
         let test = valid mode src counts prior m s in
-        let plan = pick k m (action entries code k infer m s pending) in
+        let plan = pick k m (action src.program.declarations entries code k infer m s pending) in
         let rec = walk k (step code s) (observe index s counts) in
         let tick = bind_found (bind (only_if test tt) λ _. take m prior plan) rec ok in
         let guard = bind_found (only_if test tt) (λ _. take m prior plan) tick.1 in

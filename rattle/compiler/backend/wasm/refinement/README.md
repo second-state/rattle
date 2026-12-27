@@ -213,11 +213,11 @@ For positive `--growth-bytes`, the checker splits each block at offsets 16,384, 
 
 ### From packed MIR to the call theorem
 
-The [machine test](../../../../tests/wasm/machine.py) passes `--project-mir main` to an ordinary build. This reaches `main`, `count` and its three wrapping helpers. The [compiler](../../../cli/wasm/src/projection.rt) walks direct calls from that root in the same MIR units it passes to codegen. It prints one JSON array per function with its 64-bit item ID and the bytes of `encoding::to_payload` for its `PackedFunction`. The option adds no export. The test compares the resulting module byte for byte with a second build without the option.
+The [machine test](../../../../tests/wasm/machine.py) passes `--project-mir main` to an ordinary build. This reaches `main`, `count` and its three wrapping helpers. The [compiler](../../../cli/wasm/src/projection.rt) walks statically resolved calls from that root in the same MIR units it passes to codegen. It prints one JSON array per function with its 64-bit item ID and the bytes of `encoding::to_payload` for its `PackedFunction`. The option adds no export. The test compares the resulting module byte for byte with a second build without the option.
 
 [Packed.antt](src/Packed.antt) decodes these bytes into the function table used by the MIR machine. The test proposes the three helper IDs in discovery order. AnTT checks every lookup, including the IDs embedded in the calls, the entry, type terms, parameters, result, all local types and the complete nested bodies. The injective layout for `count` maps MIR local 0 to Wasm local 0, return local 1 to slot 7 and locals 2 through 7 to slots 1 through 6. The unused scratch locals remain uninitialized. Wasm slot 8 holds the saved stack pointer.
 
-After the function rows, the projection prints [named types](#checking-named-type-layouts) as `["type", id, payload]` and directly referenced statics as `["static", id, payload]`. Each group preserves discovery order. The limits are 32 declarations of each kind with at most 4096 payload bytes per item. A generic declaration appears once regardless of how many instances codegen emits. The decoder accepts direct calls with known generic arguments, `Entry::Start` and up to 16 nested body levels including the outermost body. It reads type, named, array, const and impl terms. Unsupported tags, malformed lengths and trailing bytes fail the lookup.
+After the function rows, the projection prints [named types](#checking-named-type-layouts) as `["type", id, payload]`, [trait implementations](#resolving-static-trait-methods) as `["impl", id, payload]` and directly referenced statics as `["static", id, payload]`. The projection visits at most 1024 concrete function instances, with at most 32 declarations of each kind and 4096 payload bytes per item. A generic declaration appears once regardless of how many instances codegen emits. The decoder accepts direct and method calls with known generic arguments, `Entry::Start` and up to 16 nested body levels including the outermost body. It reads type, named, array, const, impl, part and apply terms. Unsupported tags, malformed lengths and trailing bytes fail the lookup.
 
 The scalar fragment includes strict and wrapping arithmetic, `repeat`, `size_of`, `align_of`, address operations and the three page operations. For `store`, `address_of` and `load`, the decoder applies each `Field`, `Element`, `Further` or `Unaligned` projection in order. Decoding a place still requires the MIR machine to resolve its type and validate the access.
 
@@ -233,7 +233,7 @@ For any table satisfying `Aligned`, induction proves that every function lookup 
 
 [Instances.antt](src/Instances.antt) constructs the expected call targets from the packed bodies. Starting at `main`, it instantiates the caller's environment and uses MIR's `read_callee` to resolve the arguments of each direct call. It visits both branches, assigns each new instance a number on discovery and expands the most recently discovered pending body first, following the [compiler](../src/generator.rt). It also reserves indices for page operations and follows calls in their emitted bodies to account for private runtime helpers. A gap in that numbering fails the lookup.
 
-The `exact` and `unique` lemmas show that a successful check fixes the full callee at an index, including its type, const and witness arguments. Replay separately checks its Wasm signature, operand values, execution and return. A witness can pass through a direct call such as `read<T: Copy>`. Dispatch through a trait method or function pointer is still outside this fragment.
+The `exact` and `unique` lemmas show that a successful check fixes the full callee at an index, including its type, const and witness arguments. Replay separately checks its Wasm signature, operand values, execution and return. A witness can pass through a direct call such as `read<T: Copy>`. A statically known witness can also select a method.
 
 ```sh
 ./wasm.sh verify-mir tests/wasm/replay_generic.rt build/generic.wasm --stack-size 512 --expect 42 --fuel 109
@@ -248,6 +248,24 @@ The `exact` and `unique` lemmas show that a successful check fixes the full call
 | [Mapped byte](../../../../tests/wasm/replay_mapped_ptr.rt) | The const pointer helper at index 16 and the mutable helper at index 4 return the same address | 1,348 |
 | [Pointer from an integer](../../../../tests/wasm/replay_exposed.rt) | `addr` and `expose_provenance` give the same number, but only the latter exposes the live block for the cast back | 92 |
 | [Unaligned word](../../../../tests/wasm/replay_unaligned.rt) | The four-byte load at offset one requires explicit permission for unaligned access in MIR | 136 |
+
+### Resolving static trait methods
+
+The [projection](../../../cli/wasm/src/projection.rt) visits each function with its concrete generic arguments. For a method call it uses the compiler's layout environment to find the impl and the next function. When a `Part` term can inspect a witness, the projection also follows impl references through the reachable declarations. The report counts distinct impls in `projected_impls`.
+
+[Loaded.antt](reference/src/Loaded.antt) requires the impl rows to decode to the compiler's `impl_of` on the same bytes. The MIR machine and [instance discovery](src/Instances.antt) both use these declarations. MIR's `read_callee` checks the trait ID and method index, instantiates the impl and prepends the method's own arguments to those supplied at the call site. Replay then checks every guest call against the concrete instance at the Wasm index. Function pointers and dynamic dispatch through `dyn` remain open.
+
+```sh
+./wasm.sh verify-mir tests/wasm/replay_dispatch.rt build/dispatch.wasm --stack-size 512 --expect 42 --fuel 87
+```
+
+| Program | What the proof checks | Steps |
+|---|---|---:|
+| [Two implementations](../../../../tests/wasm/replay_dispatch.rt) | Both methods return 21. Redirecting the first call to the second still returns 42 and fails verification. | 87 |
+| [Receiver](../../../../tests/wasm/replay_method.rt) | The impl must belong to the trait named by the caller. | 73 |
+| [Generic method](../../../../tests/wasm/replay_generic_method.rt) | Slot 1 combines the impl's `u32` and the caller's `u64`. | 97 |
+| [Associated type](../../../../tests/wasm/replay_associated.rt) | `size_of` reads an associated type without calling a method. | 67 |
+| [Supertrait](../../../../tests/wasm/replay_supertrait.rt) | The method needs both the supplied witness and the supertrait it selects. | 59 |
 
 ### Checking a compiled stack slot
 
@@ -676,7 +694,7 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] [Resolve generic direct calls](#resolving-generic-calls-and-raw-pointers) across multiple specializations and interleaved runtime calls.
 - [x] Replay raw pointer arithmetic, exposed addresses and unaligned loads and stores.
 - [x] [Check named type layouts](#checking-named-type-layouts) for stack, static and mapped aggregates, including nested generic fields.
-- [ ] Resolve trait methods against checked impl declarations.
+- [x] [Resolve static trait methods](#resolving-static-trait-methods) against checked impl declarations, including associated types and supertraits.
 - [x] Exercise two independently computed `usize` operands in the projected fixture and carry their strict addition into the dynamic `Element` address.
 - [x] Execute the computed-array body in the Wasm machine model, including the minimal i64 address instruction subset.
 - [x] Extract the computed-array fixture's complete MIR request sequence through its stack release and return.

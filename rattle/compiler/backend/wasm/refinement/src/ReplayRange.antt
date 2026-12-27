@@ -136,7 +136,7 @@ mod _ {a b c : Guard} (unite : Combine a b c) (end : State) where
     join zero _ _ _ bad _ = absurd (none-ne-some end bad)
     join (suc n) delay s (cursor pending bases m) x y =
         let next = λ (g : Guard). scan g policy entries code n true (step code s) in
-        let plan = action entries code n bases m s pending in
+        let plan = action p.declarations entries code n bases m s pending in
         rw (forced s _, exposed m _)
           (agree policy.take delay bases m s plan (next a) (next b) (next c)
             (join n true (step code s)) (rw (forced s _, exposed m _) at x)

@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: Apache-2.0
+
+trait Step {
+    fn step(self, delta: u32) -> u32;
+}
+
+impl Step for u32 {
+    fn step(self, delta: u32) -> u32 { self + delta }
+}
+
+fn choose<T: Step>(value: T) -> u32 {
+    value.step(2)
+}
+
+fn main() -> u8 {
+    if choose(40u32) == 42 { 42 } else { 0 }
+}

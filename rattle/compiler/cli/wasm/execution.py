@@ -132,7 +132,7 @@ def disassemble(module):
 
 # encoding::to_payload starts with a little-endian length and the
 # Declaration tag. AnTT independently reads and checks each payload.
-DECLARATION_TAGS = {"type": 0, "static": 3}
+DECLARATION_TAGS = {"type": 0, "impl": 1, "static": 3}
 
 
 def projected_tables(output):
@@ -366,6 +366,7 @@ declared : Loaded.declarations rows ≡ some items
 {reference.UNFOLDING}
     Shape.bool Shape.u128 Shape.single Shapes.declaration Shapes.static Shapes.constant
     Grammar.declaration Grammar.static Grammar.constant Parser.u128 Constants.constants_of
+    Shapes.impl Shapes.impl_constant Shapes.method Grammar.impl Grammar.impl_constant Grammar.method
     Shape.i64 Shape.option Shapes.type_definition Shapes.repr
     Parser.i64 Parser.option Parser.pair Grammar.type_definition Grammar.repr
 declared = refl

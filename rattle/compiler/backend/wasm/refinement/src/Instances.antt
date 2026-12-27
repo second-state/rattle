@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- Index the direct calls in the packed bodies by concrete instance.
+-- Index the statically resolved calls in the packed bodies by concrete instance.
 -- The compiler assigns numbers on discovery, then compiles the newest
 -- waiting instance first. Distinct types can share a Wasm signature.
 from Prim.Native.Nat use suc, zero, ℕ
@@ -11,9 +11,8 @@ from RattleLanguage.Options use bind, ◌>>=◌
 from RattleLanguage.Syntax use
     Body, Statement, assign, block, call, intrinsic, loop, map_pages, remap_pages, skip,
     unmap_pages, with_storage, ◌⨾◌
-from RattleLanguage.Types use compare_concrete, compare_numbers
+from RattleLanguage.Types use Declarations, compare_concrete, compare_numbers
 from RattleLanguage.Value use Callee
-from RattleWasm.Mir use declarations
 from RattleWasm.Module use Code, Image, Instruction, defined, defined_full
 from RattleWasm.Packed use Table, lookup
 from native.Bool use eqb, ltb
@@ -74,11 +73,11 @@ helpers (Instruction.call i ∷ rest) w =
       (cond (eqb i (length w.0)) (helpers rest (push w support)) none)
 helpers (_ ∷ rest) w = helpers rest w
 
-mod _ (entries : Table) (image : Image) where
+mod _ (decls : Declarations) (entries : Table) (image : Image) where
   abbrev expand : ℕ → Slot → Work → Option Work
   expand _ (guest c) w = do
     f ← lookup entries c.id
-    ctx ← context_of declarations f c.generic_args
+    ctx ← context_of decls f c.generic_args
     visit ctx f.body w
   expand i _ w = elim (get_elem? image i) [
     | some (defined _ _ _ code) ↦ helpers code w
@@ -99,19 +98,19 @@ mod _ (entries : Table) (image : Image) where
 
 -- proc_exit and finish occupy indices 0 and 2. They are never ordinary
 -- MIR calls. Index 1 is main and the first direct helper starts at 3.
-abbrev pub resolve : Table → Image → ℕ → Option Slot
-resolve [] _ _ = none
-resolve ((main, bytes) ∷ rest) image index =
+abbrev pub resolve : Declarations → Table → Image → ℕ → Option Slot
+resolve _ [] _ _ = none
+resolve decls ((main, bytes) ∷ rest) image index =
     let root = guest (record { id = main; generic_args = [] }) in
-    find ((main, bytes) ∷ rest) image index index ([ support, root, support ], [ (1, root) ])
+    find decls ((main, bytes) ∷ rest) image index index ([ support, root, support ], [ (1, root) ])
 
-abbrev pub linked : Table → Image → ℕ → Slot → Bool
-linked entries image i target = matches (resolve entries image i) target
+abbrev pub linked : Declarations → Table → Image → ℕ → Slot → Bool
+linked decls entries image i target = matches (resolve decls entries image i) target
 
-pub exact : (entries : Table) (image : Image) (i : ℕ) (target : Slot)
-    → linked entries image i target ≡ true
-    → resolve entries image i ≡ some target
-exact entries image i target = check (resolve entries image i)
+pub exact : (decls : Declarations) (entries : Table) (image : Image) (i : ℕ) (target : Slot)
+    → linked decls entries image i target ≡ true
+    → resolve decls entries image i ≡ some target
+exact decls entries image i target = check (resolve decls entries image i)
   where
     check : (found : Option Slot) → matches found target ≡ true → found ≡ some target
     check none ok = absurd (false≢true ok)
@@ -124,9 +123,10 @@ exact entries image i target = check (resolve entries image i)
           ok
 
 -- Each call index has one identity, including all concrete arguments.
-pub unique : (entries : Table) (image : Image) (i : ℕ) (a b : Slot)
-    → linked entries image i a ≡ true
-    → linked entries image i b ≡ true
+pub unique : (decls : Declarations) (entries : Table) (image : Image) (i : ℕ) (a b : Slot)
+    → linked decls entries image i a ≡ true
+    → linked decls entries image i b ≡ true
     → a ≡ b
-unique entries image i a b left right =
-    some-injective a b (sym (exact entries image i a left) ∙ exact entries image i b right)
+unique decls entries image i a b left right =
+    some-injective a b
+      (sym (exact decls entries image i a left) ∙ exact decls entries image i b right)

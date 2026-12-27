@@ -8,6 +8,7 @@ rattle_binary(
     const_eval = True,
     proved = False,
     deps = [
+        "//compiler/backend/abi/layout",
         "//compiler/backend/bodies:mir_library",
         "//compiler/backend/codegen",
         "//compiler/backend/runtime",

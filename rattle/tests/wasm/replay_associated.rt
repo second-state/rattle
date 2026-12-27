@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: Apache-2.0
+
+trait Width {
+    type Word;
+}
+
+impl Width for u8 {
+    type Word = u32;
+}
+
+fn size<T: Width>() -> usize {
+    std::mem::size_of::<T::Word>()
+}
+
+fn main() -> u8 {
+    if size::<u8>() == 4 { 42 } else { 0 }
+}

@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: Apache-2.0
+
+trait Width {
+    fn first() -> u8;
+    fn both<U>() -> u8;
+}
+
+struct Pair<T>(T, u64);
+
+impl<T> Width for Pair<T> {
+    fn first() -> u8 { 0 }
+
+    fn both<U>() -> u8 {
+        if std::mem::size_of::<T>() == 4 && std::mem::size_of::<U>() == 8 { 42 } else { 0 }
+    }
+}
+
+fn choose<T: Width>() -> u8 {
+    T::both::<u64>()
+}
+
+fn main() -> u8 {
+    choose::<Pair<u32>>()
+}

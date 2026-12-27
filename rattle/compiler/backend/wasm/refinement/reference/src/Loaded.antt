@@ -1,11 +1,11 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- Check type and static declarations with the compiler's packed formats.
+-- Check type, impl and static declarations with the compiler's packed formats.
 -- Two rejected parsers cannot establish successful initialization.
 from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
 from Rattle.encoding.specs.File use read_all
 from Rattle.mir.specs.Formats.PackedPackedDeclaration use format
-from Rattle.mir.specs.Items use static_of, type_definition_of
+from Rattle.mir.specs.Items use impl_of, static_of, type_definition_of
 from Rattle.mir.types use item-Declaration as Declaration
 from RattleBehavior.Behavior use Source
 from RattleLanguage.Options use only_if, traverse
@@ -16,7 +16,7 @@ use RattleWasm.Machine
 from RattleWasm.Memory use empty
 from RattleWasm.Module use Bytes, Image, Segments
 from RattleWasm.Observation use Refines
-from RattleWasm.Packed use Item, Table, global, named
+from RattleWasm.Packed use Item, Table, global, implementation, named
 from RattleWasm.PageBudget use Basis
 use RattleWasm.Refusal
 from RattleWasm.Replay use sync
@@ -32,6 +32,7 @@ from std.Path use subst, ◌≡◌
 abbrev read : ℕ × Bytes → Option Item
 read row = elim (read_all format row.1) [
   | some (Declaration.«Type» t) ↦ some (named row.0 (type_definition_of t))
+  | some (Declaration.Impl item) ↦ some (implementation row.0 (impl_of item))
   | some (Declaration.Static item) ↦ only_if (eqb item.id row.0) (global (static_of item))
   | _ ↦ none
 ]
