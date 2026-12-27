@@ -553,7 +553,35 @@ fn main() -> u8 {
             reject_replay(theory, replay_claim(other, original, 64, 42), f"mismatched {label} width")
 
 
+def check_aggregate_calls(theory):
+    cases = [("zero", 47), ("short", 72), ("array", 112), ("words", 107),
+             ("borrow", 79), ("three", 102), ("quad", 74)]
+    with tempfile.TemporaryDirectory() as work:
+        for name, steps in cases:
+            source = ROOT / f"tests/wasm/replay_abi_{name}.rt"
+            module = Path(work) / f"{name}.wasm"
+            table, rows = compile_tables(source, module, 512)
+            if name == "array":
+                verify_replay(theory, module, table, 512, 42, budget=steps, exact=steps, source=source)
+            else:
+                verify_statics(theory, module, table, rows, 512, 42, budget=steps, source=source)
+            if name != "quad":
+                continue
+            # main observes only the first of four words. Independently
+            # change a parameter and a result without touching that word.
+            body = module.read_bytes()
+            for before, after, change in [
+                    ("20 03 10 03", "20 02 10 03", "a repeated third argument word"),
+                    ("20 07 0f", "20 06 0f", "a repeated third result word")]:
+                if body.count(bytes.fromhex(before)) != 1:
+                    raise SystemExit(f"unexpected multi-value code for {change}")
+                module.write_bytes(body.replace(bytes.fromhex(before), bytes.fromhex(after)))
+                check_modes(module, 42, trap=False)
+                reject_replay(theory, static_claim(module, table, rows, 512, 42), change)
+
+
 def check_aggregates(theory):
+    check_aggregate_calls(theory)
     with tempfile.TemporaryDirectory() as work:
         folder = Path(work)
         # A nonzero copy between live blocks uses 8, 4, 2 and 1 bytes,

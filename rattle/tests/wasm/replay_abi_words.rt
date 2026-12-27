@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#[derive(Drop)]
+struct Pair {
+    low: u64,
+    high: u64,
+}
+
+fn keep<T>(x: T) -> T {
+    x
+}
+
+fn result(x: Pair, n: u8, y: Pair) -> u8 {
+    if x.low == 1 && x.high == 2 && y.high == 3 && y.low == 4 { n } else { 0 }
+}
+
+fn main() -> u8 {
+    result(keep(Pair { low: 1, high: 2 }), 42, keep(Pair { low: 4, high: 3 }))
+}

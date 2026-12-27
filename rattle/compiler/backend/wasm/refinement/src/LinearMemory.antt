@@ -31,6 +31,14 @@ abbrev pub ByteImage : Byte → ℕ → Type 0
 ByteImage uninit _ = Unit
 ByteImage (byte number _) actual = actual ≡ number % 256
 
+abbrev pub matches : Byte → ℕ → Bool
+matches uninit _ = true
+matches (byte n _) value = eqb value (n % 256)
+
+pub represents : (b : Byte) (x : ℕ) → matches b x ≡ true → ByteImage b x
+represents uninit _ _ = tt
+represents (byte _ _) _ ok = grind_qf
+
 -- Unmapping part of a block releases exactly those addresses. The rest
 -- still belongs to the original block, even if a new mapping fills a hole.
 abbrev pub released : List Range → ℕ → Bool

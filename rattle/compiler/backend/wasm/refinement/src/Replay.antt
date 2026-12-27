@@ -2,13 +2,12 @@
 
 -- Bounded execution of the two machines. The only hints are the bases
 -- of fresh allocations. A successful replay derives a simulation path.
-from Prim.Native.Nat use zero, suc, ℕ, ◌%◌, ◌+◌, ◌<◌
+from Prim.Native.Nat use zero, suc, ℕ, ◌+◌, ◌<◌
 from RattleBehavior.Behavior use Source, StartsIn
 from RattleDenotation.Program use Program
 from RattleLanguage.Options use all, bind, only_if
 from RattleLanguage.Proofs.Options use All, all_at, bind_found, only_if_found
 from RattleLanguage.Types use Declarations
-from RattleLanguage.Value use Byte, byte, uninit
 from RattleMachine.Machine use State, halted, running
 from RattleMachine.Thread use at_node
 from RattleMemory.Memory use Block
@@ -18,29 +17,23 @@ from RattleWasm.Divergence use ProgressFor, progress
 use RattleWasm.Entry
 from RattleWasm.Execution use Gives, exit_of, outcome
 from RattleWasm.Invariant use MemoryRelation, Relation
-from RattleWasm.LinearMemory use BlockImage, ByteImage, released
+from RattleWasm.LinearMemory use BlockImage, matches, released, represents
 from RattleWasm.Machine use Frame, Image, State as Wasm, Store, active, run, step
 from RattleWasm.Memory use Memory, fits
+from RattleWasm.Module use call, defined, defined_full, return
 from RattleWasm.Packed use Table
 from RattleWasm.Placement use Bases, infer, propose, supplied
 from RattleWasm.ReplayEvent use Action, Transfer, decide, idle, move, reject, wait
-from RattleWasm.ReplayMir use Policy, PolicyFor, Separated, serial
+from RattleWasm.ReplayMir use Policy, PolicyFor, Separated, immediate, serial
 from RattleWasm.Serial use BatchFor, TraceMode, moves, silent_only
 from RattleWasm.Simulation use Path, allowed, completed, last, segment, simulate_path
 from RattleWasm.Status use expected
-from native.Bool use all_below, eqb, leb, of_all_below
+from native.Bool use all_below, leb, of_all_below
+from native.List use get_elem?
 from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, none-ne-some, some, some-injective
 from std.Path use refl, subst, ◌≡◌
-
-abbrev matches : Byte → ℕ → Bool
-matches uninit _ = true
-matches (byte n _) value = eqb value (n % 256)
-
-represents : (b : Byte) (x : ℕ) → matches b x ≡ true → ByteImage b x
-represents uninit _ _ = tt
-represents (byte _ _) _ ok = grind_qf
 
 abbrev pub same_byte : Memory → Block → ℕ → Bool
 same_byte mem b i =
@@ -90,6 +83,20 @@ image_at (running ts w) (active st f back) apart ok =
     }
 image_at _ (active _ _ _) _ bad = absurd (false≢true bad)
 image_at _ _ _ bad = absurd (false≢true bad)
+
+-- A callee with no prologue needs the frame reservation at the call.
+-- Guarded functions keep a separate turn, including overflow prefixes.
+abbrev pub schedule :
+    {mode : TraceMode} {p : Program} → PolicyFor mode p → Image → Wasm → PolicyFor mode p
+schedule policy image (active _ f _) = elim f.code [
+  | call i ∷ _ ↦ elim (get_elem? image i) [
+    | some (defined _ _ false (return ∷ _)) ↦ immediate policy
+    | some (defined_full _ _ _ [] (return ∷ _)) ↦ immediate policy
+    | _ ↦ policy
+  ]
+  | _ ↦ policy
+]
+schedule policy _ _ = policy
 
 abbrev pub action : Declarations → Table → Image → ℕ → Bases → State → Wasm → Transfer → Action
 action decls entries code fuel bases (running [ t ] w) (active st f back) pending =
@@ -161,7 +168,7 @@ scan _ _ _ _ zero _ _ (cursor idle (supplied []) m) = some m
 scan _ _ _ _ zero _ _ _ = none
 scan {p = p} check policy entries code (suc n) delay st (cursor pending bases m) = force st λ s.
     let tick = expose m λ current.
-      guarded check policy.take delay bases current s
+      guarded check (schedule policy code s).take delay bases current s
         (action p.declarations entries code n bases current s pending) in
     bind tick (scan check policy entries code n true (step code s))
 
@@ -252,7 +259,7 @@ mod _ {mode : TraceMode} {p : Program} {code : Image} (c : ContinuationFor mode 
     mod _ (bases : Bases) (m end : State) where
       extend : (s : Wasm) (delay : Bool) (next : Cursor → Option State) (a : Action)
           → Separated m
-          → bind (follow policy.take delay bases m s a) next ≡ some end
+          → bind (follow (schedule policy code s).take delay bases m s a) next ≡ some end
           → ((left : Transfer) (bs : Bases) (x : State)
               → Separated x
               → next (cursor left bs x) ≡ some end
@@ -261,14 +268,15 @@ mod _ {mode : TraceMode} {p : Program} {code : Image} (c : ContinuationFor mode 
       extend s true next (wait pending) apart ok tail =
           let more = tail pending bases m apart ok in (suc more.0, more.1)
       extend (active st f back) delay next (move base rest pending) apart ok tail =
+          let chosen = schedule policy code (active st f back) in
           let check = sync m st.memory in
-          let tick = follow policy.take delay bases m (active st f back) (move base rest pending) in
+          let tick = follow chosen.take delay bases m (active st f back) (move base rest pending) in
           let found = bind_found tick next ok in
           let save = λ (x : State). some (cursor pending rest x) in
-          let guard = bind_found (only_if check tt) (λ _. bind (policy.take base m) save) found.1 in
+          let guard = bind_found (only_if check tt) (λ _. bind (chosen.take base m) save) found.1 in
           let good = (only_if_found check tt guard.1).0 in
-          let result = bind_found (policy.take base m) save guard.2 in
-          let proof = policy.sound base m result.0 result.1 in
+          let result = bind_found (chosen.take base m) save guard.2 in
+          let proof = chosen.sound base m result.0 result.1 in
           let same = some-injective (cursor pending rest result.0) found.0 result.2 in
           let more = tail pending rest result.0 (proof.1 apart) (rw same found.2) in
           begin {after = result.0} delay (image_at m (active st f back) apart good) proof.0 more.0

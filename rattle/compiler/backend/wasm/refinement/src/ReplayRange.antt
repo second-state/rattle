@@ -13,7 +13,7 @@ from RattleWasm.Packed use Table
 from RattleWasm.Placement use Bases, infer, supplied
 from RattleWasm.Replay use
     Cursor, Guard, action, cursor, exposed, forced, guarded, present, replay_with, same_byte, scan,
-    sync
+    schedule, sync
 from RattleWasm.ReplayEvent use Action, idle, move, wait
 from RattleWasm.ReplayMir use PolicyFor
 from RattleWasm.Serial use TraceMode
@@ -138,7 +138,7 @@ mod _ {a b c : Guard} (unite : Combine a b c) (end : State) where
         let next = λ (g : Guard). scan g policy entries code n true (step code s) in
         let plan = action p.declarations entries code n bases m s pending in
         rw (forced s _, exposed m _)
-          (agree policy.take delay bases m s plan (next a) (next b) (next c)
+          (agree (schedule policy code s).take delay bases m s plan (next a) (next b) (next c)
             (join n true (step code s)) (rw (forced s _, exposed m _) at x)
             (rw (forced s _, exposed m _) at y))
 

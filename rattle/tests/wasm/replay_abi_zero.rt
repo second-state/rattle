@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#[derive(Drop)]
+struct Empty;
+
+fn keep<T>(x: T) -> T { x }
+
+fn answer(_x: Empty, n: u8, _y: ()) -> u8 { n }
+
+fn main() -> u8 {
+    answer(keep(Empty), 42, keep(()))
+}

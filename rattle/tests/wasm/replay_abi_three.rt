@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#[derive(Drop)]
+struct Triple {
+    first: u64,
+    second: u64,
+    third: u64,
+}
+
+trait Step {
+    fn step(self, amount: u64) -> Self;
+}
+
+impl Step for Triple {
+    fn step(self, amount: u64) -> Triple {
+        Triple { first: self.first + amount, second: self.second, third: self.third }
+    }
+}
+
+fn apply<T: Step>(v: T) -> T {
+    v.step(5)
+}
+
+fn main() -> u8 {
+    let value = apply(Triple { first: 37, second: 2, third: 3 });
+    if value.first == 42 { 42 } else { 0 }
+}

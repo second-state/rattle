@@ -1,0 +1,152 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Guest call convention. Signatures list components in source order.
+-- The operand stack puts the final word of the final argument on top.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Options use bind, repeat, ◌>>=◌
+from RattleLanguage.Syntax use Ty, u16, u32, u64, u8
+from RattleLanguage.Types use Concrete, Declarations, array_of, instance_of, scalar
+from RattleLanguage.Value use Value, aggregate, bool, int, ptr, to_bits, uninit, unit
+from RattleWasm.LinearMemory use ByteImage, matches, represents
+from RattleWasm.Machine use Image, Stack
+from RattleWasm.Module use LocalType, i32_local, i64_local, signature
+from native.Bool use all_below, eqb, leb, ltb, of_all_below
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, [], map, reverse, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- A small aggregate is its MIR memory image in up to four i64s.
+-- Interior padding is unconstrained. Bytes beyond its end must be zero.
+abbrev octet : ℕ → ℕ → ℕ
+octet x i = (x / 256 ^ i) % 256
+
+mod _ (bytes : Bytes) (size start x : ℕ) where
+  abbrev check : ℕ → Bool
+  check i =
+      cond (ltb (start + i) size) (matches (bytes (start + i)) (octet x i)) (eqb (octet x i) 0)
+
+  abbrev packed : Bool
+  packed = all_below 8 check
+
+  pub in_word :
+      packed ≡ true → (i : ℕ) → i < 8 → start + i < size → ByteImage (bytes (start + i)) (octet x i)
+  in_word ok i small inside =
+      let here = of_all_below 8 check ok i small in
+      represents (bytes (start + i)) (octet x i) (grind_qf only (here, inside))
+
+  pub past_end : packed ≡ true → (i : ℕ) → i < 8 → ltb (start + i) size ≡ false → octet x i ≡ 0
+  past_end ok i small outside =
+      let here = of_all_below 8 check ok i small in grind_qf only (here, outside)
+
+abbrev Component : Type 0
+Component = LocalType × (ℕ → Bool)
+
+-- Keep the component list in operand stack order.
+abbrev chunks : Bytes → ℕ → ℕ → List Component
+chunks _ _ zero = []
+chunks bytes size (suc n) = (i64_local, packed bytes size (8 * n)) ∷ chunks bytes size n
+
+abbrev count : ℕ → ℕ
+count size = (size + 7) / 8
+
+abbrev single : LocalType → ℕ → Option (List Component)
+single t x = some [ (t, eqb x) ]
+
+mod _ (decls : Declarations) where
+  abbrev small : Concrete → Option Layout
+  small t = bind (layout_of decls t) λ l. cond (leb l.size 32) (some l) none
+
+  abbrev components : Value → Option (List Component)
+  components unit = some []
+  components (bool b) = single i32_local (cond b 1 0)
+  components (int u8 n) = single i32_local (to_bits u8 n)
+  components (int u16 n) = single i32_local (to_bits u16 n)
+  components (int u32 n) = single i32_local (to_bits u32 n)
+  components (int u64 n) = single i64_local (to_bits u64 n)
+  components (ptr p) = single i64_local p.address
+  components (aggregate t variant fields) = do
+    l ← small t
+    bytes ← l.encode 0 (aggregate t variant fields)
+    some (chunks bytes l.size (count l.size))
+  components _ = none
+
+  abbrev parameters : List Value → Option (List Component)
+  parameters [] = some []
+  parameters (v ∷ vs) = do xs ← components v; ys ← parameters vs; some (xs ++ ys)
+
+  abbrev words : Concrete → Option (List LocalType)
+  words t = bind (small t) λ l. some (repeat (count l.size) i64_local)
+
+  abbrev results : Concrete → Option (List LocalType)
+  results (scalar Ty.unit) = some []
+  results (scalar Ty.bool) = some [ i32_local ]
+  results (scalar (Ty.int u8)) = some [ i32_local ]
+  results (scalar (Ty.int u16)) = some [ i32_local ]
+  results (scalar (Ty.int u32)) = some [ i32_local ]
+  results (scalar (Ty.int u64)) = some [ i64_local ]
+  results (scalar Ty.non_null) = some [ i64_local ]
+  results (scalar Ty.raw_pointer) = some [ i64_local ]
+  results (array_of t n) = words (array_of t n)
+  results (instance_of id args) = words (instance_of id args)
+  results _ = none
+
+abbrev same : List LocalType → List LocalType → Bool
+same [] [] = true
+same (i32_local ∷ xs) (i32_local ∷ ys) = same xs ys
+same (i64_local ∷ xs) (i64_local ∷ ys) = same xs ys
+same _ _ = false
+
+abbrev top : List Component → Stack → Bool
+top [] _ = true
+top (c ∷ cs) (x ∷ xs) = c.1 x && top cs xs
+top _ _ = false
+
+-- Recover any component of the checked image, even with other
+-- arguments or an unrelated operand stack below it.
+mod _ (bytes : Bytes) (size : ℕ) (rest : List Component) where
+  pub word_at : (n : ℕ) (stack : Stack)
+      → top (chunks bytes size n ++ rest) stack ≡ true
+      → (i : ℕ) → i < n
+      → (x : ℕ) × (get_elem? stack i ≡ some x) × (packed bytes size (8 * (n - suc i)) x ≡ true)
+  word_at zero _ _ _ impossible = absurd omega
+  word_at (suc _) [] bad _ _ = absurd (false≢true bad)
+  word_at (suc n) (x ∷ xs) ok zero _ =
+      let here : packed bytes size (8 * n) x ≡ true = grind_qf only ok in
+      let shift : suc n - 1 ≡ n = omega in (x, refl, rw shift here)
+  word_at (suc n) (x ∷ xs) ok (suc i) bound =
+      let next : top (chunks bytes size n ++ rest) xs ≡ true = grind_qf only ok in
+      let found = word_at n xs next i omega in
+      let shift : suc n - suc (suc i) ≡ n - suc i = omega in (found.0, found.1, rw shift found.2)
+
+mod _ (decls : Declarations) where
+  abbrev pub calling : Image → ℕ → List Value → Concrete → Stack → Bool
+  calling image index args output stack = elim (bind (get_elem? image index) signature) [
+    | some (params, result) ↦ elim (parameters decls (reverse args)) [
+      | some values ↦ elim (results decls output) [
+        | some types ↦
+            same (reverse params) (map (λ x. x.0) values) && same result types && top values stack
+        | none ↦ false
+      ]
+      | none ↦ false
+    ]
+    | none ↦ false
+  ]
+
+  abbrev pub result : Value → ℕ → Stack → Bool
+  result v n stack = elim (components decls v) [
+    | some [] ↦ elim stack [ [] ↦ eqb n 0 | _ ↦ false ]
+    | some values ↦ eqb n (length values) && top values stack
+    | none ↦ false
+  ]
+
+-- An unconstrained padding byte inside an object has different rules
+-- from the first byte beyond it, even in the same Wasm word.
+padding : packed (λ _. uninit) 2 0 256 ≡ true
+padding = refl
+
+outside : packed (λ _. uninit) 1 0 256 ≡ false
+outside = refl

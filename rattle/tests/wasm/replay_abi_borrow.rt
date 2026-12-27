@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#[derive(Drop)]
+struct Borrowed<'a> {
+    pointer: &'a mut u8,
+    extra: u8,
+}
+
+fn keep<T>(v: T) -> T {
+    v
+}
+
+fn main() -> u8 {
+    let mut slot = 37u8;
+    let value = keep(Borrowed { pointer: &mut slot, extra: 5 });
+    *value.pointer = *value.pointer + value.extra;
+    slot
+}

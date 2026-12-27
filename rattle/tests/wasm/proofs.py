@@ -117,7 +117,7 @@ def main():
                                       "RattleWasm.StackCall", "RattleWasm.WideWord", "RattleWasm.Wide",
                                       "RattleWasm.DynamicMir", "RattleWasm.Data", "RattleWasm.Statics",
                                       "RattleWasm.Growth", "RattleWasm.GrowthCheck", "RattleWasm.ReplayMir",
-                                      "RattleWasm.Instances", "RattleWasm.ReplayEvent",
+                                      "RattleWasm.Instances", "RattleWasm.Abi", "RattleWasm.ReplayEvent",
                                       "RattleWasm.Replay", "RattleWasm.Trap",
                                       "RattleWasm.Placement", "RattleWasm.Serial", "RattleWasm.Divergence",
                                       "RattleWasm.Recursion", "RattleWasm.Descend",
@@ -147,6 +147,7 @@ def main():
     reject_change("machine", "GrowthCheck", "put overwritten 12288 37",
                   "put overwritten 12287 37", "after_hole")
     reject_change("machine", "Machine", "x ∷ take n xs", "x ∷ take 0 xs", "two_results")
+    reject_change("machine", "Abi", "eqb (octet x i) 0", "true", "outside")
     reject_change("machine", "ReplayEvent", "classify memory_grow = barrier",
                   "classify memory_grow = silent", "growth_barrier")
     reject_change("machine", "ReplayEvent", "classify memory_copy = barrier",

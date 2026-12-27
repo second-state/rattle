@@ -30,7 +30,7 @@ from RattleWasm.Packed use Item, Table
 from RattleWasm.PageBudget use Basis, Permits, assess, charge, sample
 from RattleWasm.Placement use infer
 from RattleWasm.Replay use
-    ContinuationFor, action, expose, exposed, force, forced, gives, prefix, replay_with
+    ContinuationFor, action, expose, exposed, force, forced, gives, prefix, replay_with, schedule
 from RattleWasm.ReplayEvent use Action, Transfer, idle, move, reject, wait
 from RattleWasm.ReplayMir use Separated, tracing
 from RattleWasm.Serial use moves, recorded
@@ -333,17 +333,18 @@ mod _ (mode : Basis) (src : Source) (entries : Table) (code : Image) (index : Ho
   abbrev charged : Wasm → Meter → Behavior
   charged s m t = assess mode (watch code index s m t)
 
-  abbrev take : State → ℕ → Action → Option Cursor
-  take m prior (wait rest) = some (cursor rest prior m)
-  take m prior (move base _ pending) =
-      bind ((tracing src.program).take base m) λ b. some (cursor pending (add src m prior base) b)
-  take _ _ reject = none
+  abbrev take : Wasm → State → ℕ → Action → Option Cursor
+  take _ m prior (wait rest) = some (cursor rest prior m)
+  take s m prior (move base _ pending) =
+      bind ((schedule (tracing src.program) code s).take base m)
+        λ b. some (cursor pending (add src m prior base) b)
+  take _ _ _ reject = none
 
   abbrev walk : ℕ → Wasm → Meter → Cursor → Option State
   walk zero _ _ (cursor _ _ m) = some m
   walk (suc n) st acc (cursor pending prior m) = force st λ s. pin acc.pending acc λ counts.
       let tick = expose m λ current. bind (only_if (valid mode src counts prior current s) tt) λ _.
-        take current prior (
+        take s current prior (
           pick n current
             (action src.program.declarations entries code n infer current s pending)) in
       bind tick (walk n (step code s) (observe index s counts))
@@ -377,22 +378,24 @@ mod _ (mode : Basis) (src : Source) (entries : Table) (code : Image) (index : Ho
               λ maps. covered sizes maps λ _. false,
               λ k. omega (covered sizes (at_most k) (takes_at_most src.config k)))
 
-    extend : (m : State) (prior : ℕ) (plan : Action) (body : Behavior) (rec : Cursor → Option State)
-        → bind (take m prior plan) rec ≡ some (last n sizes)
+    extend :
+        (s : Wasm) (m : State) (prior : ℕ) (plan : Action) (body : Behavior)
+        (rec : Cursor → Option State)
+        → bind (take s m prior plan) rec ≡ some (last n sizes)
         → ((rest : Transfer) (fee : ℕ) (b : State)
             → rec (cursor rest fee b) ≡ some (last n sizes)
             → Schedule src b fee body)
         → Schedule src m prior body
-    extend m prior (wait rest) body rec ok more = more rest prior m ok
-    extend m prior (move base _ pending) body rec ok more =
-        let policy = tracing src.program in
+    extend s m prior (wait rest) body rec ok more = more rest prior m ok
+    extend s m prior (move base _ pending) body rec ok more =
+        let policy = schedule (tracing src.program) code s in
         let fee = add src m prior base in
-        let tick = bind_found (take m prior (move base infer pending)) rec ok in
+        let tick = bind_found (take s m prior (move base infer pending)) rec ok in
         let found = bind_found (policy.take base m) (λ b. some (cursor pending fee b)) tick.1 in
         let same = some-injective (cursor pending fee found.0) tick.0 found.2 in
         batch (policy.sound base m found.0 found.1).0 (within src m prior base)
           (more pending fee found.0 (rw same tick.2))
-    extend _ _ reject _ _ bad _ = absurd (none-ne-some (last n sizes) bad)
+    extend _ _ _ reject _ _ bad _ = absurd (none-ne-some (last n sizes) bad)
 
     sound : (ticks : ℕ) (s : Wasm) (counts : Meter) (pending : Transfer) (prior : ℕ) (m : State)
         → audit ticks s counts pending prior m ≡ some (last n sizes)
@@ -406,12 +409,12 @@ mod _ (mode : Basis) (src : Source) (entries : Table) (code : Image) (index : Ho
         let test = valid mode src counts prior m s in
         let plan = pick k m (action src.program.declarations entries code k infer m s pending) in
         let rec = walk k (step code s) (observe index s counts) in
-        let tick = bind_found (bind (only_if test tt) λ _. take m prior plan) rec ok in
-        let guard = bind_found (only_if test tt) (λ _. take m prior plan) tick.1 in
-        let ready : bind (take m prior plan) rec ≡ some (last n sizes) = rw guard.2 tick.2 in
+        let tick = bind_found (bind (only_if test tt) λ _. take s m prior plan) rec ok in
+        let guard = bind_found (only_if test tt) (λ _. take s m prior plan) tick.1 in
+        let ready : bind (take s m prior plan) rec ≡ some (last n sizes) = rw guard.2 tick.2 in
         let live = valid_at mode src counts prior m s (only_if_found test tt guard.1).0 in
         pause live (
-          extend m prior plan (charged (step code s) (observe index s counts)) rec ready
+          extend s m prior plan (charged (step code s) (observe index s counts)) rec ready
             λ rest fee b next.
               sound k (step code s) (observe index s counts) rest fee b next exit measured)
 

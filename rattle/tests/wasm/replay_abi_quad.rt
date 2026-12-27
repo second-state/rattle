@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#[derive(Drop)]
+struct Words {
+    first: u64,
+    second: u64,
+    third: u64,
+    fourth: u64,
+}
+
+fn keep(val: Words) -> Words { val }
+
+fn main() -> u8 {
+    let val = keep(Words { first: 1, second: 2, third: 3, fourth: 4 });
+    if val.first == 1 { 42 } else { 0 }
+}

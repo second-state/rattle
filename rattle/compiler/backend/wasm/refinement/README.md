@@ -525,9 +525,27 @@ Replay schedules one complete MIR request at the first matching instruction. It 
 
 ### Passing wide values across calls
 
-The encoder and call checker share [the same signature](src/Module.antt), including ordered parameter and result types. Projected scalar MIR calls return at most one value. Runtime helpers may return multiple values. In this fragment booleans, `u8`, `u16` and `u32` use i32. Pointers, `usize` and `u64` use i64. The target uses 64-bit pointer values even though Wasm loads and stores consume a 32-bit effective address. The model assumes a validated module and stores raw bit patterns on the operand stack.
+The encoder and call checker share [the same signature](src/Module.antt), including ordered parameter and result types. Scalar MIR calls return at most one value. Small aggregates and runtime helpers can return multiple values. In this fragment booleans, `u8`, `u16` and `u32` use i32. Pointers, `usize` and `u64` use i64. The target uses 64-bit pointer values even though Wasm loads and stores consume a 32-bit effective address. The model assumes a validated module and stores raw bit patterns on the operand stack.
 
 [The scaled-index example](../../../../tests/wasm/replay_scaled.rt) calls a helper with `(i64, i32) → i64`. Its returned index selects the second word of a two-element array. The compiler multiplies the index by four with `i64.shl`, adds the base and narrows the address. Replay checks both the store and the load at that address. Other tests pass a caller pointer through a `u16` swap and a `u64` overwrite. Two negative cases keep all numeric values and exit 42 unchanged but change just a parameter width or just the result width.
+
+### Passing aggregates across calls
+
+[Abi.antt](src/Abi.antt) checks the call signature, the actual operands and the results consumed by a return. For arrays and named aggregates up to 32 bytes it asks the MIR layout for the size and encoded bytes. Each eight-byte chunk becomes one little-endian i64. The final chunk of the final argument is on top of the Wasm operand stack. `word_at` locates each checked word above any other operands. `in_word` relates its bytes to the same `ByteImage` as linear memory, including unconstrained uninitialized padding. `past_end` requires zeroes after the end of the value. MIR keeps the provenance of any pointer fields.
+
+A unit or zero-sized value takes no parameter or result slots. A leaf returning such a value can start with `return`. [Replay](src/Replay.antt) detects this case from the callee body. [The scheduler](src/ReplayMir.antt) combines the call and its actual frame reservation into one batch, with a separate synchronization at the return. Functions starting with a guard retain a separate reservation for the overflow proof.
+
+| Program | Call boundary | Steps |
+|---|---|---:|
+| [Unit and empty struct](../../../../tests/wasm/replay_abi_zero.rt) | Two empty results and a single nonempty argument | 47 |
+| [Reordered fields](../../../../tests/wasm/replay_abi_short.rt) | One word including padding | 72 |
+| [Eleven-byte array](../../../../tests/wasm/replay_abi_array.rt) | Two words with five zero bytes after the array | 112 |
+| [Two pairs and a byte](../../../../tests/wasm/replay_abi_words.rt) | Two i64s on each side of an i32 parameter | 107 |
+| [Mutable borrow](../../../../tests/wasm/replay_abi_borrow.rt) | A returned pointer field updates the caller's live byte | 79 |
+| [Trait receiver](../../../../tests/wasm/replay_abi_three.rt) | Three words through both a generic function and a method | 102 |
+| [Four words](../../../../tests/wasm/replay_abi_quad.rt) | A change to the unused fourth parameter or result word still exits 42 and fails replay | 74 |
+
+The compiler passes larger aggregates through memory. Relating their implicit address arguments and caller-owned return slots to MIR remains open.
 
 ### Refusing a frame reservation
 
@@ -702,6 +720,8 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] Exercise an eight-byte computed-pointer store through the generic `ByteAccess` transition.
 - [x] Certify the complete dynamic-array run from the compiler's packed MIR to the exact Wasm file, including the computed byte returned to the host.
 - [x] Link a variable function list with [mixed i32 and i64 signatures](#passing-wide-values-across-calls) and locals into the full `proc_exit` binary. Check the code of both branches on each build.
+- [x] Check [small aggregate parameters and results](#passing-aggregates-across-calls), including zero-sized values, mixed widths and returned pointers.
+- [ ] Relate the indirect calling convention for aggregates larger than 32 bytes to MIR values.
 - [x] [Prove return and overflow bounds](#proving-bounds-for-recursive-calls) for pure calls that descend one rank at each recursive branch.
 - [x] [Compose proved calls with replay](#composing-replay-with-call-proofs) across live memory and multiple call sites in a returning command.
 - [x] [Compose a stack refusal with returning calls](#composing-replay-with-call-proofs) and derive the overflow behavior of the complete command.

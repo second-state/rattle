@@ -5,11 +5,11 @@
 -- come from the program, the denotation and the current world.
 from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
 from RattleDenotation.Operations use
-    Request, RequestAnswer, for_tables, on_world, plain, remap_pages, reserve
+    Request, RequestAnswer, for_frame, for_tables, on_world, plain, remap_pages, reserve
 from RattleDenotation.Program use Program, enter
 from RattleLanguage.MemoryOp use
     MemoryAnswer, MemoryOp, allocate_stack, find_static, load, map_pages, store, unmap_pages
-from RattleLanguage.Options use bind
+from RattleLanguage.Options use bind, only_if
 from RattleLanguage.Proofs.Options use bind_found
 from RattleLanguage.Value use Pointer
 from RattleMachine.Fairness use passed_over
@@ -190,6 +190,28 @@ pub record PolicyFor (mode : TraceMode) (p : Program) : Type 0 where
   pub sound : (base : ℕ) (m after : State)
       → take base m ≡ some after
       → BatchFor mode p m after × (Separated m → Separated after)
+
+-- A leaf returning no components can begin with the return instruction.
+-- Consume its real frame reservation in the call batch. No other request
+-- may share that slot and both steps keep their original history.
+mod _ {mode : TraceMode} {p : Program} (policy : PolicyFor mode p) where
+  abbrev frame : State → Bool
+  frame (running [ at_node (op (inl (reserve for_frame)) _) _ ] _) = true
+  frame _ = false
+
+  abbrev enter_frame : State → Option State
+  enter_frame m = bind (only_if (frame m) tt) λ _. policy.take 0 m
+
+  abbrev pub immediate : PolicyFor mode p
+  immediate = record {
+    take = λ base m. bind (policy.take base m) enter_frame;
+    sound = λ base m end ok.
+        let first = bind_found (policy.take base m) enter_frame ok in
+        let tick = policy.sound base m first.0 first.1 in
+        let more = bind_found (only_if (frame first.0) tt) (λ _. policy.take 0 first.0) first.2 in
+        let next = policy.sound 0 first.0 end more.2 in
+        (append tick.0 next.0, λ apart. next.1 (tick.1 apart));
+  }
 
 abbrev pub single_turn : (mode : TraceMode) (p : Program) → PolicyFor mode p
 single_turn mode p = record {

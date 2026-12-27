@@ -100,6 +100,8 @@ The [execution replay proof](refinement/README.md#replaying-a-compiled-command) 
 
 For [commands with statics](refinement/README.md#loading-statics-and-active-data-segments), all three replay outcomes check the packed initializers and the complete active data section. The MIR loader and the Wasm model must agree on every initialized byte, including bytes the command never reads. Returning and overflowing commands can also use proved recursive calls.
 
+[Aggregate calls](refinement/README.md#passing-aggregates-across-calls) check zero to four i64 words per value against the MIR layout, including mixed signatures and calls returning a pointer field.
+
 [Named aggregates](refinement/README.md#checking-named-type-layouts) carry their packed type definitions into the MIR layout engine. Replay checks field accesses on the stack, in static data and in mapped memory, including nested generic fields and explicit field reordering.
 
 For [aggregate copies](refinement/README.md#copying-an-aggregate-across-live-blocks), replay matches one MIR access to a sequence of Wasm loads or stores. It checks every part's width and effective address, including writes that leave the bytes unchanged.
