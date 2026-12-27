@@ -482,7 +482,27 @@ def check_silence(module, source, prefix, period):
     print("All three WasmEdge modes remained silent during bounded observation.")
 
 
+def check_integers(theory):
+    with tempfile.TemporaryDirectory() as work:
+        for name, steps in [("bits32", 128), ("bits64", 130), ("zeros", 144),
+                            ("rotate", 121), ("casts", 60), ("boundary", 105), ("signed_arg", 51)]:
+            source = ROOT / f"tests/wasm/replay_{name}.rt"
+            module = Path(work) / f"{name}.wasm"
+            table = compile_projected(source, module, 512)
+            verify_replay(theory, module, table, 512, 42, budget=steps, exact=steps, source=source)
+            if name != "bits32":
+                continue
+            # Keep the file and replace the MIR's u32 bitwise OR by AND.
+            key = list(table)[1]
+            before = bytes.fromhex("02 0b 06 02 00 00 01 06 02 04")
+            if table[key].count(before) != 1:
+                raise SystemExit("expected x | 4 in projected MIR")
+            table[key] = table[key].replace(before, before.replace(b"\x0b", b"\x0a"))
+            reject_replay(theory, replay_claim(module, table, 512, 42), "a different MIR bit operation")
+
+
 def check_widths(theory):
+    check_integers(theory)
     # Three unary helpers differ only in parameter or result width.
     widths = """fn narrow(x: u32) -> u32 {
     if x == 7 { 42 } else { 1 }
@@ -1256,7 +1276,34 @@ def check_raw_places(theory):
         reject_replay(theory, replay_claim(module, stricter, 512, 42), "an aligned MIR load at offset one")
 
 
+def check_switches(theory):
+    with tempfile.TemporaryDirectory() as work:
+        for name, steps in [("opt", 69), ("option_at", 75), ("niche", 106),
+                            ("dense", 164), ("dense64", 92), ("fold", 41),
+                            ("foldcmp", 41), ("reassigned", 83)]:
+            source = ROOT / f"tests/wasm/replay_{name}.rt"
+            module = Path(work) / f"{name}.wasm"
+            table, rows = compile_tables(source, module, 512)
+            if rows:
+                verify_statics(theory, module, table, rows, 512, 42, budget=steps, source=source)
+            else:
+                verify_replay(theory, module, table, 512, 42, budget=steps, exact=steps, source=source)
+            if name != "dense":
+                continue
+            # Key 13 normally calls other(). Direct the table entry to
+            # the default arm, which returns the same byte without a call.
+            body = module.read_bytes()
+            targets = bytes.fromhex("0e 05 00 03 00 01 02 03")
+            if body.count(targets) != 1:
+                raise SystemExit("expected a branch table with a hole at 11")
+            module.write_bytes(body.replace(targets, bytes.fromhex("0e 05 00 03 00 03 02 03")))
+            check_modes(module, 42, trap=False)
+            reject_replay(theory, replay_claim(module, table, 512, 42),
+                          "a branch table bypassing the selected arm's call")
+
+
 def check_records(theory):
+    check_switches(theory)
     with tempfile.TemporaryDirectory() as work:
         module = Path(work) / "record.wasm"
         for name, count, steps in [("record", 1, 65), ("static_record", 2, 39),

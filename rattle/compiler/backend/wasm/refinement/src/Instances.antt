@@ -3,21 +3,22 @@
 -- Index the statically resolved calls in the packed bodies by concrete instance.
 -- The compiler assigns numbers on discovery, then compiles the newest
 -- waiting instance first. Distinct types can share a Wasm signature.
-from Prim.Native.Nat use suc, zero, ℕ
-from RattleDenotation.Context use Context
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from RattleDenotation.Context use Context, concrete, type_layout
 from RattleDenotation.Denotation use context_of
 from RattleDenotation.Expressions use read_callee
-from RattleLanguage.Options use bind, ◌>>=◌
+from RattleLanguage.Options use any, bind, ◌>>=◌
 from RattleLanguage.Syntax use
-    Body, Statement, assign, block, call, intrinsic, loop, map_pages, remap_pages, skip,
-    unmap_pages, with_storage, ◌⨾◌
-from RattleLanguage.Types use Declarations, compare_concrete, compare_numbers
-from RattleLanguage.Value use Callee
+    Arms, BinaryOp, Body, Function, Operand, Rvalue, Statement, Ty, align_of, arm, assign, binary,
+    block, call, constant, copy, eq, intrinsic, loop, lt, map_pages, ne, operand, otherwise,
+    remap_pages, size_of, skip, switch, unmap_pages, with_storage, ◌⨾◌
+from RattleLanguage.Types use Declarations, compare_concrete, compare_numbers, scalar
+from RattleLanguage.Value use Callee, is_signed
 from RattleWasm.Module use Code, Image, Instruction, defined, defined_full
 from RattleWasm.Packed use Table, lookup
-from native.Bool use eqb, ltb
+from native.Bool use eqb, leb, ltb
 from native.List use get_elem?, length
-from std.Bool use Bool, cond, false, false≢true, true
+from std.Bool use Bool, cond, false, false≢true, not, true
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some, some-injective
 from std.Path use ap, sym, ◌∙◌, ◌≡◌
@@ -47,21 +48,98 @@ push w c = (w.0 ++ [ c ], (length w.0, c) ∷ w.1)
 abbrev add : Work → Slot → Work
 add w c = cond (seen w.0 c) w (push w c)
 
-mod _ (ctx : Context) where
-  abbrev visit : Body → Work → Option Work
-  visit skip w = some w
-  visit (call _ target _ ⨾ rest) w = do
-    c ← read_callee ctx (λ _. none) target
-    visit rest (add w (guest c))
-  visit (assign _ (intrinsic map_pages _) ⨾ rest) w = visit rest (add w mapper)
-  visit (assign _ (intrinsic remap_pages _) ⨾ rest) w = visit rest (add w remapper)
-  visit (assign _ (intrinsic unmap_pages _) ⨾ rest) w = visit rest (add w unmapper)
-  visit (with_storage _ _ body ⨾ rest) w = bind (visit body w) (visit rest)
-  visit (block body ⨾ rest) w = bind (visit body w) (visit rest)
-  visit (loop body ⨾ rest) w = bind (visit body w) (visit rest)
-  visit (Statement.cond _ left right ⨾ rest) w =
-      bind (bind (visit left w) (visit right)) (visit rest)
-  visit (_ ⨾ rest) w = visit rest w
+-- Codegen counts writes across the whole function before propagating
+-- constants. An argument or a local with multiple writers is never
+-- considered constant here, including writes in the other arms.
+abbrev writes : ℕ → ℕ → ℕ
+writes i j = cond (eqb i j) 1 0
+
+mod _ (i : ℕ) where
+  abbrev mutual
+    count : Body → ℕ
+    count skip = 0
+    count (assign j _ ⨾ rest) = writes i j + count rest
+    count (call j _ _ ⨾ rest) = writes i j + count rest
+    count (with_storage j _ body ⨾ rest) = writes i j + count body + count rest
+    count (block body ⨾ rest) = count body + count rest
+    count (loop body ⨾ rest) = count body + count rest
+    count (Statement.cond _ left right ⨾ rest) = count left + count right + count rest
+    count (switch _ cases ⨾ rest) = count_arms cases + count rest
+    count (_ ⨾ rest) = count rest
+
+    count_arms : Arms → ℕ
+    count_arms (otherwise body) = count body
+    count_arms (arm _ body rest) = count body + count_arms rest
+
+abbrev Known : Type 0
+Known = ℕ → Option ℕ
+
+abbrev bits : Known → Operand → Option ℕ
+bits _ (constant _ n) = some n
+bits k (copy i) = k i
+
+abbrev test : Known → (ℕ → ℕ → Bool) → Operand → Operand → Option ℕ
+test k op a b = do x ← bits k a; y ← bits k b; some (cond (op x y) 1 0)
+
+mod _ (ctx : Context) (f : Function) where
+  -- The backend folds ordered comparisons of unsigned integers only.
+  abbrev ordered : Ty → Option ℕ → Option ℕ
+  ordered t choice = elim (concrete ctx t) [
+    | some (scalar (Ty.int it)) ↦ cond (is_signed it) none choice
+    | some (scalar Ty.bool) ↦ choice
+    | _ ↦ none
+  ]
+
+  abbrev folded : Known → Rvalue → Option ℕ
+  folded k (operand a) = bits k a
+  folded k (binary eq _ a b) = test k eqb a b
+  folded k (binary ne _ a b) = test k (λ x y. not (eqb x y)) a b
+  folded k (binary lt t a b) = ordered t (test k ltb a b)
+  folded k (binary BinaryOp.le t a b) = ordered t (test k leb a b)
+  folded k (binary BinaryOp.gt t a b) = ordered t (test k ltb b a)
+  folded k (binary BinaryOp.ge t a b) = ordered t (test k leb b a)
+  folded _ (size_of t) = bind (type_layout ctx t) λ l. some l.size
+  folded _ (align_of t) = bind (type_layout ctx t) λ l. some l.align
+  folded _ _ = none
+
+  abbrev note : Known → ℕ → Rvalue → Known
+  note k i value j =
+      cond (eqb i j)
+        (cond (ltb i (length f.parameters)) none
+          (cond (eqb (count i f.body) 1) (folded k value) none))
+        (k j)
+
+  -- Only use constants already available in the enclosing sequence.
+  -- Dynamic selectors discover all arms in source order. The running
+  -- MIR machine still chooses a branch using its actual operand.
+  abbrev mutual
+    visit : Known → Body → Work → Option Work
+    visit _ skip w = some w
+    visit k (call _ target _ ⨾ rest) w = do
+      c ← read_callee ctx (λ _. none) target
+      visit k rest (add w (guest c))
+    visit k (assign _ (intrinsic map_pages _) ⨾ rest) w = visit k rest (add w mapper)
+    visit k (assign _ (intrinsic remap_pages _) ⨾ rest) w = visit k rest (add w remapper)
+    visit k (assign _ (intrinsic unmap_pages _) ⨾ rest) w = visit k rest (add w unmapper)
+    visit k (assign i value ⨾ rest) w = visit (note k i value) rest w
+    visit k (with_storage _ _ body ⨾ rest) w = bind (visit k body w) (visit k rest)
+    visit k (block body ⨾ rest) w = bind (visit k body w) (visit k rest)
+    visit k (loop body ⨾ rest) w = bind (visit k body w) (visit k rest)
+    visit k (Statement.cond a left right ⨾ rest) w =
+        bind
+          (elim (bits k a) [
+            | some n ↦ cond (eqb n 0) (visit k right w) (visit k left w)
+            | none ↦ bind (visit k left w) (visit k right)
+          ])
+          (visit k rest)
+    visit k (switch a cases ⨾ rest) w = bind (branches k cases (bits k a) w) (visit k rest)
+    visit k (_ ⨾ rest) w = visit k rest w
+
+    branches : Known → Arms → Option ℕ → Work → Option Work
+    branches k (otherwise body) _ w = visit k body w
+    branches k (arm _ body rest) none w = bind (visit k body w) (branches k rest none)
+    branches k (arm keys body rest) (some n) w =
+        cond (any (eqb n) keys) (visit k body w) (branches k rest (some n) w)
 
 -- A page operation can cause the runtime to discover private helpers
 -- before the next MIR function is compiled. Reserve those indices from
@@ -78,7 +156,7 @@ mod _ (decls : Declarations) (entries : Table) (image : Image) where
   expand _ (guest c) w = do
     f ← lookup entries c.id
     ctx ← context_of decls f c.generic_args
-    visit ctx f.body w
+    visit ctx f (λ _. none) f.body w
   expand i _ w = elim (get_elem? image i) [
     | some (defined _ _ _ code) ↦ helpers code w
     | some (defined_full _ _ _ _ code) ↦ helpers code w
@@ -117,7 +195,7 @@ exact decls entries image i target = check (resolve decls entries image i)
     check (some c) ok =
         (elim (compare c target)
             as (λ d. elim d [ yes _ ↦ true | no _ ↦ false ] ≡ true → some c ≡ some target) [
-              | yes eq ↦ λ _. ap some eq
+              | yes same ↦ λ _. ap some same
               | no _ ↦ λ bad. absurd (false≢true bad)
             ])
           ok

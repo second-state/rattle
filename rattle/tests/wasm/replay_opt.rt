@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
+
+fn keep<T>(x: T) -> T { x }
+
+fn main() -> u8 {
+    match keep(Some(42u8)) {
+        Some(x) => x,
+        None => 0,
+    }
+}

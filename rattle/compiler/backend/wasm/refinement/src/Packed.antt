@@ -7,15 +7,16 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
 from RattleDenotation.Program use Program
 from RattleIntegers.Integer use negsuc, pos, ℤ
 from RattleLanguage.Syntax use
-    BinaryOp, Body, Constant, Constants, Function, FunctionRef, GenericArg, Impl, ImplConstant,
-    IntTy, Mode, Operand, Place, Rvalue, Statement, Static, Term, Ty, TypeDefinition, add, addr,
-    address_of, aggregate_constant, align_of, apply_term, array_term, assign, binary, block, call,
-    const_term, constant, construct, copy, deref, element_of, eq, exit, expose_provenance, extract,
-    field_of, function, further, impl_term, known, load, loop, lt, map_pages, method, mul,
-    named_term, ne, next_constant, no_constants, operand, part_term, remap_pages, repeat,
-    repeat_constant, return, scalar_constant, size_of, skip, static_pointer, store, strict, sub,
-    type_term, u16, u32, u64, u8, unaligned, unmap_pages, with_addr, with_exposed_provenance,
-    with_storage, wrapping, ◌⨾◌
+    Arms, BinaryOp, Body, Constant, Constants, Function, FunctionRef, GenericArg, Impl,
+    ImplConstant, IntTy, Mode, Operand, Place, Rvalue, Statement, Static, Term, Ty, TypeDefinition,
+    UnaryOp, add, addr, address_of, aggregate_constant, align_of, apply_term, arm, array_term,
+    assign, binary, bit_cast, block, call, cast, const_term, constant, construct, copy, deref,
+    element_of, eq, exit, expose_provenance, extract, field_of, function, further, impl_term, known,
+    load, loop, lt, map_pages, method, mul, named_term, ne, next_constant, no_constants, operand,
+    otherwise, part_term, remap_pages, repeat, repeat_constant, return, saturating, saturating_cast,
+    scalar_constant, size_of, skip, static_pointer, store, strict, sub, switch, truncating_cast,
+    type_term, u16, u32, u64, u8, unaligned, unary, unmap_pages, variant_at, variant_of, with_addr,
+    with_exposed_provenance, with_storage, wrapping, ◌⨾◌
 from RattleWasm.Module use Bytes
 from native.Bool use eqb, ltb
 from native.List use length
@@ -76,7 +77,7 @@ abbrev tagged : {A : Type 0} → List (ℕ × Read A) → Read A
 tagged cases = byte >>= λ n. select n cases
 
 abbrev integer : Read IntTy
-integer = tagged [ (0, pure u8), (1, pure u16), (2, pure u32), (3, pure u64) ]
+integer = tagged [ (0, pure u8), (1, pure u16), (2, pure u32), (3, pure u64), (7, pure IntTy.i32) ]
 
 abbrev ty : Read Ty
 ty = tagged [
@@ -107,18 +108,32 @@ abbrev arg : Read Operand
 arg = tagged [ (0, number >>= λ i. pure (copy i)), (1, literal) ]
 
 abbrev modes : (Mode → BinaryOp) → Read BinaryOp
-modes op = tagged [ (0, pure (op strict)), (1, pure (op wrapping)) ]
+modes op = tagged [ (0, pure (op strict)), (1, pure (op wrapping)), (2, pure (op saturating)) ]
 
 abbrev operator : Read BinaryOp
-operator =
-    tagged [
-      (0, modes add),
-      (1, modes sub),
-      (2, modes mul),
-      (21, pure eq),
-      (22, pure ne),
-      (23, pure lt),
-    ]
+operator = tagged [
+  (0, modes add),
+  (1, modes sub),
+  (2, modes mul),
+  (3, modes BinaryOp.div),
+  (4, modes BinaryOp.rem),
+  (5, modes BinaryOp.min),
+  (6, modes BinaryOp.max),
+  (10, pure BinaryOp.bit_and),
+  (11, pure BinaryOp.bit_or),
+  (12, pure BinaryOp.bit_xor),
+  (13, pure BinaryOp.bit_nand),
+  (14, modes BinaryOp.shl),
+  (15, modes BinaryOp.shr),
+  (16, pure BinaryOp.rotate_left),
+  (17, pure BinaryOp.rotate_right),
+  (21, pure eq),
+  (22, pure ne),
+  (23, pure lt),
+  (24, pure BinaryOp.le),
+  (25, pure BinaryOp.gt),
+  (26, pure BinaryOp.ge),
+]
 
 abbrev projection : Read (Place → Place)
 projection = tagged [
@@ -153,14 +168,35 @@ intrinsic_value = tagged [
   (27, pure remap_pages),
 ]
 
+abbrev unary_op : Read UnaryOp
+unary_op = tagged [
+  (0, pure UnaryOp.neg),
+  (1, pure UnaryOp.not),
+  (3, pure UnaryOp.leading_zeros),
+  (4, pure UnaryOp.trailing_zeros),
+  (5, pure UnaryOp.count_ones),
+  (6, pure UnaryOp.swap_bytes),
+  (7, pure UnaryOp.reverse_bits),
+]
+
+abbrev conversion : (Ty → Ty → Operand → Rvalue) → Read Rvalue
+conversion op = do source ← ty; target ← ty; value ← arg; pure (op source target value)
+
 abbrev expression : Read Rvalue
 expression = tagged [
   (0, arg >>= λ a. pure (operand a)),
+  (1, do op ← unary_op; t ← ty; a ← arg; pure (unary op t a)),
   (2, do op ← operator; t ← ty; a ← arg; b ← arg; pure (binary op t a b)),
+  (4, conversion cast),
+  (5, conversion truncating_cast),
+  (6, conversion saturating_cast),
+  (7, conversion bit_cast),
   (10, do t ← ty; variant ← number; fields ← items arg; pure (construct t variant fields)),
   (11, do value ← arg; variant ← number; index ← number; pure (extract value variant index)),
+  (12, arg >>= λ value. pure (variant_of value)),
   (13, place >>= λ p. pure (load p)),
   (14, place >>= λ p. pure (address_of p)),
+  (15, place >>= λ p. pure (variant_at p)),
   (16, ty >>= λ t. pure (size_of t)),
   (17, ty >>= λ t. pure (align_of t)),
   (25, little 8 >>= λ id. pure (static_pointer id)),
@@ -197,6 +233,21 @@ invoke = do i ← number; callee ← target; args ← items arg; pure (call i ca
 abbrev branch : Read Body → Read Statement
 branch nested = do test ← arg; left ← nested; right ← nested; pure (Statement.cond test left right)
 
+-- Arm keys use the same tagged u128 encoding as static scalars.
+abbrev bits : Read ℕ
+bits = tagged [ (0, number), (1, little 8), (2, little 16) ]
+
+abbrev arms : List (List ℕ × Body) → Body → Arms
+arms [] fallback = otherwise fallback
+arms ((keys, branch) ∷ rest) fallback = arm keys branch (arms rest fallback)
+
+abbrev dispatch : Read Body → Read Statement
+dispatch nested = do
+  value ← arg
+  cases ← items (do keys ← items bits; branch ← nested; pure (keys, branch))
+  fallback ← nested
+  pure (switch value (arms cases fallback))
+
 abbrev statement : Read Body → Read Statement
 statement nested = tagged [
   (0, assignment),
@@ -204,10 +255,12 @@ statement nested = tagged [
   (4, invoke),
   (6, storage nested),
   (8, branch nested),
+  (9, dispatch nested),
   (10, nested >>= λ b. pure (block b)),
   (11, nested >>= λ b. pure (loop b)),
   (12, number >>= λ d. pure (exit d)),
   (13, arg >>= λ a. pure (return a)),
+  (16, pure Statement.unreachable),
 ]
 
 abbrev sequence : List Statement → Body
@@ -256,7 +309,7 @@ projected entries p = record p { functions = lookup entries }
 -- Independently decode the directly referenced static declarations.
 -- A scalar constant carries a tagged integer, unlike a function operand.
 abbrev scalar : Read Constant
-scalar = do t ← ty; bits ← tagged [ (0, number), (1, little 8) ]; pure (scalar_constant t bits)
+scalar = do t ← ty; value ← bits; pure (scalar_constant t value)
 
 abbrev fields : List Constant → Constants
 fields [] = no_constants

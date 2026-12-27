@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0
+
+fn choose(x: u64) -> u8 {
+    match x {
+        4294967300 => 20,
+        4294967301 => 42,
+        4294967303 => 11,
+        4294967304 => 0,
+        _ => 1,
+    }
+}
+
+fn main() -> u8 {
+    if choose(5) == 1 { choose(4294967301) } else { 0 }
+}

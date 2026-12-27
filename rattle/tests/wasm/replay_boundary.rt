@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0
+
+fn check(x: u32, y: u64) -> u8 {
+    if x.wrapping_shl(32) == x && y.wrapping_shr(64) == y && (x ^ !x) == 4294967295 {
+        42
+    } else {
+        0
+    }
+}
+
+fn main() -> u8 {
+    check(1, 18446744073709551615)
+}

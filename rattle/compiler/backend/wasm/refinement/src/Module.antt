@@ -56,15 +56,20 @@ abbrev pub typed_locals : List (ℕ × LocalType) → Bytes
 typed_locals groups = leb 4 128 (length groups) ++ local_entries groups
 
 pub data Instruction : Type 0 where
-  discard unreachable nop block loop if_then otherwise end_block return : Instruction
-  sub add mul and32 lt_u ne eq eqz : Instruction
+  discard select unreachable nop block loop if_then otherwise end_block return : Instruction
+  eqz eq ne lt_u gt_u le_u ge_u : Instruction
+  clz32 ctz32 popcnt32 add sub mul div_u rem_u : Instruction
+  and32 or32 xor32 shl32 shr_u32 rotl32 rotr32 : Instruction
   memory_size memory_grow memory_copy memory_fill : Instruction
   br br_if call local_get local_set local_tee global_get global_set const : ℕ → Instruction
+  br_table : (labels : List ℕ) (fallback : ℕ) → Instruction
   -- The compiler keeps pointer values in i64 until the final Wasm32
   -- conversion. Wide integers also cross calls and support comparisons.
   const64 : ℕ → Instruction
-  sub64 mul64 div_u64 and64 xor64 lt_u64 le_u64 gt_u64 ge_u64 : Instruction
-  add64 shl64 shr_u64 or64 eq64 ne64 extend_i32_u wrap_i64 : Instruction
+  eqz64 eq64 ne64 lt_u64 gt_u64 le_u64 ge_u64 : Instruction
+  clz64 ctz64 popcnt64 add64 sub64 mul64 div_u64 rem_u64 : Instruction
+  and64 or64 xor64 shl64 shr_u64 rotl64 rotr64 : Instruction
+  extend_i32_u wrap_i64 : Instruction
   load8 store8 : (offset : ℕ) → Instruction
   load16_with store16_with : WordAlignment → (offset : ℕ) → Instruction
   load32_with store32_with : WordAlignment → (offset : ℕ) → Instruction
@@ -137,6 +142,10 @@ defined_locals n groups result =
 abbrev pub Image : Type 0
 Image = List Function
 
+abbrev depths : List ℕ → Bytes
+depths [] = []
+depths (i ∷ rest) = leb 4 128 i ++ depths rest
+
 abbrev opcode : Instruction → Bytes
 opcode unreachable = [ 0 ]
 opcode nop = [ 1 ]
@@ -147,60 +156,84 @@ opcode otherwise = [ 5 ]
 opcode end_block = [ 11 ]
 opcode (br n) = 12 ∷ leb 4 128 n
 opcode (br_if n) = 13 ∷ leb 4 128 n
+opcode (br_table labels fallback) =
+    14 ∷ (leb 4 128 (length labels) ++ depths labels ++ leb 4 128 fallback)
 opcode return = [ 15 ]
-opcode discard = [ 26 ]
 opcode (call n) = 16 ∷ leb 4 128 n
+opcode discard = [ 26 ]
+opcode select = [ 27 ]
 opcode (local_get n) = 32 ∷ leb 4 128 n
 opcode (local_set n) = 33 ∷ leb 4 128 n
 opcode (local_tee n) = 34 ∷ leb 4 128 n
 opcode (global_get n) = 35 ∷ leb 4 128 n
 opcode (global_set n) = 36 ∷ leb 4 128 n
+opcode (load32_with hint n) = 40 ∷ exponent hint ∷ leb 4 128 n
+opcode (load64_with hint n) = 41 ∷ exponent hint ∷ leb 4 128 n
+opcode (load8 n) = 45 ∷ 0 ∷ leb 4 128 n
+opcode (load16_with hint n) = 47 ∷ exponent hint ∷ leb 4 128 n
+opcode (load64_8 n) = 49 ∷ 0 ∷ leb 4 128 n
+opcode (load64_16 hint n) = 51 ∷ exponent hint ∷ leb 4 128 n
+opcode (load64_32 hint n) = 53 ∷ exponent hint ∷ leb 4 128 n
+opcode (store32_with hint n) = 54 ∷ exponent hint ∷ leb 4 128 n
+opcode (store64_with hint n) = 55 ∷ exponent hint ∷ leb 4 128 n
+opcode (store8 n) = 58 ∷ 0 ∷ leb 4 128 n
+opcode (store16_with hint n) = 59 ∷ exponent hint ∷ leb 4 128 n
+opcode (store64_8 n) = 60 ∷ 0 ∷ leb 4 128 n
+opcode (store64_16 hint n) = 61 ∷ exponent hint ∷ leb 4 128 n
+opcode (store64_32 hint n) = 62 ∷ exponent hint ∷ leb 4 128 n
+opcode memory_size = [ 63, 0 ]
+opcode memory_grow = [ 64, 0 ]
+opcode (const n) = 65 ∷ cond (ltb n 2147483648) (leb 4 64 n) (negative 4 (4294967295 - n))
 opcode (const64 n) =
     66 ∷ cond (ltb n 9223372036854775808) (leb 9 64 n) (negative 9 (18446744073709551615 - n))
+opcode eqz = [ 69 ]
+opcode eq = [ 70 ]
+opcode ne = [ 71 ]
+opcode lt_u = [ 73 ]
+opcode gt_u = [ 75 ]
+opcode le_u = [ 77 ]
+opcode ge_u = [ 79 ]
+opcode eqz64 = [ 80 ]
 opcode eq64 = [ 81 ]
 opcode ne64 = [ 82 ]
 opcode lt_u64 = [ 84 ]
 opcode gt_u64 = [ 86 ]
 opcode le_u64 = [ 88 ]
 opcode ge_u64 = [ 90 ]
+opcode clz32 = [ 103 ]
+opcode ctz32 = [ 104 ]
+opcode popcnt32 = [ 105 ]
+opcode add = [ 106 ]
+opcode sub = [ 107 ]
+opcode mul = [ 108 ]
+opcode div_u = [ 110 ]
+opcode rem_u = [ 112 ]
+opcode and32 = [ 113 ]
+opcode or32 = [ 114 ]
+opcode xor32 = [ 115 ]
+opcode shl32 = [ 116 ]
+opcode shr_u32 = [ 118 ]
+opcode rotl32 = [ 119 ]
+opcode rotr32 = [ 120 ]
+opcode clz64 = [ 121 ]
+opcode ctz64 = [ 122 ]
+opcode popcnt64 = [ 123 ]
 opcode add64 = [ 124 ]
 opcode sub64 = [ 125 ]
 opcode mul64 = [ 126 ]
 opcode div_u64 = [ 128 ]
+opcode rem_u64 = [ 130 ]
 opcode and64 = [ 131 ]
+opcode or64 = [ 132 ]
 opcode xor64 = [ 133 ]
 opcode shl64 = [ 134 ]
 opcode shr_u64 = [ 136 ]
-opcode or64 = [ 132 ]
-opcode extend_i32_u = [ 173 ]
+opcode rotl64 = [ 137 ]
+opcode rotr64 = [ 138 ]
 opcode wrap_i64 = [ 167 ]
-opcode (load16_with hint n) = 47 ∷ exponent hint ∷ leb 4 128 n
-opcode (store16_with hint n) = 59 ∷ exponent hint ∷ leb 4 128 n
-opcode (load32_with hint n) = 40 ∷ exponent hint ∷ leb 4 128 n
-opcode (load8 n) = 45 ∷ 0 ∷ leb 4 128 n
-opcode (store32_with hint n) = 54 ∷ exponent hint ∷ leb 4 128 n
-opcode (store8 n) = 58 ∷ 0 ∷ leb 4 128 n
-opcode (load64_with hint n) = 41 ∷ exponent hint ∷ leb 4 128 n
-opcode (store64_with hint n) = 55 ∷ exponent hint ∷ leb 4 128 n
-opcode (load64_8 n) = 49 ∷ 0 ∷ leb 4 128 n
-opcode (load64_16 hint n) = 51 ∷ exponent hint ∷ leb 4 128 n
-opcode (load64_32 hint n) = 53 ∷ exponent hint ∷ leb 4 128 n
-opcode (store64_8 n) = 60 ∷ 0 ∷ leb 4 128 n
-opcode (store64_16 hint n) = 61 ∷ exponent hint ∷ leb 4 128 n
-opcode (store64_32 hint n) = 62 ∷ exponent hint ∷ leb 4 128 n
-opcode memory_size = [ 63, 0 ]
-opcode memory_grow = [ 64, 0 ]
+opcode extend_i32_u = [ 173 ]
 opcode memory_copy = [ 252, 10, 0, 0 ]
 opcode memory_fill = [ 252, 11, 0 ]
-opcode (const n) = 65 ∷ cond (ltb n 2147483648) (leb 4 64 n) (negative 4 (4294967295 - n))
-opcode eqz = [ 69 ]
-opcode eq = [ 70 ]
-opcode ne = [ 71 ]
-opcode lt_u = [ 73 ]
-opcode add = [ 106 ]
-opcode sub = [ 107 ]
-opcode mul = [ 108 ]
-opcode and32 = [ 113 ]
 
 abbrev pub encode : List Instruction → Bytes
 encode [] = [ 11 ]

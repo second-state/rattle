@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
+
+fn check(x: u8, y: u32) -> u8 {
+    let a = x as u64;
+    let b = y as u64;
+    if a + b == 42 { 42 } else { 0 }
+}
+
+fn main() -> u8 {
+    check(2, 40)
+}

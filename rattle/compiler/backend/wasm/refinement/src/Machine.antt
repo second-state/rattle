@@ -3,15 +3,18 @@
 -- Small steps of an instantiated i32/i64 module. Arguments are in source
 -- order in locals. Operand and control stacks have the top at the head.
 from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌≤◌
+from RattleLanguage.Bits use bit_at, count_places, rotated_right
 from RattleWasm.Memory use
     Memory, byte, copy, extend, fill, fits, half, put, put_half, put_word, put_word64, word, word64
 from RattleWasm.Module use
-    Instruction, add, add64, and32, and64, block, br, br_if, call, const, const64, defined_full,
-    discard, div_u64, end_block, eq, eq64, eqz, extend_i32_u, ge_u64, global_get, global_set,
-    gt_u64, if_then, le_u64, load16_with, load32_with, load64_with, load8, local_count, local_get,
-    local_set, local_tee, loop, lt_u, lt_u64, memory_copy, memory_fill, memory_grow, memory_op,
-    memory_size, mul, mul64, ne, ne64, nop, or64, otherwise, return, shl64, shr_u64, store16_with,
-    store32_with, store64_with, store8, sub, sub64, unreachable, wrap_i64, xor64
+    Instruction, add, add64, and32, and64, block, br, br_if, br_table, call, clz32, clz64, const,
+    const64, ctz32, ctz64, defined_full, discard, div_u, div_u64, end_block, eq, eq64, eqz, eqz64,
+    extend_i32_u, ge_u, ge_u64, global_get, global_set, gt_u, gt_u64, if_then, le_u, le_u64,
+    load16_with, load32_with, load64_with, load8, local_count, local_get, local_set, local_tee,
+    loop, lt_u, lt_u64, memory_copy, memory_fill, memory_grow, memory_op, memory_size, mul, mul64,
+    ne, ne64, nop, or32, or64, otherwise, popcnt32, popcnt64, rem_u, rem_u64, return, rotl32,
+    rotl64, rotr32, rotr64, select, shl32, shl64, shr_u32, shr_u64, store16_with, store32_with,
+    store64_with, store8, sub, sub64, unreachable, wrap_i64, xor32, xor64
 pub from RattleWasm.Module use Code, Function, Image, defined, exit_host
 from native.Bool use eqb, leb, ltb
 from native.List use drop, get_elem?, length, set, take
@@ -139,6 +142,14 @@ invoke store f callers (some (defined_full _ types groups results code)) =
 invoke store f _ (some exit_host) = elim f.stack [ [] ↦ invalid | x ∷ _ ↦ stopped store (exited x) ]
 invoke _ _ _ none = invalid
 
+-- A leading (trailing) zero is a position whose entire prefix
+-- (suffix) is zero. For zero both counts equal the operand width.
+abbrev leading : ℕ → ℕ → ℕ
+leading width a = count_places width λ i. eqb (a / 2 ^ i) 0
+
+abbrev trailing : ℕ → ℕ → ℕ
+trailing width a = count_places width λ i. eqb (a % 2 ^ (i + 1)) 0
+
 abbrev lookup : Stack → ℕ → (ℕ → State) → State
 lookup xs i next = elim (get_elem? xs i) [ none ↦ invalid | some x ↦ next x ]
 
@@ -164,6 +175,7 @@ mod _ (image : Image) (store : Store) (f : Frame) (callers : List Frame) where
   dispatch nop xs = push xs
   dispatch (const n) xs = cond (ltb n 4294967296) (push (n ∷ xs)) invalid
   dispatch (const64 n) xs = cond (ltb n 18446744073709551616) (push (n ∷ xs)) invalid
+  dispatch select (test ∷ right ∷ left ∷ xs) = push (cond (eqb test 0) right left ∷ xs)
   dispatch discard (_ ∷ xs) = push xs
   dispatch memory_copy (count ∷ src ∷ dst ∷ xs) =
       cond (fits store.memory src count && fits store.memory dst count)
@@ -192,31 +204,52 @@ mod _ (image : Image) (store : Store) (f : Frame) (callers : List Frame) where
   dispatch (global_get i) xs = lookup store.globals i λ x. push (x ∷ xs)
   dispatch (global_set i) (x ∷ xs) = lookup store.globals i λ _.
       active (record store { globals = set store.globals i x }) (record f { stack = xs }) callers
-  dispatch add (b ∷ a ∷ xs) = push (((a + b) % 4294967296) ∷ xs)
-  dispatch sub (b ∷ a ∷ xs) = push (sub32 a b ∷ xs)
-  dispatch mul (b ∷ a ∷ xs) = push (((a * b) % 4294967296) ∷ xs)
-  dispatch and32 (b ∷ a ∷ xs) = push (bit_and a b ∷ xs)
-  dispatch add64 (b ∷ a ∷ xs) = push (((a + b) % 18446744073709551616) ∷ xs)
-  dispatch sub64 (b ∷ a ∷ xs) = push (((a + 18446744073709551616 - b) % 18446744073709551616) ∷ xs)
-  dispatch mul64 (b ∷ a ∷ xs) = push (((a * b) % 18446744073709551616) ∷ xs)
-  dispatch div_u64 (b ∷ a ∷ xs) = cond (eqb b 0) (stopped store trapped) (push ((a / b) ∷ xs))
-  dispatch and64 (b ∷ a ∷ xs) = push (bit_and a b ∷ xs)
-  dispatch xor64 (b ∷ a ∷ xs) = push (bit_xor a b ∷ xs)
+  dispatch eqz (a ∷ xs) = push (cond (eqb a 0) 1 0 ∷ xs)
+  dispatch eq (b ∷ a ∷ xs) = push (cond (eqb a b) 1 0 ∷ xs)
+  dispatch ne (b ∷ a ∷ xs) = push (cond (eqb a b) 0 1 ∷ xs)
+  dispatch lt_u (b ∷ a ∷ xs) = push (cond (ltb a b) 1 0 ∷ xs)
+  dispatch gt_u (b ∷ a ∷ xs) = push (cond (ltb b a) 1 0 ∷ xs)
+  dispatch le_u (b ∷ a ∷ xs) = push (cond (leb a b) 1 0 ∷ xs)
+  dispatch ge_u (b ∷ a ∷ xs) = push (cond (leb b a) 1 0 ∷ xs)
+  dispatch eqz64 (a ∷ xs) = push (cond (eqb a 0) 1 0 ∷ xs)
+  dispatch eq64 (b ∷ a ∷ xs) = push (cond (eqb a b) 1 0 ∷ xs)
+  dispatch ne64 (b ∷ a ∷ xs) = push (cond (eqb a b) 0 1 ∷ xs)
   dispatch lt_u64 (b ∷ a ∷ xs) = push (cond (ltb a b) 1 0 ∷ xs)
   dispatch gt_u64 (b ∷ a ∷ xs) = push (cond (ltb b a) 1 0 ∷ xs)
   dispatch le_u64 (b ∷ a ∷ xs) = push (cond (leb a b) 1 0 ∷ xs)
   dispatch ge_u64 (b ∷ a ∷ xs) = push (cond (leb b a) 1 0 ∷ xs)
+  dispatch clz32 (a ∷ xs) = push (leading 32 a ∷ xs)
+  dispatch ctz32 (a ∷ xs) = push (trailing 32 a ∷ xs)
+  dispatch popcnt32 (a ∷ xs) = push (count_places 32 (bit_at a) ∷ xs)
+  dispatch add (b ∷ a ∷ xs) = push (((a + b) % 4294967296) ∷ xs)
+  dispatch sub (b ∷ a ∷ xs) = push (sub32 a b ∷ xs)
+  dispatch mul (b ∷ a ∷ xs) = push (((a * b) % 4294967296) ∷ xs)
+  dispatch div_u (b ∷ a ∷ xs) = cond (eqb b 0) (stopped store trapped) (push ((a / b) ∷ xs))
+  dispatch rem_u (b ∷ a ∷ xs) = cond (eqb b 0) (stopped store trapped) (push ((a % b) ∷ xs))
+  dispatch and32 (b ∷ a ∷ xs) = push (bit_and a b ∷ xs)
+  dispatch or32 (b ∷ a ∷ xs) = push (bit_or a b ∷ xs)
+  dispatch xor32 (b ∷ a ∷ xs) = push (bit_xor a b ∷ xs)
+  dispatch shl32 (b ∷ a ∷ xs) = push (((a * (2 ^ (b % 32))) % 4294967296) ∷ xs)
+  dispatch shr_u32 (b ∷ a ∷ xs) = push ((a / (2 ^ (b % 32))) ∷ xs)
+  dispatch rotl32 (b ∷ a ∷ xs) = push (rotated_right 32 a (32 - b % 32) ∷ xs)
+  dispatch rotr32 (b ∷ a ∷ xs) = push (rotated_right 32 a b ∷ xs)
+  dispatch clz64 (a ∷ xs) = push (leading 64 a ∷ xs)
+  dispatch ctz64 (a ∷ xs) = push (trailing 64 a ∷ xs)
+  dispatch popcnt64 (a ∷ xs) = push (count_places 64 (bit_at a) ∷ xs)
+  dispatch add64 (b ∷ a ∷ xs) = push (((a + b) % 18446744073709551616) ∷ xs)
+  dispatch sub64 (b ∷ a ∷ xs) = push (((a + 18446744073709551616 - b) % 18446744073709551616) ∷ xs)
+  dispatch mul64 (b ∷ a ∷ xs) = push (((a * b) % 18446744073709551616) ∷ xs)
+  dispatch div_u64 (b ∷ a ∷ xs) = cond (eqb b 0) (stopped store trapped) (push ((a / b) ∷ xs))
+  dispatch rem_u64 (b ∷ a ∷ xs) = cond (eqb b 0) (stopped store trapped) (push ((a % b) ∷ xs))
+  dispatch and64 (b ∷ a ∷ xs) = push (bit_and a b ∷ xs)
+  dispatch or64 (b ∷ a ∷ xs) = push (bit_or a b ∷ xs)
+  dispatch xor64 (b ∷ a ∷ xs) = push (bit_xor a b ∷ xs)
   dispatch shl64 (b ∷ a ∷ xs) = push (((a * (2 ^ (b % 64))) % 18446744073709551616) ∷ xs)
   dispatch shr_u64 (b ∷ a ∷ xs) = push ((a / (2 ^ (b % 64))) ∷ xs)
-  dispatch or64 (b ∷ a ∷ xs) = push (bit_or a b ∷ xs)
-  dispatch extend_i32_u (a ∷ xs) = push ((a % 4294967296) ∷ xs)
+  dispatch rotl64 (b ∷ a ∷ xs) = push (rotated_right 64 a (64 - b % 64) ∷ xs)
+  dispatch rotr64 (b ∷ a ∷ xs) = push (rotated_right 64 a b ∷ xs)
   dispatch wrap_i64 (a ∷ xs) = push ((a % 4294967296) ∷ xs)
-  dispatch lt_u (b ∷ a ∷ xs) = push (cond (ltb a b) 1 0 ∷ xs)
-  dispatch ne (b ∷ a ∷ xs) = push (cond (eqb a b) 0 1 ∷ xs)
-  dispatch eq (b ∷ a ∷ xs) = push (cond (eqb a b) 1 0 ∷ xs)
-  dispatch eq64 (b ∷ a ∷ xs) = push (cond (eqb a b) 1 0 ∷ xs)
-  dispatch ne64 (b ∷ a ∷ xs) = push (cond (eqb a b) 0 1 ∷ xs)
-  dispatch eqz (a ∷ xs) = push (cond (eqb a 0) 1 0 ∷ xs)
+  dispatch extend_i32_u (a ∷ xs) = push ((a % 4294967296) ∷ xs)
   dispatch (load8 offset) (a ∷ xs) = read 1 byte (a + offset) xs
   dispatch (load16_with _ offset) (a ∷ xs) = read 2 half (a + offset) xs
   dispatch (load32_with _ offset) (a ∷ xs) = read 4 word (a + offset) xs
@@ -236,12 +269,47 @@ mod _ (image : Image) (store : Store) (f : Frame) (callers : List Frame) where
     | [] ↦ invalid
     | l ∷ rest ↦ active store (record f { stack = l.saved; labels = rest }) callers
   ]
+  dispatch (br_table labels fallback) (i ∷ xs) =
+      let depth : ℕ = elim (get_elem? labels i) [ some n ↦ n | none ↦ fallback ] in
+      jump store (record f { stack = xs }) callers depth
   dispatch (br depth) _ = jump store f callers depth
   dispatch (br_if depth) (x ∷ xs) =
       cond (eqb x 0) (push xs) (jump store (record f { stack = xs }) callers depth)
   dispatch (call id) _ = invoke store f callers (get_elem? image id)
   dispatch return xs = leave store callers f.results xs
   dispatch _ _ = invalid
+
+  divide_zero : (n : ℕ) (xs : Stack) → dispatch div_u (0 ∷ n ∷ xs) ≡ stopped store trapped
+  divide_zero n xs = refl
+
+  remainder_zero : (n : ℕ) (xs : Stack) → dispatch rem_u64 (0 ∷ n ∷ xs) ≡ stopped store trapped
+  remainder_zero n xs = refl
+
+  -- A full turn must be reduced before computing the power.
+  shift_width : (n : ℕ) (xs : Stack) → dispatch shr_u32 (32 ∷ n ∷ xs) ≡ push (n ∷ xs)
+  shift_width n xs = let same : n / 1 ≡ n = omega in rw same refl
+
+  rotate_high : (xs : Stack) → dispatch rotl64 (65 ∷ 9223372036854775808 ∷ xs) ≡ push (1 ∷ xs)
+  rotate_high xs = refl
+
+  -- Each operation consumes its selector, preserving any older operands.
+  select_zero : (a b : ℕ) (xs : Stack) → dispatch select (0 ∷ b ∷ a ∷ xs) ≡ push (b ∷ xs)
+  select_zero a b xs = refl
+
+  select_nonzero : (n a b : ℕ) (xs : Stack) → dispatch select (suc n ∷ b ∷ a ∷ xs) ≡ push (a ∷ xs)
+  select_nonzero n a b xs = let nz : eqb (suc n) 0 ≡ false = grind_qf in rw nz refl
+
+  pub table_hit : (labels : List ℕ) (fallback i depth : ℕ) (xs : Stack)
+      → get_elem? labels i ≡ some depth
+      → dispatch (br_table labels fallback) (i ∷ xs)
+        ≡ jump store (record f { stack = xs }) callers depth
+  table_hit labels fallback i depth xs found = rw found refl
+
+  pub table_miss : (labels : List ℕ) (fallback i : ℕ) (xs : Stack)
+      → get_elem? labels i ≡ none
+      → dispatch (br_table labels fallback) (i ∷ xs)
+        ≡ jump store (record f { stack = xs }) callers fallback
+  table_miss labels fallback i xs absent = rw absent refl
 
 abbrev next : Image → Store → Frame → List Frame → Code → State
 next _ store f callers [] = elim f.labels [ [] ↦ finish store callers f | _ ∷ _ ↦ invalid ]

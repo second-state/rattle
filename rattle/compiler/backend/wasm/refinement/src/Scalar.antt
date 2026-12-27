@@ -2,17 +2,20 @@
 
 -- A first reusable correspondence between MIR operators and instructions.
 -- Quantify over the entire continuation, including the caller's stack tail.
-from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌/◌, ◌^◌, ◌+◌, ◌<◌
 from RattleIntegers.Integer use pos, ◌-ℤ◌
 from RattleIntegers.Proofs.Modulo use modulo-sub
-from RattleLanguage.Operators use binary_value
-from RattleLanguage.Syntax use BinaryOp, add, mul, sub, u32, wrapping
+from RattleLanguage.Bits use bit_at, count_places
+from RattleLanguage.Operators use binary_value, unary_value
+from RattleLanguage.Syntax use
+    BinaryOp, IntTy, UnaryOp, add, count_ones, leading_zeros, mul, shr, sub, trailing_zeros, u32,
+    u64, wrapping
 from RattleLanguage.Value use Value, fits, from_bits, int, to_bits
 from RattleWasm.Machine use Frame, Function, Image, Store, active, defined, run, step, sub32
 from RattleWasm.Module use
-    Instruction, add as plus, call, local_get, local_tee, mul as times, return, sub as minus,
-    unreachable
-from native.Bool use leb
+    Instruction, add as plus, call, clz32, clz64, ctz32, ctz64, local_get, local_tee, mul as times,
+    popcnt32, popcnt64, return, shr_u32, shr_u64, sub as minus, unreachable
+from native.Bool use eqb, leb
 from native.List use get_elem?, length
 from native.Nat use mod-lt
 from std.Bool use true
@@ -52,6 +55,59 @@ subtraction a b small_a small_b =
     let bits : to_bits u32 (pos a -ℤ pos b) ≡ sub32 a b = omega same in
     (omega, ap (λ z. some (int u32 z)) (ap (from_bits u32) bits ∙ unsigned (sub32 a b) omega),
       λ _ _ _ _. refl)
+
+-- Relate each count to MIR for every operand and continuation, independent
+-- of the surrounding function and the values below the operand.
+abbrev pub Counts : IntTy → UnaryOp → Instruction → (ℕ → ℕ) → Type 0
+Counts t op i count =
+    (a : ℕ)
+    → let bits = to_bits t (pos a) in
+      (unary_value op (int t (pos a)) ≡ some (int t (pos (count bits))))
+      × ((image : Image) (store : Store) (f : Frame) (back : List Frame)
+          → step image (active store (record f { code = i ∷ f.code; stack = bits ∷ f.stack }) back)
+            ≡ active store (record f { stack = count bits ∷ f.stack }) back)
+
+abbrev high : ℕ → ℕ → ℕ
+high n a = count_places n λ i. eqb (a / 2 ^ i) 0
+
+abbrev low : ℕ → ℕ → ℕ
+low n a = count_places n λ i. eqb (a % 2 ^ (i + 1)) 0
+
+pub leading32 : Counts u32 leading_zeros clz32 (high 32)
+leading32 a = (refl, λ _ _ _ _. refl)
+
+pub leading64 : Counts u64 leading_zeros clz64 (high 64)
+leading64 a = (refl, λ _ _ _ _. refl)
+
+pub trailing32 : Counts u32 trailing_zeros ctz32 (low 32)
+trailing32 a = (refl, λ _ _ _ _. refl)
+
+pub trailing64 : Counts u64 trailing_zeros ctz64 (low 64)
+trailing64 a = (refl, λ _ _ _ _. refl)
+
+pub ones32 : Counts u32 count_ones popcnt32 λ a. count_places 32 (bit_at a)
+ones32 a = (refl, λ _ _ _ _. refl)
+
+pub ones64 : Counts u64 count_ones popcnt64 λ a. count_places 64 (bit_at a)
+ones64 a = (refl, λ _ _ _ _. refl)
+
+-- Wasm masks the shift amount, including at the width itself.
+abbrev pub ShiftRight : IntTy → Instruction → ℕ → Type 0
+ShiftRight t i width =
+    (a b : ℕ)
+    → a < 2 ^ width
+    → b < 2 ^ width
+    → let result = a / 2 ^ (b % width) in
+      (binary_value (shr wrapping) (int t (pos a)) (int t (pos b)) ≡ some (int t (pos result)))
+      × ((image : Image) (store : Store) (f : Frame) (back : List Frame)
+          → step image (active store (record f { code = i ∷ f.code; stack = b ∷ a ∷ f.stack }) back)
+            ≡ active store (record f { stack = result ∷ f.stack }) back)
+
+pub right32 : ShiftRight u32 shr_u32 32
+right32 a b _ _ = (refl, λ _ _ _ _. refl)
+
+pub right64 : ShiftRight u64 shr_u64 64
+right64 a b _ _ = (refl, λ _ _ _ _. refl)
 
 -- The ordinary backend's two-parameter arithmetic helpers. A caller
 -- can use this rule at any function index and with any continuation.

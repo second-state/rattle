@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
+
+fn first() -> u8 { 0 }
+fn other() -> u8 { 42 }
+fn last() -> u8 { 1 }
+
+fn main() -> u8 {
+    match 13u32 {
+        10 | 12 => first(),
+        13 => other(),
+        14 => last(),
+        _ => 42,
+    }
+}

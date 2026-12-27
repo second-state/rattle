@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0
+
+fn get(value: &Option<u8>) -> u8 {
+    match value {
+        Some(x) => *x,
+        None => 0,
+    }
+}
+
+fn main() -> u8 {
+    let v = Some(42u8);
+    get(&v)
+}

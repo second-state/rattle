@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0
+
+fn keep(n: i32) -> i32 {
+    n
+}
+
+fn main() -> u8 {
+    if keep(-42) == -42 { 42 } else { 0 }
+}

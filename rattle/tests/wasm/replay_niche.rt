@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0
+
+fn read(x: Option<&u8>) -> u8 {
+    match x {
+        Some(n) => *n,
+        None => 1,
+    }
+}
+
+fn main() -> u8 {
+    let n = 41u8;
+    read(None) + read(Some(&n))
+}

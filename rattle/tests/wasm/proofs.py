@@ -147,6 +147,14 @@ def main():
     reject_change("machine", "GrowthCheck", "put overwritten 12288 37",
                   "put overwritten 12287 37", "after_hole")
     reject_change("machine", "Machine", "x ∷ take n xs", "x ∷ take 0 xs", "two_results")
+    reject_change("machine", "Machine", "right left ∷ xs", "left right ∷ xs", "select_zero")
+    reject_change("machine", "Machine", "none ↦ fallback", "none ↦ 0", "table_miss")
+    reject_change("machine", "Machine", "rem_u64 (b ∷ a ∷ xs) = cond (eqb b 0)",
+                  "rem_u64 (b ∷ a ∷ xs) = cond (eqb b 1)", "remainder_zero")
+    reject_change("machine", "Machine", "a / (2 ^ (b % 32))", "a / (2 ^ b)", "right32")
+    reject_change("machine", "Machine", "rotated_right 64 a (64 - b % 64)",
+                  "rotated_right 64 a b", "rotate_high")
+    reject_change("machine", "Machine", "push (leading 32 a", "push (trailing 32 a", "leading32")
     reject_change("machine", "Abi", "eqb (octet x i) 0", "true", "outside")
     reject_change("machine", "ReplayEvent", "classify memory_grow = barrier",
                   "classify memory_grow = silent", "growth_barrier")

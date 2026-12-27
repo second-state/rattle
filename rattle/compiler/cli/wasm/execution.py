@@ -14,16 +14,24 @@ import mir_reference as reference
 # Only fixed constructor names and numbers are emitted into AnTT. The
 # proposed image, including the grouping of locals, is re-encoded in File.
 SIMPLE = {
-    "unreachable": "unreachable", "nop": "nop", "drop": "discard", "block": "block",
+    "unreachable": "unreachable", "nop": "nop", "drop": "discard", "select": "select", "block": "block",
     "loop": "loop", "if": "if_then", "else": "otherwise", "end": "end_block", "return": "return",
-    "i32.add": "add", "i32.sub": "sub", "i32.mul": "mul", "i32.and": "and32", "i32.lt_u": "lt_u",
-    "i64.eq": "eq64", "i64.ne": "ne64",
-    "i64.sub": "sub64", "i64.mul": "mul64", "i64.div_u": "div_u64",
-    "i64.and": "and64", "i64.xor": "xor64", "i64.lt_u": "lt_u64", "i64.gt_u": "gt_u64",
-    "i64.le_u": "le_u64", "i64.ge_u": "ge_u64", "memory.fill": "memory_fill", "memory.copy": "memory_copy",
-    "memory.size": "memory_size", "memory.grow": "memory_grow",
-    "i32.eq": "eq", "i32.eqz": "eqz", "i32.ne": "ne", "i64.add": "add64", "i64.or": "or64",
-    "i64.shl": "shl64", "i64.shr_u": "shr_u64", "i64.extend_i32_u": "extend_i32_u", "i32.wrap_i64": "wrap_i64",
+    "memory.size": "memory_size", "memory.grow": "memory_grow", "memory.fill": "memory_fill",
+    "memory.copy": "memory_copy",
+    "i32.eqz": "eqz", "i32.eq": "eq", "i32.ne": "ne", "i32.lt_u": "lt_u", "i32.gt_u": "gt_u",
+    "i32.le_u": "le_u", "i32.ge_u": "ge_u",
+    "i32.clz": "clz32", "i32.ctz": "ctz32", "i32.popcnt": "popcnt32",
+    "i32.add": "add", "i32.sub": "sub", "i32.mul": "mul", "i32.div_u": "div_u", "i32.rem_u": "rem_u",
+    "i32.and": "and32", "i32.or": "or32", "i32.xor": "xor32", "i32.shl": "shl32", "i32.shr_u": "shr_u32",
+    "i32.rotl": "rotl32", "i32.rotr": "rotr32",
+    "i64.eqz": "eqz64", "i64.eq": "eq64", "i64.ne": "ne64", "i64.lt_u": "lt_u64", "i64.gt_u": "gt_u64",
+    "i64.le_u": "le_u64", "i64.ge_u": "ge_u64",
+    "i64.clz": "clz64", "i64.ctz": "ctz64", "i64.popcnt": "popcnt64",
+    "i64.add": "add64", "i64.sub": "sub64", "i64.mul": "mul64", "i64.div_u": "div_u64",
+    "i64.rem_u": "rem_u64",
+    "i64.and": "and64", "i64.or": "or64", "i64.xor": "xor64", "i64.shl": "shl64", "i64.shr_u": "shr_u64",
+    "i64.rotl": "rotl64", "i64.rotr": "rotr64",
+    "i32.wrap_i64": "wrap_i64", "i64.extend_i32_u": "extend_i32_u",
 }
 INDEXED = {
     "call": "call", "br": "br", "br_if": "br_if", "local.get": "local_get",
@@ -45,6 +53,8 @@ def instruction(line):
     op, *args = line.split()
     if not args and op in SIMPLE:
         return SIMPLE[op]
+    if op == "br_table" and args and all(x.isdecimal() for x in args):
+        return f"br_table {reference.literal([int(x) for x in args[:-1]])} {int(args[-1])}"
     if op in INDEXED and len(args) == 1 and args[0].isdecimal():
         return f"{INDEXED[op]} {int(args[0])}"
     if op in ("i32.const", "i64.const") and len(args) == 1:
@@ -110,7 +120,9 @@ def disassemble(module):
         following = max(following, index + 1)
         params = (signature[2] or "").split()
         results = (signature[3] or "").split()
-        lines = [line.partition(";;")[0].partition("(;")[0].strip().rstrip(")") for line in body.splitlines()]
+        # WABT annotates each br_table target separately. Keep every depth.
+        lines = [re.sub(r"\(;.*?;\)", "", line.partition(";;")[0]).strip().rstrip(")")
+                 for line in body.splitlines()]
         locals_ = lines.pop(0).split()[1:] if lines[0].startswith("(local ") else []
         if not set(locals_) <= {"i32", "i64"}:
             raise ValueError("unsupported local type")
@@ -184,13 +196,15 @@ from RattleWasm.Execution use Gives, exit_of, outcome
 from RattleWasm.File use binary
 from RattleWasm.Machine use State, elapsed, run, same_end, within
 from RattleWasm.Module use
-    Bytes, Image, add, add64, align1, align2, align4, align8, and32, block, br, br_if, call, const,
-    const64, defined, defined_full, defined_typed, eq64, ne64, discard, end_block, eq, eqz, exit_host, extend_i32_u,
-    global_get, global_set, i32_local, i64_local, if_then, load8, load32_with, load64_with,
-    local_get, local_set, local_tee, loop, lt_u, mul, ne, nop, load16_with, store16_with, or64, otherwise, return, shl64,
-    sub64, mul64, div_u64, and64, xor64, lt_u64, gt_u64, le_u64, ge_u64, memory_fill, memory_copy,
-    shr_u64, load64_8, load64_16, load64_32, store64_8, store64_16, store64_32, memory_size, memory_grow,
-    store8, store32_with, store64_with, sub, unreachable, wrap_i64
+    Bytes, Image, add, add64, align1, align2, align4, align8, and32, and64, block, br, br_if, br_table,
+    call, clz32, clz64, const, const64, ctz32, ctz64, defined, defined_full, defined_typed, discard,
+    div_u, div_u64, end_block, eq, eq64, eqz, eqz64, exit_host, extend_i32_u, ge_u, ge_u64, global_get,
+    global_set, gt_u, gt_u64, i32_local, i64_local, if_then, le_u, le_u64, load16_with, load32_with,
+    load64_16, load64_32, load64_8, load64_with, load8, local_get, local_set, local_tee, loop, lt_u,
+    lt_u64, memory_copy, memory_fill, memory_grow, memory_size, mul, mul64, ne, ne64, nop, or32, or64,
+    otherwise, popcnt32, popcnt64, rem_u, rem_u64, return, rotl32, rotl64, rotr32, rotr64, select, shl32,
+    shl64, shr_u32, shr_u64, store16_with, store32_with, store64_16, store64_32, store64_8, store64_with,
+    store8, sub, sub64, unreachable, wrap_i64, xor32, xor64
 from RattleWasm.Placement use Bases, infer, supplied
 from RattleWasm.Replay use prove, replay
 from RattleWasm.Simulation use last
@@ -364,8 +378,8 @@ packed = refl
 
 declared : Loaded.declarations rows ≡ some items
 {reference.UNFOLDING}
-    Shape.bool Shape.u128 Shape.single Shapes.declaration Shapes.static Shapes.constant
-    Grammar.declaration Grammar.static Grammar.constant Parser.u128 Constants.constants_of
+    Shape.bool Shape.single Shapes.declaration Shapes.static Shapes.constant
+    Grammar.declaration Grammar.static Grammar.constant Constants.constants_of
     Shapes.impl Shapes.impl_constant Shapes.method Grammar.impl Grammar.impl_constant Grammar.method
     Shape.i64 Shape.option Shapes.type_definition Shapes.repr
     Parser.i64 Parser.option Parser.pair Grammar.type_definition Grammar.repr

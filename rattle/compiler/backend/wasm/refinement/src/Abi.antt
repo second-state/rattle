@@ -6,7 +6,7 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌
 from RattleLanguage.Bytes use Bytes
 from RattleLanguage.Layout use Layout, layout_of
 from RattleLanguage.Options use bind, repeat, ◌>>=◌
-from RattleLanguage.Syntax use Ty, u16, u32, u64, u8
+from RattleLanguage.Syntax use IntTy, Ty, u16, u32, u64, u8
 from RattleLanguage.Types use Concrete, Declarations, array_of, instance_of, scalar
 from RattleLanguage.Value use Value, aggregate, bool, int, ptr, to_bits, uninit, unit
 from RattleWasm.LinearMemory use ByteImage, matches, represents
@@ -67,6 +67,7 @@ mod _ (decls : Declarations) where
   components (int u16 n) = single i32_local (to_bits u16 n)
   components (int u32 n) = single i32_local (to_bits u32 n)
   components (int u64 n) = single i64_local (to_bits u64 n)
+  components (int IntTy.i32 n) = single i32_local (to_bits IntTy.i32 n)
   components (ptr p) = single i64_local p.address
   components (aggregate t variant fields) = do
     l ← small t
@@ -88,6 +89,7 @@ mod _ (decls : Declarations) where
   results (scalar (Ty.int u16)) = some [ i32_local ]
   results (scalar (Ty.int u32)) = some [ i32_local ]
   results (scalar (Ty.int u64)) = some [ i64_local ]
+  results (scalar (Ty.int IntTy.i32)) = some [ i32_local ]
   results (scalar Ty.non_null) = some [ i64_local ]
   results (scalar Ty.raw_pointer) = some [ i64_local ]
   results (array_of t n) = words (array_of t n)

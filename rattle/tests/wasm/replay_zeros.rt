@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
+
+fn inspect(x: u64, y: u32) -> u8 {
+    if x.trailing_zeros() == 5 && x.leading_zeros() == 58 && y.count_ones() == 0
+        && y.trailing_zeros() == 32 && y.leading_zeros() == 32 && x.count_ones() == 1 {
+        42
+    } else {
+        0
+    }
+}
+
+fn main() -> u8 {
+    inspect(32, 0)
+}

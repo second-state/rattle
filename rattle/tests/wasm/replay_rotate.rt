@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
+
+fn rotate(x: u64, y: u32) -> u8 {
+    if x.rotate_left(65) == 1 && x.rotate_right(63) == 1
+        && y.rotate_left(31) == 2147483648 && y.rotate_right(33) == 2147483648 {
+        42
+    } else {
+        0
+    }
+}
+
+fn main() -> u8 {
+    rotate(9223372036854775808, 1)
+}

@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0
+
+fn first() -> u8 { 1 }
+fn last() -> u8 { 42 }
+
+fn main() -> u8 {
+    let a = 1u32;
+    if a == 2 { first() } else { last() }
+}

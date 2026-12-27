@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: Apache-2.0
+
+fn first() -> u8 { 1 }
+fn last() -> u8 { 42 }
+
+fn choose(flag: bool) -> u8 {
+    let mut tag = 1u32;
+    if flag { tag = 2; }
+    match tag {
+        1 => first(),
+        2 => last(),
+        _ => 0,
+    }
+}
+
+fn main() -> u8 {
+    choose(true)
+}

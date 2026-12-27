@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: Apache-2.0
+
+fn first() -> u8 { 0 }
+fn other() -> u8 { 42 }
+fn last() -> u8 { 1 }
+
+fn choose(n: u32) -> u8 {
+    match n {
+        10 | 12 => first(),
+        13 => other(),
+        14 => last(),
+        _ => 42,
+    }
+}
+
+fn main() -> u8 {
+    if choose(11) == 42 && choose(100) == 42 { choose(13) } else { 0 }
+}

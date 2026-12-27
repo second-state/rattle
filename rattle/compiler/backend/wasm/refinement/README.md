@@ -231,7 +231,7 @@ For any table satisfying `Aligned`, induction proves that every function lookup 
 
 ### Resolving generic calls and raw pointers
 
-[Instances.antt](src/Instances.antt) constructs the expected call targets from the packed bodies. Starting at `main`, it instantiates the caller's environment and uses MIR's `read_callee` to resolve the arguments of each direct call. It visits both branches, assigns each new instance a number on discovery and expands the most recently discovered pending body first, following the [compiler](../src/generator.rt). It also reserves indices for page operations and follows calls in their emitted bodies to account for private runtime helpers. A gap in that numbering fails the lookup.
+[Instances.antt](src/Instances.antt) constructs the expected call targets from the packed bodies. Starting at `main`, it instantiates the caller's environment and uses MIR's `read_callee` to resolve the arguments of each direct call. It visits the emitted branches, assigns each new instance a number on discovery and expands the most recently discovered pending body first, following the [compiler](../src/generator.rt). It also reserves indices for page operations and follows calls in their emitted bodies to account for private runtime helpers. A gap in that numbering fails the lookup.
 
 The `exact` and `unique` lemmas show that a successful check fixes the full callee at an index, including its type, const and witness arguments. Replay separately checks its Wasm signature, operand values, execution and return. A witness can pass through a direct call such as `read<T: Copy>`. A statically known witness can also select a method.
 
@@ -266,6 +266,42 @@ The [projection](../../../cli/wasm/src/projection.rt) visits each function with 
 | [Generic method](../../../../tests/wasm/replay_generic_method.rt) | Slot 1 combines the impl's `u32` and the caller's `u64`. | 97 |
 | [Associated type](../../../../tests/wasm/replay_associated.rt) | `size_of` reads an associated type without calling a method. | 67 |
 | [Supertrait](../../../../tests/wasm/replay_supertrait.rt) | The method needs both the supplied witness and the supertrait it selects. | 59 |
+
+### Following a switch
+
+[Packed.antt](src/Packed.antt) decodes `VariantOf`, `VariantAt`, the ordered key lists of each `Switch` arm and its fallback body. The compiler reference parser checks the same tagged u128 keys and nested bodies. A compiler-generated `Unreachable` remains a MIR fault if selected. The MIR machine reads its own operand and chooses the first matching arm.
+
+[Instance discovery](src/Instances.antt) follows calls in all arms of a dynamic switch. When the [compiler](../src/statements.rt) folds a constant choice it emits only the selected branch. To preserve the Wasm function indices, discovery follows literal values, copies, supported unsigned comparisons and layout constants from earlier single assignments in the enclosing sequence. It counts writes across the whole function. Arguments and locals with multiple writers stay dynamic. A missing or mismatched call target fails replay.
+
+[Machine.antt](src/Machine.antt) implements `select` and `br_table`. The latter pops the i32 selector, looks up the branch depth or its default, then takes the same structured jump as `br`. The encoder includes the ordered depths and the default in the checked file.
+
+| Program | Control flow | Steps |
+|---|---|---:|
+| [Returned option](../../../../tests/wasm/replay_opt.rt) | Read the variant after a generic call | 69 |
+| [Borrowed option](../../../../tests/wasm/replay_option_at.rt) | Read the tag in memory, then the payload | 75 |
+| [Optional pointer](../../../../tests/wasm/replay_niche.rt) | Distinguish a null niche and a live borrow with `select` | 106 |
+| [Dense switch](../../../../tests/wasm/replay_dense.rt) | Shared keys, a hole, the default and a call inside a selected arm | 164 |
+| [Wide keys](../../../../tests/wasm/replay_dense64.rt) | Reject an out-of-range key before narrowing the index to i32 | 92 |
+| [Constant switch](../../../../tests/wasm/replay_fold.rt) | Skip earlier arms when assigning the selected function its index | 41 |
+| [Constant comparison](../../../../tests/wasm/replay_foldcmp.rt) | Follow the emitted branch after folding equality | 41 |
+| [Mutable selector](../../../../tests/wasm/replay_reassigned.rt) | A conditional reassignment keeps both calls in the image | 83 |
+
+The dense switch test redirects key 13 to the default. Both arms return 42. Every WasmEdge mode still exits 42, while replay detects the missing call.
+
+### Checking integer operations
+
+[Scalar.antt](src/Scalar.antt) relates MIR's leading zeros, trailing zeros, population count and wrapping unsigned right shift to individual Wasm steps for arbitrary operands at both widths. Each rule preserves the rest of the operand stack and the surrounding frames. [Machine.antt](src/Machine.antt) treats a zero divisor as a trap. An arithmetic trap cannot justify a stack overflow certificate.
+
+The [integration tests](../../../../tests/wasm/machine.py) pin the first exit step on ordinary builds. Replacing the MIR operation `x | 4` by `x & 4` leaves a valid packed function. Its result disagrees with the unchanged Wasm file and replay fails.
+
+| Program | Operation | Steps |
+|---|---|---:|
+| [u32](../../../../tests/wasm/replay_bits32.rt) and [u64](../../../../tests/wasm/replay_bits64.rt) | Division, remainder, ordering, bitwise operations and shifts by an i32 | 128 and 130 |
+| [Bit counts](../../../../tests/wasm/replay_zeros.rt) | Count both ends of zero and a single set bit | 144 |
+| [Rotations](../../../../tests/wasm/replay_rotate.rt) | Move the high bit across the word boundary with amounts beyond the width | 121 |
+| [Casts](../../../../tests/wasm/replay_casts.rt) | Widen u8 and u32 to u64 | 60 |
+| [Full-width shifts](../../../../tests/wasm/replay_boundary.rt) | Mask the shift amount and complement a word | 105 |
+| [Signed argument](../../../../tests/wasm/replay_signed_arg.rt) | Preserve the i32 representation of −42 across a call and return | 51 |
 
 ### Checking a compiled stack slot
 
@@ -709,6 +745,8 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] Infer the execution length and aligned stack placements for supported closed programs, including multiple live slots in recursive frames.
 - [x] [Replay a frame with multiple allocations](#replaying-a-compiled-command) across branches and recursive direct calls, including a computed exit byte.
 - [x] Relate the dynamic array place in the projected fixture to Wasm effective addresses and prove when its in-block offset preserves the access.
+- [x] [Replay variant reads and switches](#following-a-switch), including branch tables and constant choices.
+- [x] [Check unsigned integer operations](#checking-integer-operations) across 32-bit and 64-bit operands.
 - [x] [Resolve generic direct calls](#resolving-generic-calls-and-raw-pointers) across multiple specializations and interleaved runtime calls.
 - [x] Replay raw pointer arithmetic, exposed addresses and unaligned loads and stores.
 - [x] [Check named type layouts](#checking-named-type-layouts) for stack, static and mapped aggregates, including nested generic fields.
