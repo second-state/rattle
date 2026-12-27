@@ -197,8 +197,17 @@ This inductive bound applies to nullary functions with one direct child per call
 
 ### Replaying a compiled command
 
-[Replay.antt](src/Replay.antt) proves a single rule for finite, pure, single-threaded executions. Given the projected table, the module image and an instruction budget, the only execution hints are the addresses of fresh allocations in order. The proof checks the expected byte and termination separately. No hint chooses a branch, supplies a loaded value, selects a callee or specifies a synchronization step.
+[Replay.antt](src/Replay.antt) proves a single rule for finite, pure, single-threaded executions. To try it from `rattle/`, use a source checkout with the Wasm compiler, AnTT, WABT and WasmEdge available.
 
+```sh
+python3 -B tests/wasm/replay.py tests/wasm/replay_tree.rt --expect 42
+python3 -B tests/wasm/replay.py tests/wasm/replay_tree.rt --stack-size 48 --overflow
+```
+
+[The driver](../../../../tests/wasm/replay.py) accepts a single `.rt` file with a closed `u8` entry. Choose an expected exit byte or an explicit guest stack overflow. The defaults are 64 bytes of stack and `--fuel 512`. The driver stages a fresh projection, checks it with AnTT, compares the complete Wasm file with an ordinary build, then runs the module in all three WasmEdge modes. It keeps generated files in a temporary directory. The scope of `./wasm.sh verify-mir` is unchanged.
+
+- [Machine.antt](src/Machine.antt) computes the number of steps to the first inactive state within the budget. `within` proves that this count is bounded and `same_end` proves that the machine reaches the same state at the full budget. The driver requires a terminal outcome. For [the recursive sample](../../../../tests/wasm/replay_tree.rt), `--fuel 146` falls one step short and the proof fails.
+- [Placement.antt](src/Placement.antt) proposes stack addresses by looking ahead up to 16 instructions for the prologue's stack-pointer update. It rounds each address up to the requested alignment and skips overlapping live slots in allocation order. This heuristic targets ascending frame layouts and can miss valid placements. Replay independently checks its proposals. The driver supplies no branch choices, loaded values, callees, synchronization points or allocation addresses.
 - [ReplayMir.antt](src/ReplayMir.antt) uses the real MIR entry, continuations, silent loop choices and world operations. Every successful step is a scheduled move of the awake thread. The world checks memory access history and the proof preserves disjointness of live blocks.
 - [ReplayEvent.antt](src/ReplayEvent.antt) checks call depth, projected target, arity, arguments in operand-stack order and return values. For each load or store it checks the direction, width and effective address including the instruction offset. A delay before the next MIR move cannot cross a call, return or memory instruction. The initial move admits no delay.
 - At each synchronization point the proof checks the page bound, every live block's bounds and absence of holes, and all initialized bytes. `prefix` extends a proof of the remaining execution through an accepted prefix, absorbing a finite delay into the preceding segment. `prepend` specializes this rule to successful simulation paths. `prove` gives bounded progress and a fair MIR explanation for every successful exit at any fuel.
@@ -213,7 +222,7 @@ This inductive bound applies to nullary functions with one direct child per call
 | Alternate branch calling a different helper | 64 | 63 | 38 |
 | Seven loop iterations with two-argument helpers | 32 | 314 | 42 |
 
-Each branching module includes both arms. One uses a loaded word as the argument of a recursive call. The other calls a separate function. Both paths reload a live caller byte after the call. The tests cross builds with different computed indices or recursive arguments, shift an all-zero array, overlap allocations and edit an unused function. All of these changes preserve the sample exit and must fail the corresponding proof.
+Each branching module includes both arms. One uses a loaded word as the argument of a recursive call. The other calls a separate function. Both paths reload a live caller byte after the call. A further test allocates a byte and a word in every recursive frame and reads the saved byte after each child returns. The tests cross builds with different computed indices or recursive arguments, shift an all-zero array, overlap allocations and edit an unused function. All of these changes preserve the sample exit and must fail the corresponding proof.
 
 Replay covers a concrete run of each closed command. The general theorem is conditional on successful replay and a matching machine outcome. It assumes the ordinary `proc_exit` layout and projected function order. Missing or extra placements, unsupported operations and exhausted fuel before termination cannot establish the certificate. Universal bounds for arbitrary recursion, arbitrary raw pointers, effects and nontermination remain open.
 
@@ -358,6 +367,7 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] [Check two live slots in one compiled frame](#checking-two-live-stack-slots), including four-byte stores and a load at offset 4, preservation of a neighboring byte and both outcomes of a full-word comparison.
 - [x] [Preserve a live caller byte and its pointer](#keeping-a-caller-pointer-across-a-nested-call) across a direct call that allocates, overwrites, reads and releases a separate stack block.
 - [x] [Preserve multiple live caller blocks](#preserving-live-blocks-across-a-chain-of-calls) across finite chains of direct calls. Prove the stack requirement, execution bound and short-stack trap by induction.
+- [x] Infer the execution length and aligned stack placements for supported closed programs, including multiple live slots in recursive frames.
 - [x] [Replay a frame with multiple allocations](#replaying-a-compiled-command) across branches and recursive direct calls, including a computed exit byte.
 - [x] Relate the dynamic array place in the projected fixture to Wasm effective addresses and prove when its in-block offset preserves the access. General computed places, raw pointers and arbitrary address expressions remain open.
 - [x] Exercise two independently computed `usize` operands in the projected fixture and carry their strict addition into the dynamic `Element` address.

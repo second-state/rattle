@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: Apache-2.0
+
+fn descend(n: u32) -> u8 {
+    if n == 0 { 41 } else { descend(n - 1) }
+}
+
+fn other() -> u8 { 37 }
+
+fn main() -> u8 {
+    let mut tag = 1u8;
+    let mut which = 2u32;
+    let t = &mut tag;
+    let w = &mut which;
+    let value = if *w == 2 { descend(*w) } else { other() };
+    *t + value
+}

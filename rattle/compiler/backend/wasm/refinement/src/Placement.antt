@@ -1,0 +1,80 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Propose stack placements for Replay. The ordinary replay checks each
+-- proposal against both machines before accepting the certificate.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌
+from RattleDenotation.Operations use on_world, plain
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use end_of
+from RattleLanguage.MemoryOp use allocate_stack
+from RattleMachine.Machine use State, running
+from RattleMachine.Thread use Thread, at_node
+from RattleMemory.Memory use Block
+from RattleTrees.Node use op
+from RattleWasm.Machine use Image, State as Wasm, active, step
+from RattleWasm.Module use call, global_set, return
+from RattleWasm.Packed use Table
+from RattleWasm.ReplayEvent use Action, decide, move, reject, wait
+from RattleWasm.ReplayMir use advance
+from native.Bool use leb, ltb
+from std.Bool use cond, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+
+-- MIR may request storage before the prologue finishes. Look ahead as
+-- far as its stack-pointer update, staying within the current frame.
+abbrev floor : Image → ℕ → Wasm → ℕ → ℕ
+floor _ zero _ top = top
+floor code (suc n) (active st f back) top = elim f.code [
+  | call _ ∷ _ ↦ top
+  | return ∷ _ ↦ top
+  | [] ↦ top
+  | global_set zero ∷ _ ↦ elim f.stack [ base ∷ _ ↦ cond (leb base top) base top | [] ↦ top ]
+  | _ ↦ floor code n (step code (active st f back)) top
+]
+floor _ _ _ top = top
+
+abbrev align_up : ℕ → ℕ → ℕ
+align_up addr alignment = ((addr + alignment - 1) / alignment) * alignment
+
+-- MIR appends blocks in allocation order. In the ordinary ascending
+-- frame layout the next aligned spot follows all earlier live slots
+-- that overlap it. Caller blocks lie above the current frame.
+abbrev spot : List Block → ℕ → ℕ → ℕ → ℕ
+spot [] a _ _ = a
+spot (b ∷ bs) a size align =
+    let end = end_of b.addresses in
+    let overlap = b.live && ltb a end && ltb b.addresses.start (a + size) in
+    spot bs (cond overlap (align_up end align) a) size align
+
+abbrev propose : Image → Wasm → List Block → Thread → List ℕ
+propose code (active st f back) memory
+      (at_node (op (inl (on_world (plain (allocate_stack size align)))) _) _) =
+    elim st.globals [
+      | top ∷ _ ↦
+          let base = floor code 16 (active st f back) top in
+          [ spot memory (align_up base align) size align ]
+      | [] ↦ []
+    ]
+propose _ _ _ _ = []
+
+abbrev resume : (State → List ℕ) → List ℕ → Option State → List ℕ
+resume _ _ none = []
+resume later [] (some next) = later next
+resume later (base ∷ _) (some next) = base ∷ later next
+
+abbrev follow : Program → State → (State → List ℕ) → List ℕ → Action → List ℕ
+follow _ _ _ _ reject = []
+follow _ m later _ wait = later m
+follow p m later candidate (move base _) = resume later candidate (advance p base m)
+
+abbrev pub infer : Program → Table → Image → ℕ → State → Wasm → List ℕ
+infer _ _ _ zero _ _ = []
+infer p entries code (suc n) (running [ t ] w) (active st f back) =
+    let s = active st f back in
+    let candidate = propose code s w.memory t in
+    let later = step code s in
+    follow p (running [ t ] w) (λ next. infer p entries code n next later) candidate
+      (decide entries code t f back candidate)
+infer _ _ _ _ _ _ = []

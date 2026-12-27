@@ -115,7 +115,8 @@ def main():
                                       "RattleWasm.FrameChain", "RattleWasm.FrameMemory", "RattleWasm.PointerOffset",
                                       "RattleWasm.StackCall", "RattleWasm.WideWord", "RattleWasm.Wide",
                                       "RattleWasm.DynamicMir", "RattleWasm.ReplayMir",
-                                      "RattleWasm.ReplayEvent", "RattleWasm.Replay", "RattleWasm.Trap"}
+                                      "RattleWasm.ReplayEvent", "RattleWasm.Replay", "RattleWasm.Trap",
+                                      "RattleWasm.Placement"}
     report = check(THEORY / "src", required, ROOT / "build/wasm/proofs/refinement.json")
     print(f"AnTT accepted {report['sums']['admitted']} declarations without holes or axioms.")
     check_reference()
@@ -128,6 +129,8 @@ def main():
                   "store64_with _ n ∷ _ ↦ eqb width 4", "array_replay", diagnostic="NoProofFound")
     reject_change("machine", "ReplayEvent", "read_at f p.address size",
                   "write_at f p.address size", "array_replay", diagnostic="NoProofFound")
+    reject_change("machine", "Placement", "floor code 16 (active st f back)",
+                  "floor code 0 (active st f back)", "inferred", diagnostic="NoProofFound")
     reject_change("machine", "Trap", "run code 7 (active st f back)",
                   "run code 6 (active st f back)", "forced")
     reject_change("machine", "WideWord",

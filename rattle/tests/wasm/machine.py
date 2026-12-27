@@ -49,21 +49,8 @@ fn main() -> u8 {
 }
 """
 
-TREE_SOURCE = """fn descend(n: u32) -> u8 {
-    if n == 0 { 41 } else { descend(n - 1) }
-}
+TREE_SOURCE = Path(__file__).with_name("replay_tree.rt").read_text()
 
-fn other() -> u8 { 37 }
-
-fn main() -> u8 {
-    let mut tag = 1u8;
-    let mut which = INPUTu32;
-    let t = &mut tag;
-    let w = &mut which;
-    let value = if *w == TARGET { descend(*w) } else { other() };
-    *t + value
-}
-"""
 
 # WABT proposes the image. AnTT re-encodes the entire file from that image
 # and checks the caller and callee against the same build's packed MIR.
@@ -429,21 +416,28 @@ guard_trap = short program {entry} {count} {stack} test linked 8 8 (at program {
     return text
 
 
+def compile_projected(source, module, stack):
+    output = subprocess.check_output(
+        ["./wasm.sh", source, module, "--stack-size", str(stack), "--project-mir", "main"],
+        cwd=ROOT, text=True)
+    table = projection(output)
+    if not table:
+        raise ValueError("empty MIR projection")
+    return table
+
+
 def build(folder, text, stack, *, name="loops", functions=5):
     source, module = folder / f"{name}.rt", folder / f"{name}.wasm"
     source.write_text(text)
-    options = ["--stack-size", str(stack)]
-    output = subprocess.check_output(["./wasm.sh", source, module, *options, "--project-mir", "main"],
-                                     cwd=ROOT, text=True)
-    table = projection(output)
+    table = compile_projected(source, module, stack)
     if len(table) != functions:
         raise ValueError(f"expected {functions} reachable functions for {name}")
     return module, table
 
 
-def check_ordinary(module, stack):
+def check_ordinary(module, stack, source=None):
     ordinary = module.with_name("ordinary.wasm")
-    output = subprocess.check_output(["./wasm.sh", module.with_suffix(".rt"), ordinary,
+    output = subprocess.check_output(["./wasm.sh", source or module.with_suffix(".rt"), ordinary,
                                       "--stack-size", str(stack)], cwd=ROOT)
     if output or ordinary.read_bytes() != module.read_bytes():
         raise SystemExit("projecting MIR changed ordinary codegen")
@@ -457,19 +451,21 @@ def check_modes(module, expected, *, trap):
             raise SystemExit(f"unexpected {mode} outcome: {result}")
 
 
-REPLAY_IMPORTS = reference.IMPORTS + """from RattleBehavior.Behavior use Allows
+REPLAY_IMPORTS = reference.IMPORTS + """from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
+from RattleBehavior.Behavior use Allows
 from RattleTrees.Proofs.Tree use pure-bind, root-bind, root-generate, root-node
 from RattleWasm.Command use initial, source
 use RattleWasm.Entry
 from RattleWasm.Execution use Gives, exit_of, outcome
 from RattleWasm.File use binary
-from RattleWasm.Machine use run
+from RattleWasm.Machine use elapsed, run, same_end, within
 from RattleWasm.Module use
     Bytes, Image, add, add64, align1, align2, align4, align8, and32, block, br, br_if, call, const,
     const64, defined, defined_locals, discard, end_block, eq, eqz, exit_host, extend_i32_u,
     global_get, global_set, i32_local, i64_local, if_then, load8, load32_with, load64_with,
     local_get, local_set, local_tee, loop, lt_u, mul, ne, nop, or64, otherwise, return, shl64,
     store8, store32_with, store64_with, sub, unreachable, wrap_i64
+from RattleWasm.Placement use infer
 from RattleWasm.Replay use prove, replay
 from RattleWasm.Simulation use last
 from RattleWasm.Status use expected
@@ -482,9 +478,16 @@ from std.Path use refl, subst, sym, ◌≡◌
 """
 
 
-def replay_input(module, table, stack):
+def replay_input(module, table, stack, budget, *, overflow=False, override=None, guard_at=None):
     entry, functions, symbols, _, _ = disassemble(module)
     main = next(iter(table))
+    span = "duration - 7" if overflow else "duration"
+    if guard_at is not None:
+        span = str(guard_at)
+    placements = f"""infer (source entries {main} {stack}).program entries program ticks
+    (Entry.initial {main}) (initial program {entry} {stack})"""
+    if override is not None:
+        placements = reference.literal(override)
     return entry, main, REPLAY_IMPORTS + reference.alignment(table) + f"""
 abbrev program : Image
 program = [ {', '.join(functions)} ]
@@ -498,41 +501,54 @@ labels = [ {symbols} ]
 encoded : binary program {entry} {stack} labels ≡ some bytes
 encoded = refl
 
+abbrev duration : ℕ
+duration = elapsed program {budget} (initial program {entry} {stack})
+
+bounded : duration ≤ {budget}
+bounded = within program {budget} (initial program {entry} {stack})
+
+stable : run program duration (initial program {entry} {stack})
+    ≡ run program {budget} (initial program {entry} {stack})
+stable = same_end program {budget} (initial program {entry} {stack})
+
+abbrev ticks : ℕ
+ticks = {span}
+
+abbrev bases : List ℕ
+bases = {placements}
 """
 
 
-def replay_claim(module, table, stack, expected, ticks, bases):
-    entry, main, header = replay_input(module, table, stack)
+def replay_claim(module, table, stack, expected, *, budget=512, override=None):
+    entry, main, header = replay_input(module, table, stack, budget, override=override)
     return header + f"""
-checked : replay (source entries {main} {stack}).program entries program {ticks} false {reference.literal(bases)}
+checked : replay (source entries {main} {stack}).program entries program ticks false bases
     (Entry.initial {main}) (initial program {entry} {stack}) ≡ some (last {expected})
 unfolding RattleTrees.Tree.iterate
 checked = simp (pure-bind, root-bind, root-node, root-generate)
 
-before_exit : outcome (run program {ticks - 1} (initial program {entry} {stack})) ≡ none
+before_exit : outcome (run program (duration - 1) (initial program {entry} {stack})) ≡ none
 before_exit = refl
 
-observed : outcome (run program {ticks} (initial program {entry} {stack}))
+observed : outcome (run program ticks (initial program {entry} {stack}))
     ≡ some (expected {1024 + stack} {expected})
 observed = refl
 
-certificate : Certificate bytes entries {main} {stack} program {entry} {ticks} labels
+certificate : Certificate bytes entries {main} {stack} program {entry} ticks labels
 certificate = certify aligned (record {{
     emitted = encoded;
-    refines = (prove entries {main} {stack} program {entry} {expected} {ticks} {reference.literal(bases)} omega checked observed).0;
+    refines = (prove entries {main} {stack} program {entry} {expected} ticks bases omega checked observed).0;
 }})
 
 sample : Allows (compiler_source entries {main} {stack}) (λ _ _. false) (terminal {expected} [])
-sample = certificate.refines.all_exits {ticks} {expected}
-    (exit_of (run program {ticks} (initial program {entry} {stack})) {expected}
+sample = certificate.refines.all_exits ticks {expected}
+    (exit_of (run program ticks (initial program {entry} {stack})) {expected}
         (subst (λ end. Gives end {expected}) (sym observed) refl))
 """
 
 
-def overflow_claim(module, table, stack, ticks, bases, *, observed_at=None):
-    if observed_at is None:
-        observed_at = ticks + 7
-    entry, main, header = replay_input(module, table, stack)
+def overflow_claim(module, table, stack, *, budget=512, guard_at=None):
+    entry, main, header = replay_input(module, table, stack, budget, overflow=True, guard_at=guard_at)
     return """from RattleBehavior.Behavior use overflowed
 from RattleWasm.Execution use trap
 from RattleWasm.Termination use terminal_status
@@ -541,21 +557,21 @@ from RattleWasmReference use OverflowCertificate, certify_overflow
 """ + header + f"""
 checked :
     let entry = initial program {entry} {stack} in
-    let result = replay (source entries {main} {stack}).program entries program {ticks} false
-        {reference.literal(bases)} (Entry.initial {main}) entry in
-    Trap.refused result (run program {ticks} entry) ≡ true
+    let result = replay (source entries {main} {stack}).program entries program ticks false
+        bases (Entry.initial {main}) entry in
+    Trap.refused result (run program ticks entry) ≡ true
 unfolding RattleTrees.Tree.iterate
 checked = simp (pure-bind, root-bind, root-node, root-generate)
 
-before_trap : outcome (run program {observed_at - 1} (initial program {entry} {stack})) ≡ none
+before_trap : outcome (run program (duration - 1) (initial program {entry} {stack})) ≡ none
 before_trap = refl
 
-observed : outcome (run program {observed_at} (initial program {entry} {stack})) ≡ some trap
+observed : outcome (run program duration (initial program {entry} {stack})) ≡ some trap
 observed = refl
 
-certificate : OverflowCertificate bytes entries {main} {stack} program {entry} {ticks} labels
+certificate : OverflowCertificate bytes entries {main} {stack} program {entry} ticks labels
 certificate = certify_overflow aligned encoded
-    (Trap.prove entries {main} {stack} program {entry} {ticks} {reference.literal(bases)} checked)
+    (Trap.prove entries {main} {stack} program {entry} ticks bases checked)
 
 sample : Allows (compiler_source entries {main} {stack}) (λ _ _. false)
     (terminal_status overflowed [])
@@ -565,13 +581,25 @@ sample = certificate.refines.explains
 
 REPLAY_MODULES = SIMULATION | reference.REFERENCE | {
     "RattleWasm.Packed", "RattleWasm.Command", "RattleWasm.File", "RattleWasm.Entry", "RattleWasm.Status",
-    "WasmCertificate", "RattleWasm.Replay", "RattleWasm.ReplayMir", "RattleWasm.ReplayEvent",
+    "WasmCertificate", "RattleWasm.Placement", "RattleWasm.Replay", "RattleWasm.ReplayMir", "RattleWasm.ReplayEvent",
 }
 
 
-def check_replay(theory, module, table, stack, expected, ticks, bases, *, pinned=False):
-    claim = replay_claim(module, table, stack, expected, ticks, bases)
-    required = {"aligned", "encoded", "checked", "observed", "before_exit", "certificate", "sample"}
+def verify_replay(theory, module, table, stack, expected, *, budget=512, exact=None,
+                  pinned=False, source=None):
+    overflow = expected == "overflow"
+    if overflow:
+        claim = overflow_claim(module, table, stack, budget=budget)
+    else:
+        claim = replay_claim(module, table, stack, expected, budget=budget)
+    required = {"aligned", "encoded", "checked", "observed", "certificate", "sample", "bounded", "stable",
+                "before_trap" if overflow else "before_exit"}
+    if exact is not None:
+        claim += f"""
+exact : duration ≡ {exact}
+exact = refl
+"""
+        required.add("exact")
     if pinned:
         # Keep the independent request lemmas and instruction-level examples
         # on exactly the compiler output used by the end-to-end certificate.
@@ -586,13 +614,16 @@ same_image = refl
 """
         required.update({"same_projection", "same_image"})
     (theory / "Lib.antt").write_text(claim)
-    report = check(theory, REPLAY_MODULES, declared=True)
+    modules = REPLAY_MODULES | ({"RattleWasm.Trap"} if overflow else set())
+    report = check(theory, modules, declared=True)
     missing = required - set(report["declared"]["WasmCertificate"])
     if missing:
         raise SystemExit(f"missing replay checks for {module.name}: {sorted(missing)}")
-    check_ordinary(module, stack)
-    check_modes(module, expected, trap=False)
-    print(f"AnTT replay and WasmEdge agree for {module.stem} in {ticks} steps, exit {expected}.")
+    check_ordinary(module, stack, source)
+    check_modes(module, 134 if overflow else expected, trap=overflow)
+    timing = f"in {exact} steps" if exact is not None else f"within {budget} steps"
+    status = "stack overflow" if overflow else f"exit {expected}"
+    print(f"AnTT replay and WasmEdge agree for {(source or module).stem} {timing}, {status}.")
 
 
 def reject_replay(theory, claim, change, lemma="checked"):
@@ -603,23 +634,13 @@ def reject_replay(theory, claim, change, lemma="checked"):
 
 
 def check_overflows(theory):
-    # Number of steps to the failing prologue, before its seven guard instructions.
-    text = TREE_SOURCE.replace("INPUT", "2").replace("TARGET", "2")
+    # Pin the first trap independently of the inferred guard position.
+    text = TREE_SOURCE
     with tempfile.TemporaryDirectory() as work:
         folder = Path(work)
-        for stack, ticks in [(0, 1), (16, 29), (48, 71)]:
+        for stack, exact in [(0, 8), (16, 36), (48, 78)]:
             module, table = build(folder, text, stack, name="overflow", functions=3)
-            bases = [1024 + stack - 16, 1024 + stack - 12] if stack else []
-            claim = overflow_claim(module, table, stack, ticks, bases)
-            (theory / "Lib.antt").write_text(claim)
-            report = check(theory, REPLAY_MODULES | {"RattleWasm.Trap"}, declared=True)
-            required = {"aligned", "encoded", "checked", "observed", "before_trap", "certificate", "sample"}
-            missing = required - set(report["declared"]["WasmCertificate"])
-            if missing:
-                raise SystemExit(f"missing overflow checks for {module.name}: {sorted(missing)}")
-            check_ordinary(module, stack)
-            check_modes(module, 134, trap=True)
-            print(f"AnTT and WasmEdge agree on stack overflow at step {ticks + 7}, stack {stack}.")
+            verify_replay(theory, module, table, stack, "overflow", exact=exact)
             if stack == 0:
                 # The bottom and top are equal. Reading the wrong global still
                 # triggers unreachable on exactly the same instruction.
@@ -630,11 +651,11 @@ def check_overflows(theory):
                 edited = folder / "wrong-global.wasm"
                 edited.write_bytes(body.replace(guard, b"\x23\x01" + guard[2:], 1))
                 check_modes(edited, 134, trap=True)
-                (theory / "Lib.antt").write_text(overflow_claim(edited, table, stack, ticks, bases))
+                (theory / "Lib.antt").write_text(overflow_claim(edited, table, stack))
                 reference.expect_failure(theory, "checked", "certificate", "sample", diagnostic="NoProofFound")
                 print("AnTT rejected a malformed guard with the same trap and step count.")
         # A later trap cannot justify refusing the earlier, successful guard.
-        changed = overflow_claim(module, table, 48, 29, bases, observed_at=78)
+        changed = overflow_claim(module, table, 48, guard_at=29)
         (theory / "Lib.antt").write_text(changed)
         reference.expect_failure(theory, "checked", "certificate", "sample", diagnostic="NoProofFound")
         print("AnTT rejected an earlier successful guard despite the eventual stack trap.")
@@ -644,28 +665,31 @@ def check_replays(theory):
     with tempfile.TemporaryDirectory() as work:
         folder = Path(work)
         module, table = build(folder, DYNAMIC_POINTER_SOURCE, 64, name="dynamic", functions=1)
-        check_replay(theory, module, table, 64, 42, 101, [1072], pinned=True)
+        verify_replay(theory, module, table, 64, 42, exact=101, pinned=True)
         shifted = DYNAMIC_POINTER_SOURCE.replace("delta = 1", "delta = 6")
         other, mir = build(folder, shifted, 64, name="shifted", functions=1)
-        check_replay(theory, other, mir, 64, 42, 101, [1072])
-        reject_replay(theory, replay_claim(other, table, 64, 42, 101, [1072]), "a different Wasm index")
-        reject_replay(theory, replay_claim(module, mir, 64, 42, 101, [1072]), "a different MIR index")
+        verify_replay(theory, other, mir, 64, 42, exact=101)
+        reject_replay(theory, replay_claim(other, table, 64, 42), "a different Wasm index")
+        reject_replay(theory, replay_claim(module, mir, 64, 42), "a different MIR index")
         zero, mir = build(folder, shifted.replace("= 42", "= 0"), 64, name="zero", functions=1)
-        check_replay(theory, zero, mir, 64, 0, 104, [1072])
+        verify_replay(theory, zero, mir, 64, 0, exact=104)
         # Every byte is zero here. An incorrect base still changes the effective address.
-        reject_replay(theory, replay_claim(zero, mir, 64, 0, 104, [1073]), "shifted storage")
+        reject_replay(theory, replay_claim(zero, mir, 64, 0, override=[1073]), "shifted storage")
 
     with tempfile.TemporaryDirectory() as work:
         folder = Path(work)
         # Both call targets, including the self call, are present in every file.
         for value, target, ticks, expected in [(0, 0, 89, 42), (3, 2, 63, 38), (2, 2, 147, 42)]:
-            text = TREE_SOURCE.replace("INPUT", str(value)).replace("TARGET", str(target))
+            text = TREE_SOURCE.replace("= 2u32", f"= {value}u32").replace("*w == 2", f"*w == {target}")
             module, table = build(folder, text, 64, name=f"tree{value}", functions=3)
-            check_replay(theory, module, table, 64, expected, ticks, [1072, 1076])
-        reject_replay(theory, replay_claim(module, table, 64, 42, 147, [1072, 1072]),
+            verify_replay(theory, module, table, 64, expected, exact=ticks)
+        (theory / "Lib.antt").write_text(replay_claim(module, table, 64, 42, budget=146))
+        reference.expect_failure(theory, "observed", "certificate", "sample")
+        print("AnTT rejected the budget one step before termination.")
+        reject_replay(theory, replay_claim(module, table, 64, 42, override=[1072, 1072]),
                       "overlapping caller allocations")
         _, changed = build(folder, text.replace("n - 1", "n - 2"), 64, name="shorter", functions=3)
-        reject_replay(theory, replay_claim(module, changed, 64, 42, 147, [1072, 1076]),
+        reject_replay(theory, replay_claim(module, changed, 64, 42),
                       "a different recursive call argument")
         # Alter the unused arm of the file only. The executed path is unchanged.
         body = module.read_bytes()
@@ -673,15 +697,35 @@ def check_replays(theory):
         if body.count(original) != 1:
             raise ValueError("ambiguous unused function body")
         edited = body.replace(original, b"\x41\x26\x0f\x00")
-        claim = replay_claim(module, table, 64, 42, 147, [1072, 1076])
+        claim = replay_claim(module, table, 64, 42)
         reject_replay(theory, claim.replace(reference.literal(body), reference.literal(edited)),
                       "a changed inactive function", "encoded")
+
+    # Every recursive frame has two live slots. The child allocates
+    # below its callers and the caller reads its own tag after return.
+    with tempfile.TemporaryDirectory() as work:
+        text = """fn descend(n: u32) -> u8 {
+    let mut tag = 1u8;
+    let mut number = n;
+    let t = &mut tag;
+    let p = &mut number;
+    let value = if *p == 0 { 39 } else { descend(*p - 1) };
+    value + *t
+}
+
+fn main() -> u8 {
+    descend(2)
+}
+"""
+        for stack, expected in [(64, 42), (48, "overflow")]:
+            module, table = build(Path(work), text, stack, name="frames", functions=2)
+            verify_replay(theory, module, table, stack, expected)
 
     with tempfile.TemporaryDirectory() as work:
         # A loop with silent MIR choices and two-argument helpers uses the
         # same replay proof as memory, branching and recursive calls.
         module, table = build(Path(work), Caller().source(7), 32)
-        check_replay(theory, module, table, 32, 42, 314, [])
+        verify_replay(theory, module, table, 32, 42, exact=314)
 
 
 def exercise(theory, folder, x, stack, expected, caller=Caller(), *, exact_steps=None):

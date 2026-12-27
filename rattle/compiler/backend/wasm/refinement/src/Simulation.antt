@@ -15,7 +15,7 @@ from RattleMachine.World use World
 from RattleWasm.Invariant use MemoryRelation, MemoryStateInvariant, Relation
 from RattleWasm.Machine use
     Frame, Image, Outcome, State as Wasm, Store, active, exited, invalid, returned as normal, run,
-    step, stopped
+    steady, step, stopped
 from RattleWasm.Termination use finished, terminal
 from std.Bool use false
 from std.List use List, [], ◌∷◌
@@ -97,10 +97,6 @@ simulate_path source image entry initial starts path = record {
   };
   advance = from_path;
 }
-
-abbrev steady : (image : Image) (n : ℕ) (s : Wasm) → step image s ≡ s → run image n s ≡ s
-steady _ zero _ _ = refl
-steady image (suc n) s same = rw same (steady image n s same)
 
 mod _ {source : Source} {image : Image} {entry : Wasm} (sim : Simulation source image entry) where
   -- During a delay the two memories may differ. The image is required at

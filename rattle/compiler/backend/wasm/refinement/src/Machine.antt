@@ -2,7 +2,7 @@
 
 -- Small steps of an instantiated i32/i64 module. Arguments are in source
 -- order in locals. Operand and control stacks have the top at the head.
-from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌, ◌≤◌
 from RattleWasm.Memory use Memory, byte, fits, put, put_word, put_word64, word, word64
 from RattleWasm.Module use
     Instruction, add, add64, and32, block, br, br_if, call, const, const64, discard, end_block, eq, eqz, global_get,
@@ -15,7 +15,7 @@ from native.List use drop, get_elem?, length, set, take
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], reverse, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
-from std.Path use refl, ◌≡◌
+from std.Path use refl, sym, ◌≡◌
 
 abbrev pub Stack : Type 0
 Stack = List ℕ
@@ -237,3 +237,28 @@ run_after image zero more s = let same : 0 + more ≡ more = omega in rw same re
 run_after image (suc n) more s =
     let same : suc n + more ≡ suc (n + more) = omega in
     rw same (run_after image n more (step image s))
+
+-- Find the first non-active state within a budget. A timeout uses the
+-- full budget and still needs an independent terminal observation.
+abbrev pub elapsed : Image → ℕ → State → ℕ
+elapsed _ zero _ = 0
+elapsed code (suc n) (active st f back) =
+    suc (elapsed code n (step code (active st f back)))
+elapsed _ (suc _) _ = 0
+
+pub within : (code : Image) (fuel : ℕ) (s : State)
+    → elapsed code fuel s ≤ fuel
+within _ zero _ = omega
+within code (suc n) (active st f back) = omega (within code n (step code (active st f back)))
+within _ (suc _) _ = omega
+
+pub steady : (image : Image) (n : ℕ) (s : State) → step image s ≡ s → run image n s ≡ s
+steady _ zero _ _ = refl
+steady image (suc n) s same = rw same (steady image n s same)
+
+pub same_end : (code : Image) (fuel : ℕ) (s : State)
+    → run code (elapsed code fuel s) s ≡ run code fuel s
+same_end _ zero _ = refl
+same_end code (suc n) (active st f back) = same_end code n (step code (active st f back))
+same_end code (suc n) (stopped st how) = sym (steady code n (stopped st how) refl)
+same_end code (suc n) invalid = sym (steady code n invalid refl)
