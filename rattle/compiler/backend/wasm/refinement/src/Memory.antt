@@ -4,7 +4,7 @@
 -- before checking the entire access. A store either fits or traps.
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌≤◌
 from native.Bool use eqb, leb
-from std.Bool use Bool, cond, true, ◌&&◌
+from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.Path use ◌≡◌
 
 pub record Memory : Type 0 where
@@ -25,6 +25,9 @@ within mem address width ok = grind_qf
 abbrev pub byte : Memory → ℕ → ℕ
 byte mem p = mem.contents p % 256
 
+abbrev pub half : Memory → ℕ → ℕ
+half m p = byte m p + 256 * byte m (p + 1)
+
 abbrev pub word : Memory → ℕ → ℕ
 word m p = byte m p + 256 * byte m (p + 1) + 65536 * byte m (p + 2) + 16777216 * byte m (p + 3)
 
@@ -38,6 +41,9 @@ word64 m p =
 abbrev pub put : Memory → (address value : ℕ) → Memory
 put m p v = record m { contents = λ q. cond (eqb p q) (v % 256) (m.contents q) }
 
+abbrev pub put_half : Memory → (address value : ℕ) → Memory
+put_half m p v = put (put m p v) (p + 1) (v / 256)
+
 abbrev pub put_word : Memory → (address value : ℕ) → Memory
 put_word m p v =
     put (put (put (put m p v) (p + 1) (v / 256)) (p + 2) (v / 65536)) (p + 3) (v / 16777216)
@@ -48,6 +54,12 @@ put_word64 m p v =
       (p + 2) (v / 65536)) (p + 3) (v / 16777216))
       (p + 4) (v / 4294967296)) (p + 5) (v / 1099511627776))
       (p + 6) (v / 281474976710656)) (p + 7) (v / 72057594037927936)
+
+pub read_back16 : (m : Memory) (p v : ℕ) → half (put_half m p v) p ≡ v % 65536
+read_back16 m p v =
+    let same : (i : ℕ) → eqb i i ≡ true = λ i. grind_qf in
+    let other : eqb (p + 1) p ≡ false = grind_qf in
+    rw (same (p + 1), same p, other) omega
 
 pub read_back : (m : Memory) (p v : ℕ) → word (put_word m p v) p ≡ v % 4294967296
 read_back m p v =

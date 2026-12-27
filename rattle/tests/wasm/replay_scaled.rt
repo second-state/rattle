@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+
+fn pick(index: usize, tag: u32) -> usize {
+    if tag == 42 { index + 1 } else { index }
+}
+
+fn main() -> u8 {
+    let mut values = [0u32; 2];
+    let i = pick(0, 42);
+    values[i] = 0x89abcdef;
+    if values[i] == 0x89abcdef { 42 } else { 7 }
+}

@@ -48,9 +48,9 @@ from RattleWasm.Locals use
 from RattleWasm.Machine use
     State, Store, active, exited, frame, invalid, launch, returned, run, stopped, trapped
 from RattleWasm.Memory use
-    Memory as WasmMemory, byte as wasm_byte, empty, put, put_word, word as wasm_word
+    Memory as WasmMemory, byte as wasm_byte, empty, put, put_half, put_word, word as wasm_word
 from RattleWasm.Module use
-    Bytes, Code, Image, add, align1, align2, block, br, br_if, call, const, defined, discard,
+    Bytes, Code, Image, add, align1, align2, block, br, br_if, call, const, const64, defined, discard, eq64, ne64, load16_with, store16_with,
     encode, end_block, envelope, eq, exit_host, global_set, if_then, load32, load32_with, load8,
     local_get, local_set, loop, otherwise, return, store32, store32_with, store8, unreachable
 from RattleWasm.Packed use decode
@@ -135,6 +135,25 @@ alignment_hints = refl
 
 last_word : eval [ const 65532, load32 0 ] ≡ stopped store (returned [ 0 ])
 last_word = refl
+
+-- The low halves agree. An equality test on narrowed operands would
+-- give the opposite answers for both 64-bit comparisons.
+wide_different :
+    eval [ const64 7, const64 4294967303, ne64 ] ≡ stopped store (returned [ 1 ])
+wide_different = refl
+
+wide_equal :
+    eval [ const64 7, const64 4294967303, eq64 ] ≡ stopped store (returned [ 0 ])
+wide_equal = refl
+
+half_access :
+    eval [ const 65532, const 0x1234abcd, store16_with align1 1, const 65533, load16_with align1 0 ]
+    ≡ stopped (record store { memory = put_half store.memory 65533 0x1234abcd })
+        (returned [ 0xabcd ])
+half_access = refl
+
+half_cross_page : eval [ const 65534, const 7, store16_with align2 1 ] ≡ stopped store trapped
+half_cross_page = refl
 
 cross_page : eval [ const 65533, const 123, store32 0 ] ≡ stopped store trapped
 cross_page = refl

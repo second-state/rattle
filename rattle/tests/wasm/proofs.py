@@ -146,6 +146,10 @@ def main():
                   "write 1 put (a + offset) (x + 1) xs", "write_step")
     reject_change("machine", "Machine", "read 1 byte (a + offset) xs",
                   "read 1 (λ mem q. byte mem q + 1) (a + offset) xs", "read_step")
+    reject_change("machine", "Machine", "write 2 put_half (a + offset) x xs",
+                  "write 1 put_half (a + offset) x xs", "half_cross_page")
+    reject_change("machine", "Machine", "read 2 half (a + offset) xs",
+                  "read 2 half (a + offset + 1) xs", "half_access")
     reject_change("machine", "Machine", "write 4 put_word (a + offset) x xs",
                   "write 4 put_word (a + offset) (x + 1) xs", "write_step")
     reject_change("machine", "Machine", "read 4 word (a + offset) xs",

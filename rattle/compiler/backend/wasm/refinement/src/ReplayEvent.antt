@@ -5,20 +5,22 @@
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
 from RattleDenotation.Operations use call as invoke, on_world, plain
 from RattleLanguage.MemoryOp use allocate_stack, load, map_pages, store
+from RattleLanguage.Syntax use Ty, u16, u32, u64, u8
+from RattleLanguage.Types use Concrete, scalar
 from RattleLanguage.Value use Value, bool, int, ptr, to_bits, unit
 from RattleMachine.Thread use Thread, at_node
 from RattleTrees.Node use op, ret
-from RattleWasm.Machine use Frame, Image, Stack, defined
+from RattleWasm.Machine use Frame, Image, Stack
 from RattleWasm.Module use
-    Code, call, defined_locals, load32_with, load64_with, load8, return, store32_with, store64_with,
-    store8
+    Code, LocalType, call, i32_local, i64_local, load16_with, load32_with, load64_with, load8,
+    return, signature, store16_with, store32_with, store64_with, store8
 from RattleWasm.Packed use Table
 from native.Bool use eqb
 from native.List use get_elem?, length
 from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], reverse, ◌∷◌
 from std.Logic use inl, inr
-from std.Option use some
+from std.Option use Option, none, some
 
 -- Ordinary proc_exit commands visit main first, reserve index 2 for
 -- finish, then number the remaining projected functions from 3.
@@ -42,11 +44,40 @@ arguments [] _ = true
 arguments (v ∷ rest) (x ∷ xs) = word v x && arguments rest xs
 arguments _ _ = false
 
-abbrev arity : Image → ℕ → ℕ → Bool
-arity image index count = elim (get_elem? image index) [
-  | some (defined n _ _ _) ↦ eqb n count
-  | some (defined_locals n _ _ _) ↦ eqb n count
-  | _ ↦ false
+-- A small integer can have the same bits at either width. Check
+-- parameter order and result width against the actual Wasm signature.
+abbrev accepts : LocalType → Value → Bool
+accepts i32_local (int u8 _) = true
+accepts i32_local (int u16 _) = true
+accepts i32_local (int u32 _) = true
+accepts i32_local (bool _) = true
+accepts i64_local (int u64 _) = true
+accepts i64_local (ptr _) = true
+accepts _ _ = false
+
+abbrev parameters : List LocalType → List Value → Bool
+parameters [] [] = true
+parameters (t ∷ ts) (a ∷ args) = accepts t a && parameters ts args
+parameters _ _ = false
+
+abbrev returns : Option LocalType → Concrete → Bool
+returns none (scalar Ty.unit) = true
+returns (some i32_local) (scalar Ty.bool) = true
+returns (some i32_local) (scalar (Ty.int u8)) = true
+returns (some i32_local) (scalar (Ty.int u16)) = true
+returns (some i32_local) (scalar (Ty.int u32)) = true
+returns (some i64_local) (scalar (Ty.int u64)) = true
+returns (some i64_local) (scalar Ty.non_null) = true
+returns (some i64_local) (scalar Ty.raw_pointer) = true
+returns _ _ = false
+
+abbrev calling : Image → ℕ → List Value → Concrete → Bool
+calling image index args output = elim (get_elem? image index) [
+  | some f ↦ elim (signature f) [
+    | some (params, result) ↦ parameters params args && returns result output
+    | none ↦ false
+  ]
+  | none ↦ false
 ]
 
 abbrev result : Value → Bool → Stack → Bool
@@ -56,9 +87,11 @@ result _ _ _ = false
 
 abbrev quiet : Code → Bool
 quiet (load8 _ ∷ _) = false
+quiet (load16_with _ _ ∷ _) = false
 quiet (load32_with _ _ ∷ _) = false
 quiet (load64_with _ _ ∷ _) = false
 quiet (store8 _ ∷ _) = false
+quiet (store16_with _ _ ∷ _) = false
 quiet (store32_with _ _ ∷ _) = false
 quiet (store64_with _ _ ∷ _) = false
 quiet (call _ ∷ _) = false
@@ -72,6 +105,7 @@ abbrev read_at : Frame → ℕ → ℕ → Bool
 read_at f a width = elim f.stack [
   | q ∷ _ ↦ elim f.code [
     | load8 n ∷ _ ↦ eqb width 1 && eqb a (q + n)
+    | load16_with _ n ∷ _ ↦ eqb width 2 && eqb a (q + n)
     | load32_with _ n ∷ _ ↦ eqb width 4 && eqb a (q + n)
     | load64_with _ n ∷ _ ↦ eqb width 8 && eqb a (q + n)
     | _ ↦ false
@@ -83,6 +117,7 @@ abbrev write_at : Frame → ℕ → ℕ → Bool
 write_at f a width = elim f.stack [
   | _ ∷ q ∷ _ ↦ elim f.code [
     | store8 n ∷ _ ↦ eqb width 1 && eqb a (q + n)
+    | store16_with _ n ∷ _ ↦ eqb width 2 && eqb a (q + n)
     | store32_with _ n ∷ _ ↦ eqb width 4 && eqb a (q + n)
     | store64_with _ n ∷ _ ↦ eqb width 8 && eqb a (q + n)
     | _ ↦ false
@@ -92,9 +127,9 @@ write_at f a width = elim f.stack [
 
 -- A return with no caller halts MIR and starts the WASI exit routine.
 abbrev ready : Table → Image → Thread → Frame → Bool
-ready entries image (at_node (op (inr (invoke target args _)) _) _) f = elim f.code [
+ready entries image (at_node (op (inr (invoke target args output)) _) _) f = elim f.code [
   | call i ∷ _ ↦
-      linked entries i target.id && arity image i (length args) && arguments (reverse args) f.stack
+      linked entries i target.id && calling image i args output && arguments (reverse args) f.stack
   | _ ↦ false
 ]
 ready _ _ (at_node (ret v) (_ ∷ _)) f = elim f.code [

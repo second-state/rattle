@@ -3,38 +3,49 @@
 -- Rebuild the whole proc_exit command. The backend interns signatures in
 -- discovery order, starting with main and finish. The host uses type 1.
 from Prim.Native.Nat use suc, ℕ, ◌+◌
-from RattleLanguage.Options use only_if, repeat, ◌>>=◌
+from RattleLanguage.Options use only_if, ◌>>=◌
 from RattleWasm.Command use Refines
 from RattleWasm.Module use
-    Bytes, Function, Image, defined, defined_locals, envelope, exit_host, leb, names
+    Bytes, Image, LocalType, Signature, envelope, exit_host, i32_local, leb, local_byte, names,
+    signature
 from RattleWasm.Packed use Table
 from native.Bool use eqb, ltb
 from native.List use length
-from std.Bool use Bool, beq, cond, false, true, ◌&&◌
-from std.List use List, [], ◌++◌, ◌∷◌
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
 
-abbrev Signature : Type 0
-Signature = ℕ × Bool
+abbrev result_bytes : Option LocalType → Bytes
+result_bytes none = [ 0 ]
+result_bytes (some t) = [ 1, local_byte t ]
 
 abbrev signatures : List Signature → Bytes
 signatures [] = []
-signatures ((arity, result) ∷ rest) =
-    [ 96 ] ++ leb 4 128 arity ++ repeat arity 127 ++ cond result [ 1, 127 ] [ 0 ] ++ signatures rest
+signatures ((params, result) ∷ rest) =
+    [ 96 ]
+    ++ leb 4 128 (length params)
+    ++ map local_byte params
+    ++ result_bytes result
+    ++ signatures rest
+
+abbrev same_types : List LocalType → List LocalType → Bool
+same_types [] [] = true
+same_types (a ∷ more) (b ∷ rest) = eqb (local_byte a) (local_byte b) && same_types more rest
+same_types _ _ = false
+
+abbrev same_result : Option LocalType → Option LocalType → Bool
+same_result none none = true
+same_result (some a) (some b) = eqb (local_byte a) (local_byte b)
+same_result _ _ = false
 
 abbrev same : Signature → Signature → Bool
-same (a, x) (b, y) = eqb a b && beq x y
+same (a, x) (b, y) = same_types a b && same_result x y
 
 abbrev intern : Signature → List Signature → ℕ × List Signature
 intern key [] = (0, [ key ])
 intern key (sig ∷ rest) =
     let next = intern key rest in cond (same key sig) (0, sig ∷ rest) (suc next.0, sig ∷ next.1)
-
-abbrev signature : Function → Option Signature
-signature exit_host = none
-signature (defined n _ result _) = some (n, result)
-signature (defined_locals n _ result _) = some (n, result)
 
 abbrev declarations : Image → List Signature → Option (List Signature × Bytes)
 declarations [] types = some (types, [])
@@ -53,7 +64,7 @@ binary (exit_host ∷ body) root stack labels = do
           && ltb root (length image)
           && eqb (length labels) (length image))
         tt
-  table ← declarations body [ (0, true), (1, false) ]
+  table ← declarations body [ ([], some i32_local), ([ i32_local ], none) ]
   let types = leb 4 128 (length table.0) ++ signatures table.0
   let ids = leb 4 128 (length body) ++ table.1
   some (envelope types ids (names labels) (1024 + stack) root image)

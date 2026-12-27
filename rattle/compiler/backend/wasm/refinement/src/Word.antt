@@ -1,13 +1,13 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- A Wasm word corresponds to four MIR bytes, least significant first.
+-- A Wasm halfword or word corresponds to two or four MIR bytes, least significant first.
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
 from RattleLanguage.Bytes use Bytes, byte_number, in_range, number_bytes, range, read_number
 from RattleLanguage.Target use little_endian
 from RattleLanguage.Value use Byte, Pointer, Provenance, byte, uninit
 from RattleMemory.Memory use Memory as MirMemory
 from RattleWasm.LinearMemory use ByteImage, PointerImage, StoreEffect, load8_byte, loaded_bytes
-from RattleWasm.Memory use Memory, put_word, word
+from RattleWasm.Memory use Memory, half, put_half, put_word, word
 from native.Bool use eqb
 from std.Bool use false, true
 from std.Option use Option, some
@@ -117,3 +117,68 @@ decoded_load32 mir linear pointer w initialized =
     decoded_word (loaded_bytes mir linear pointer w) (word linear pointer.address)
       (load32_matches mir linear pointer w) initialized
     ∙ ap {B = Option ℕ} some omega
+
+-- i32.store16 truncates to the low two bytes and i32.load16_u
+-- zero-extends the result. Both form one MIR access.
+abbrev pub HalfImage : Bytes → ℕ → Type 0
+HalfImage bytes n = (i : ℕ) → i < 2 → ByteImage (bytes i) (digit n i)
+
+pub encoded_half : (n : ℕ) (p : Provenance) → HalfImage (number_bytes little_endian 2 n p) n
+encoded_half n p zero _ = omega
+encoded_half n p (suc zero) _ = omega
+encoded_half _ _ (suc (suc _)) small = absurd omega
+
+pub half_effect : (linear : Memory) (address value : ℕ) (bytes : Bytes)
+    → HalfImage bytes value
+    → StoreEffect linear (put_half linear address value) address 2 bytes
+half_effect linear address value bytes equal = record {
+  pages = refl;
+  inside = λ q hit.
+      let i = q - address in
+      let small : i < 2 = grind_qf only hit in
+      let same : q ≡ address + i = grind_qf only hit in
+      let saved = ap (put_half linear address value).contents same ∙ written i small in
+      subst (ByteImage (bytes i)) (sym saved) (equal i small);
+  outside = λ q miss.
+      let first : eqb address q ≡ false = grind_qf only miss in
+      let other : eqb (address + 1) q ≡ false = grind_qf only miss in rw (other, first) refl;
+}
+  where
+    written :
+        (i : ℕ) → i < 2 → (put_half linear address value).contents (address + i) ≡ digit value i
+    written zero _ =
+        let first : eqb address (address + 0) ≡ true = grind_qf in
+        let other : eqb (address + 1) (address + 0) ≡ false = grind_qf in rw (other, first) refl
+    written (suc zero) _ =
+        let same : eqb (address + 1) (address + 1) ≡ true = grind_qf in rw same refl
+    written (suc (suc _)) small = absurd omega
+
+pub load16_matches :
+    (mir : MirMemory) (linear : Memory) (pointer : Pointer) (w : PointerImage mir linear pointer 2)
+    → HalfImage (loaded_bytes mir linear pointer w) (half linear pointer.address)
+load16_matches mir linear pointer w i small =
+    let hit : in_range (range 0 2) i ≡ true = grind_qf only small in
+    let same : i - 0 ≡ i = omega in
+    rw (hit, same, read i small)
+      (load8_byte (w.block.contents (pointer.address + i)) (linear.contents (pointer.address + i))
+        (w.bytes i small))
+  where
+    read : (j : ℕ)
+        → j < 2
+        → digit (half linear pointer.address) j ≡ linear.contents (pointer.address + j) % 256
+    read zero _ = let same : pointer.address + 0 ≡ pointer.address = omega in rw same omega
+    read (suc zero) _ = omega
+    read (suc (suc _)) bound = absurd omega
+
+pub decoded_load16 :
+    (mir : MirMemory) (linear : Memory) (pointer : Pointer) (w : PointerImage mir linear pointer 2)
+    → ((i : ℕ) → i < 2 → Initialized (loaded_bytes mir linear pointer w i))
+    → read_number little_endian 2 (loaded_bytes mir linear pointer w)
+      ≡ some (half linear pointer.address)
+decoded_load16 mir linear pointer w initialized =
+    let bytes = loaded_bytes mir linear pointer w in
+    let value = half linear pointer.address in
+    let image = load16_matches mir linear pointer w in
+    let at : (i : ℕ) → i < 2 → byte_number (bytes i) ≡ some (digit value i) =
+      λ i small. known (bytes i) (digit value i) (initialized i small) (image i small) in
+    rw (at 0 omega, at 1 omega) (ap {B = Option ℕ} some omega)

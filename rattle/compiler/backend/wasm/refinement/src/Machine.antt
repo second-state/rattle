@@ -3,12 +3,13 @@
 -- Small steps of an instantiated i32/i64 module. Arguments are in source
 -- order in locals. Operand and control stacks have the top at the head.
 from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌, ◌≤◌
-from RattleWasm.Memory use Memory, byte, fits, put, put_word, put_word64, word, word64
+from RattleLanguage.Options use is_some
+from RattleWasm.Memory use Memory, byte, half, fits, put, put_half, put_word, put_word64, word, word64
 from RattleWasm.Module use
     Instruction, add, add64, and32, block, br, br_if, call, const, const64, discard, end_block, eq, eqz, global_get,
     global_set, if_then, load32_with, load8, local_get, local_set, local_tee, loop, lt_u, mul, ne,
     nop, or64, otherwise, return, shl64, store32_with, store64_with, store8, sub, unreachable,
-    extend_i32_u, wrap_i64, load64_with, defined_locals, local_count
+    extend_i32_u, wrap_i64, load64_with, load16_with, store16_with, defined_typed, local_count, eq64, ne64
 pub from RattleWasm.Module use Code, Function, Image, defined, exit_host
 from native.Bool use eqb, leb, ltb
 from native.List use drop, get_elem?, length, set, take
@@ -124,10 +125,11 @@ invoke store f callers (some (defined params zeros result code)) =
     let outer = record f { stack = drop params f.stack } in
     cond (leb params (length f.stack)) (active store (frame code locals result) (outer ∷ callers))
       invalid
-invoke store f callers (some (defined_locals params groups result code)) =
+invoke store f callers (some (defined_typed types groups result code)) =
+    let params = length types in
     let locals = reverse (take params f.stack) ++ zeroes (local_count groups) in
     let outer = record f { stack = drop params f.stack } in
-    cond (leb params (length f.stack)) (active store (frame code locals result) (outer ∷ callers))
+    cond (leb params (length f.stack)) (active store (frame code locals (is_some result)) (outer ∷ callers))
       invalid
 invoke store f _ (some exit_host) = elim f.stack [ [] ↦ invalid | x ∷ _ ↦ stopped store (exited x) ]
 invoke _ _ _ none = invalid
@@ -180,11 +182,15 @@ mod _ (image : Image) (store : Store) (f : Frame) (callers : List Frame) where
   dispatch lt_u (b ∷ a ∷ xs) = push (cond (ltb a b) 1 0 ∷ xs)
   dispatch ne (b ∷ a ∷ xs) = push (cond (eqb a b) 0 1 ∷ xs)
   dispatch eq (b ∷ a ∷ xs) = push (cond (eqb a b) 1 0 ∷ xs)
+  dispatch eq64 (b ∷ a ∷ xs) = push (cond (eqb a b) 1 0 ∷ xs)
+  dispatch ne64 (b ∷ a ∷ xs) = push (cond (eqb a b) 0 1 ∷ xs)
   dispatch eqz (a ∷ xs) = push (cond (eqb a 0) 1 0 ∷ xs)
   dispatch (load8 offset) (a ∷ xs) = read 1 byte (a + offset) xs
+  dispatch (load16_with _ offset) (a ∷ xs) = read 2 half (a + offset) xs
   dispatch (load32_with _ offset) (a ∷ xs) = read 4 word (a + offset) xs
   dispatch (load64_with _ offset) (a ∷ xs) = read 8 word64 (a + offset) xs
   dispatch (store8 offset) (x ∷ a ∷ xs) = write 1 put (a + offset) x xs
+  dispatch (store16_with _ offset) (x ∷ a ∷ xs) = write 2 put_half (a + offset) x xs
   dispatch (store32_with _ offset) (x ∷ a ∷ xs) = write 4 put_word (a + offset) x xs
   dispatch (store64_with _ offset) (x ∷ a ∷ xs) = write 8 put_word64 (a + offset) x xs
   dispatch block _ = open_label store f callers f.code (seek false 0 f.code)
@@ -214,7 +220,7 @@ next image store f callers (op ∷ rest) =
 abbrev pub launch : Image → Store → ℕ → State
 launch image store index = elim (get_elem? image index) [
   | some (defined zero n false body) ↦ active store (frame body (zeroes n) false) []
-  | some (defined_locals zero groups false body) ↦
+  | some (defined_typed [] groups none body) ↦
       active store (frame body (zeroes (local_count groups)) false) []
   | _ ↦ invalid
 ]

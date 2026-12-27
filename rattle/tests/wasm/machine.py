@@ -156,6 +156,7 @@ SIMPLE = {
     "unreachable": "unreachable", "nop": "nop", "drop": "discard", "block": "block",
     "loop": "loop", "if": "if_then", "else": "otherwise", "end": "end_block", "return": "return",
     "i32.add": "add", "i32.sub": "sub", "i32.mul": "mul", "i32.and": "and32", "i32.lt_u": "lt_u",
+    "i64.eq": "eq64", "i64.ne": "ne64",
     "i32.eq": "eq", "i32.eqz": "eqz", "i32.ne": "ne", "i64.add": "add64", "i64.or": "or64",
     "i64.shl": "shl64", "i64.extend_i32_u": "extend_i32_u", "i32.wrap_i64": "wrap_i64",
 }
@@ -166,6 +167,7 @@ INDEXED = {
 }
 MEMORY = {
     "i32.load8_u": ("load8", 1), "i32.store8": ("store8", 1),
+    "i32.load16_u": ("load16_with", 2), "i32.store16": ("store16_with", 2),
     "i32.load": ("load32_with", 4), "i32.store": ("store32_with", 4),
     "i64.load": ("load64_with", 8), "i64.store": ("store64_with", 8),
 }
@@ -207,22 +209,27 @@ def disassemble(module):
     functions = ["exit_host"]
     bodies = {}
     for header, body in re.findall(r"^  \(func (.+)\n((?:    .*\n)+)", wat, re.MULTILINE):
-        if not re.fullmatch(r"\(;\d+;\) \(type \d+\)(?: \(param(?: i32)+\))?(?: \(result i32\))?", header):
+        signature = re.fullmatch(
+            r"\(;\d+;\) \(type \d+\)(?: \(param((?: i(?:32|64))+)\))?(?: \(result (i32|i64)\))?",
+            header)
+        if not signature:
             raise ValueError(f"unsupported signature {header}")
-        result = "(result i32)" in header
-        params = header.count("i32") - result
+        params = (signature[1] or "").split()
+        result = signature[2]
         lines = [line.partition(";;")[0].partition("(;")[0].strip().rstrip(")") for line in body.splitlines()]
         locals_ = lines.pop(0).split()[1:] if lines[0].startswith("(local ") else []
         if not set(locals_) <= {"i32", "i64"}:
             raise ValueError("unsupported local type")
-        if "i64" in locals_:
-            groups = ", ".join(f"({len(list(run))}, {kind}_local)" for kind, run in groupby(locals_))
-            form = f"defined_locals {params} [ {groups} ]"
+        if "i64" in params or result == "i64" or "i64" in locals_:
+            args = reference.literal([f"{kind}_local" for kind in params])
+            runs = reference.literal([f"({len(list(run))}, {kind}_local)" for kind, run in groupby(locals_)])
+            output = f"(some {result}_local)" if result else "none"
+            form = f"defined_typed {args} {runs} {output}"
         else:
-            form = f"defined {params} {len(locals_)}"
+            form = f"defined {len(params)} {len(locals_)} {str(result is not None).lower()}"
         ops = [instruction(line) for line in lines]
         bodies[len(functions)] = ops
-        functions.append(f"{form} {str(result).lower()} [ {', '.join(ops)} ]")
+        functions.append(f"{form} [ {', '.join(ops)} ]")
     return entry, functions, symbols, names, bodies
 
 
@@ -464,9 +471,9 @@ from RattleWasm.File use binary
 from RattleWasm.Machine use State, elapsed, run, same_end, within
 from RattleWasm.Module use
     Bytes, Image, add, add64, align1, align2, align4, align8, and32, block, br, br_if, call, const,
-    const64, defined, defined_locals, discard, end_block, eq, eqz, exit_host, extend_i32_u,
+    const64, defined, defined_typed, eq64, ne64, discard, end_block, eq, eqz, exit_host, extend_i32_u,
     global_get, global_set, i32_local, i64_local, if_then, load8, load32_with, load64_with,
-    local_get, local_set, local_tee, loop, lt_u, mul, ne, nop, or64, otherwise, return, shl64,
+    local_get, local_set, local_tee, loop, lt_u, mul, ne, nop, load16_with, store16_with, or64, otherwise, return, shl64,
     store8, store32_with, store64_with, sub, unreachable, wrap_i64
 from RattleWasm.Placement use infer
 from RattleWasm.Replay use prove, replay
@@ -729,6 +736,77 @@ def verify_cycle(theory, module, table, stack, prefix, period, *, source=None):
         else:
             raise SystemExit(f"unexpected {mode} termination: {result}")
     print("All three WasmEdge modes remained silent during bounded observation.")
+
+
+def check_widths(theory):
+    # Three unary helpers differ only in parameter or result width.
+    widths = """fn narrow(x: u32) -> u32 {
+    if x == 7 { 42 } else { 1 }
+}
+
+fn widen(x: u32) -> u64 {
+    if x == 42 { 0x1122334455667788 } else { 1 }
+}
+
+fn wide(x: u64) -> u64 {
+    if x == 0x1122334455667788 { 42 } else { 2 }
+}
+
+fn main() -> u8 {
+    if wide(widen(narrow(7))) == 42 { 42 } else { 0 }
+}
+"""
+    # Pass a pointer into the caller's live block and use both halves of a u64.
+    word = """fn update(slot: &mut u64, x: u64) -> u64 {
+    *slot = x;
+    *slot
+}
+
+fn main() -> u8 {
+    let mut value = 7u64;
+    let v = update(&mut value, 0x89abcdef12345678);
+    if v == 0x89abcdef12345678 { 42 } else { 0 }
+}
+"""
+    half = """fn swap(slot: &mut u16, x: u16) -> u16 {
+    let old = *slot;
+    *slot = x;
+    old
+}
+
+fn main() -> u8 {
+    let mut value = 7u16;
+    let old = swap(&mut value, 0x89ab);
+    if value == 0x89ab { if old == 7 { 42 } else { 1 } } else { 0 }
+}
+"""
+    scaled = Path(__file__).with_name("replay_scaled.rt").read_text()
+    with tempfile.TemporaryDirectory() as work:
+        folder = Path(work)
+        for name, text, count in [("widths", widths, 4), ("word", word, 2), ("half", half, 2),
+                                  ("scaled", scaled, 2)]:
+            module, table = build(folder, text, 64, name=name, functions=count)
+            verify_replay(theory, module, table, 64, 42)
+
+        # Both modules agree on every argument, result and exit byte.
+        # Only the parameter or only the result changes its Wasm type.
+        small = """fn tag(x: u32) -> u32 {
+    if x == 7 { 42 } else { 1 }
+}
+
+fn main() -> u8 {
+    if tag(7) == 42 { 42 } else { 0 }
+}
+"""
+        module, original = build(folder, small, 64, name="bits", functions=2)
+        verify_replay(theory, module, original, 64, 42)
+        for label, site in [("parameter", "x: u32"), ("result", "-> u32")]:
+            wide = small.replace(site, site.replace("u32", "u64"))
+            other, table = build(folder, wide, 64, name="bits", functions=2)
+            if list(original) != list(table):
+                raise ValueError(f"{label} width change affected function IDs")
+            verify_replay(theory, other, table, 64, 42)
+            reject_replay(theory, replay_claim(other, original, 64, 42), f"mismatched {label} width")
 
 
 def check_cycles(theory):
@@ -1459,6 +1537,7 @@ def check_frame_chains(theory):
 
 
 def main(theory):
+    check_widths(theory)
     check_replays(theory)
     check_overflows(theory)
     check_cycles(theory)
