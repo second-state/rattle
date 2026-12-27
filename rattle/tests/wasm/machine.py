@@ -726,17 +726,55 @@ fn main() -> u8 {
         verify_summaries(theory, module, table, 4112, "overflow", 9171, exact=(9171, 23))
 
 
-def recursive_claim(module, table, expected):
-    main, descend, _ = table
-    return "use RattleWasm.Descend\n" + replay_claim(module, table, 64, expected) + f"""
-recursive : Descend.Bounds (compiler_source entries {main} 64).program program {descend} 3 41
-recursive = subst (λ src. Descend.Bounds src.program program {descend} 3 41)
-    (Reference.same_source entries {main} 64 aligned)
-    (Descend.prove entries {main} 64 program {descend} 3 41 refl refl omega)
+def recursive_claim(module, table, expected, *, stack=64, children=1, result=41):
+    main, descend, *_ = table
+    kind = "Descend.twice" if children == 2 else "Descend.single"
+    return "use RattleWasm.Descend\n" + replay_claim(module, table, stack, expected) + f"""
+recursive : Descend.BoundsFor {kind} (compiler_source entries {main} {stack}).program program {descend} 3 {result}
+recursive = subst (λ src. Descend.BoundsFor {kind} src.program program {descend} 3 {result})
+    (Reference.same_source entries {main} {stack} aligned)
+    (Descend.prove_for {kind} [] entries {main} {stack} program {descend} 3 {result} refl refl omega)
 """
 
 
+def check_branches(theory):
+    with tempfile.TemporaryDirectory() as work:
+        folder = Path(work)
+        text = Path(__file__).with_name("replay_branches.rt").read_text()
+        module, table = build(folder, text, 80, name="branches", functions=2)
+        verify_replay(theory, module, table, 80, 42, budget=464, exact=464)
+        verify_summaries(theory, module, table, 80, 42, 464, exact=(464, 39))
+        proof = recursive_claim(module, table, 42, stack=80, children=2, result=42)
+        check_claim(theory, module, 80, proof, {"RattleWasm.Recursion", "RattleWasm.Descend"},
+                    {"recursive"}, None)
+
+        # A full binary tree uses one child's space at a time. Both children
+        # contribute to the cost, even though the first result is discarded.
+        deep = text.replace("visit(3)", "visit(16)")
+        module, table = build(folder, deep, 288, name="full", functions=2)
+        total = 57 * 2**16 + 8
+        verify_summaries(theory, module, table, 288, 42, total, exact=(total, 39))
+        (theory / "Lib.antt").write_text(summary_claim(module, table, 288, 42, budget=total - 1)[0])
+        reference.expect_failure(theory, "bounded", "stable", diagnostic="TacticRefused")
+        module, table = build(folder, deep, 272, name="short", functions=2)
+        verify_summaries(theory, module, table, 272, "overflow", 357, exact=(357, 13))
+
+        # The zero argument never reaches either call. The universal bounds
+        # must still reject a different argument at the second site.
+        inactive = text.replace("visit(3)", "visit(0)")
+        module, table = build(folder, inactive, 64, name="base", functions=2)
+        other, changed = build(folder, inactive.replace("visit(next)\n", "visit(0)\n"),
+                               64, name="changed", functions=2)
+        check_modes(other, 42, trap=False)
+        for binary, projection in [(module, changed), (other, table)]:
+            proof = recursive_claim(binary, projection, 42, children=2, result=42)
+            (theory / "Lib.antt").write_text(proof)
+            reference.expect_failure(theory, "recursive")
+        print("AnTT charged both subtrees and rejected an altered, unexecuted second self-call.")
+
+
 def check_recursion(theory):
+    check_branches(theory)
     check_summaries(theory)
     with tempfile.TemporaryDirectory() as work:
         folder = Path(work)

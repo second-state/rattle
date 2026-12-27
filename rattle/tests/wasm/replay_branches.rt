@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0
+
+fn visit(n: u32) -> u8 {
+    if n == 0 {
+        42
+    } else {
+        let next = n - 1;
+        let _ = visit(next);
+        visit(next)
+    }
+}
+
+fn main() -> u8 { visit(3) }

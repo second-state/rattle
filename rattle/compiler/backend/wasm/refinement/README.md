@@ -273,7 +273,7 @@ The tests cross initializers from two builds that differ only at an unread byte.
 
 ### Proving bounds for recursive calls
 
-[Recursion.antt](src/Recursion.antt) composes a pure call at rank zero with a pair of instruction sequences around each recursive call. The rank decreases by one. The target, argument list, result, frame size and instruction counts can vary with rank. The rule checks both the MIR scheduling steps and Wasm execution before and after the child. Induction restores the caller's world, linear memory, globals and stack on return. A second induction joins any number of successful entries to a refused frame reservation. The trap retains the previously reserved frames.
+[Recursion.antt](src/Recursion.antt) composes a pure call at rank zero with a pair of instruction sequences around each recursive call. The rank decreases by one. The target, argument list, result, frame size and instruction counts can vary with rank. The rule checks both the MIR scheduling steps and Wasm execution before and after the first child. Once the child's stack requirement is met, the continuation may reuse the induction hypothesis for further calls of the same lower rank. Induction restores the caller's world, linear memory, globals and stack on return. A second induction joins any number of successful entries to a refused frame reservation. The trap retains the previously reserved frames.
 
 [Descend.antt](src/Descend.antt) applies this rule to the zero test and self-call in [replay_tree.rt](../../../../tests/wasm/replay_tree.rt). For every `u32` input `n` and an initially valid stack pointer, the bounds start at the caller's `call` instruction.
 
@@ -282,7 +282,9 @@ The tests cross initializers from two builds that differ only at an unread byte.
 | At least `16 × (n + 1)` bytes | `29 × n + 26` | Resume the caller with the base-case byte |
 | Exactly `k` whole frames of 16 bytes fit, with `k ≤ n` | `21 × k + 8` | Trap with the stack pointer lowered by `16 × k` bytes and MIR aborted with `stack_overflow` |
 
-The [integration test](../../../../tests/wasm/machine.py) checks the projected function body and the compiled Wasm definition, transports the bounds to the compiler's MIR semantics and verifies the entire encoded file. Changing the decrement on either side invalidates the bounds even when the command takes the other branch. Recursion with multiple children or mutations of shared memory needs additional rules.
+The [two-child example](../../../../tests/wasm/replay_branches.rt) calls `visit(n - 1)` twice, discards the first byte and returns the second. Both children use the same stack interval in sequence. The proof checks the distinct MIR continuations and the saved Wasm frame at each call. The time for a successful helper call satisfies `T(0) = 26` and `T(n + 1) = 31 + 2 × T(n)`. The 31 instructions consist of 21 before the first child, two between the children and eight after the second. The stack and overflow bounds above still apply because a short stack fails on the first descent.
+
+The [integration test](../../../../tests/wasm/machine.py) checks the projected function body and the compiled Wasm definition, transports the bounds to the compiler's MIR semantics and verifies the entire encoded file. Changing the decrement or the second call argument on either side invalidates the bounds even when the command takes the other branch. The current instances require the same lower rank for each child and restore the incoming world and memory. Mutations of shared state need an additional rule.
 
 ### Composing replay with call proofs
 
@@ -293,11 +295,12 @@ Use `--summarize` with `--expect` or `--overflow` to apply the descending-call t
 ./wasm.sh recheck-mir tests/wasm/replay_tree.rt build/tree.wasm --stack-size 64 --expect 42 --summarize --fuel 147
 python3 -B tests/wasm/replay.py tests/wasm/replay_tree.rt --expect 42 --summarize
 python3 -B tests/wasm/replay.py tests/wasm/replay_tree.rt --stack-size 48 --overflow --summarize
+python3 -B tests/wasm/replay.py tests/wasm/replay_branches.rt --stack-size 80 --expect 42 --summarize --fuel 464
 ```
 
 [Summary.antt](src/Summary.antt) combines any number of replayed instruction sequences with independently proved segments. Each segment supplies at least one actual MIR move and a positive number of Wasm steps. It must start with matching live memory and leave disjoint MIR blocks. Replay cannot stop halfway through a split transfer. The proof composes the time spent in the segment with the following silent instructions and derives the same `ExecutionOf` and sampled behavior as ordinary replay.
 
-The driver proposes helpers from self-calls with a constant base case. AnTT checks each selected definition against the full packed body and instruction sequence. [SummaryCall.antt](src/SummaryCall.antt) reads the argument and continuation from the running Wasm machine. At each proposed call it checks the actual MIR target, typed argument, Wasm index, stack capacity, caller depths and live bytes. A mismatch fails verification. The report lists the proposed helpers in `recursive_helpers`.
+The driver proposes helpers from self-calls with a constant base case. AnTT checks each selected definition against the full packed body and instruction sequence. [SummaryCall.antt](src/SummaryCall.antt) reads the argument and continuation from the running Wasm machine. At each proposed call it checks the actual MIR target, typed argument, Wasm index, stack capacity, caller depths and live bytes. A mismatch fails verification. The report lists the proposed helpers in `recursive_helpers` and records `"children": 2` for a two-child helper.
 
 With enough space, both callers resume with the proved result. Otherwise [SummaryGuard.antt](src/SummaryGuard.antt) composes the preceding calls with the final descent up to the failing guard. The proof checks that exactly `k` more frames fit and that the input requires at least `k + 1`. It locates the guard before its first instruction and connects it to the pending MIR reservation. The [same seven-instruction rule](#refusing-a-frame-reservation) proves the trap and excludes a successful exit at any fuel.
 
@@ -308,8 +311,10 @@ With enough space, both callers resume with the proved result. Otherwise [Summar
 | 4,294,967,295 | 16 | 36 | 28 | Refuse the first helper frame |
 | 128, 0, 256 | 4,128 | 11,269 | 55 | Exit 42 |
 | 128, 0, 256 | 4,112 | 9,171 | 23 | Return twice, then overflow |
+| 16, two children per non-leaf | 288 | 3,735,560 | 39 | Exit 42 after 131,071 helper calls |
+| 16, two children per non-leaf | 272 | 357 | 13 | Refuse the first leaf |
 
-The interpreter, JIT and AOT agree on all five outcomes. AnTT rejects a budget of 118,872 for the first case. It also rejects changing only the second MIR argument of the returning three-call command from 0 to 1, which preserves the final byte.
+The interpreter, JIT and AOT agree on these outcomes. AnTT rejects a budget of 118,872 for the first case. It also rejects changing only the second MIR argument of the returning three-call command from 0 to 1, which preserves the final byte.
 
 ### Copying an aggregate across live blocks
 
@@ -497,7 +502,8 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] [Prove return and overflow bounds](#proving-bounds-for-recursive-calls) for pure calls that descend one rank at each recursive branch.
 - [x] [Compose proved calls with replay](#composing-replay-with-call-proofs) across live memory and multiple call sites in a returning command.
 - [x] [Compose a stack refusal with returning calls](#composing-replay-with-call-proofs) and derive the overflow behavior of the complete command.
-- [ ] Generalize the recursive call proofs to multiple recursive children and stateful recursion.
+- [x] Reuse the recursive hypothesis for [multiple children of the same rank](#proving-bounds-for-recursive-calls), including a compiled two-child helper and its stack refusal.
+- [ ] Generalize recursive call proofs to stateful recursion and children with different ranks.
 - [x] [Load static declarations and active data segments](#loading-statics-and-active-data-segments) for ordinary compiled commands and match the initialized memory before replay.
 - [ ] Connect heap allocation to ordinary compiled commands.
 - [x] [Observe the whole pure execution](#observing-the-full-execution) through one fair MIR run for every nondecreasing, unbounded sampling of the Wasm machine.

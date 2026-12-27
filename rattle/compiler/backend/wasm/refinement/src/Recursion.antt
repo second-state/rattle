@@ -71,7 +71,9 @@ Returns p image site n =
           ≡ finish site n top bottom globals memory f back)
 
 -- Check just the base case and the code on each side of one recursive
--- edge. Neither premise assumes that the recursive call terminates.
+-- edge. The continuation may use the induction hypothesis again for
+-- further children of the same lower rank, once space is available.
+-- The downward prefix stays independent of that space and result.
 pub record Rule (p : Program) (image : Image) (site : Site) : Type 0 where
   pub positive : (n : ℕ) → 0 < site.before n
   pub base : 0 < site.limit → Returns p image site 0
@@ -87,9 +89,13 @@ pub record Rule (p : Program) (image : Image) (site : Site) : Type 0 where
           (request site n w inner (k ∷ ks))
         × (run image (site.before n) (start site (suc n) top bottom globals memory f back)
             ≡ start site n base bottom globals memory saved (f ∷ back))
-        × Move p (reply site n w inner (k ∷ ks)) (reply site (suc n) w k ks)
-        × (run image (site.after n) (finish site n base bottom globals memory saved (f ∷ back))
-            ≡ finish site (suc n) top bottom globals memory f back)
+        × (Returns p image site n
+            → bottom + space site n ≤ base
+            → Move p (reply site n w inner (k ∷ ks)) (reply site (suc n) w k ks)
+              × (run image
+                    (site.after n)
+                    (finish site n base bottom globals memory saved (f ∷ back))
+                  ≡ finish site (suc n) top bottom globals memory f back))
 
 pub descend : (p : Program) (image : Image) (site : Site)
     → Rule p image site
@@ -99,14 +105,15 @@ descend _ _ _ rule zero small = rule.base small
 descend p image site rule (suc n) small = λ w awake k ks top bottom room fits globals memory f back.
     let base = top - site.bytes (suc n) in
     let link = rule.edge n small w awake k ks top bottom omega fits globals memory f back in
+    let smaller = descend p image site rule n omega in
     let child =
-      descend p image site rule n omega w awake link.0 (k ∷ ks) base bottom omega omega globals
-        memory link.1 (f ∷ back) in
+      smaller w awake link.0 (k ∷ ks) base bottom omega omega globals memory link.1 (f ∷ back) in
+    let resume = link.4 smaller omega in
     let first = start site (suc n) top bottom globals memory f back in
     let mid = start site n base bottom globals memory link.1 (f ∷ back) in
-    (compose link.2 (compose child.0 link.4),
+    (compose link.2 (compose child.0 resume.0),
       chain image (site.before n) (steps site n + site.after n) first link.3
-        (chain image (steps site n) (site.after n) mid child.1 link.5))
+        (chain image (steps site n) (site.after n) mid child.1 resume.1))
 
 -- With rank n left at the refusal, k successful edges have run.
 -- The rejected frame consumes no bytes and there is no unwinding.

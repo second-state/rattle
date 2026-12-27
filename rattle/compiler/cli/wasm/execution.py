@@ -443,37 +443,41 @@ def summary_claim(module, table, stack, expected, *, budget=512, binary=None, st
         policy = f"(Statics.policy {args})"
         began = f"(Statics.starts {args} initialized) (Data.disjoint (Statics.blocks {args}) apart)"
         check = f"Summary.check_with {policy} entries plan false {first} launch"
-        bounds = "Descend.prove_with items"
         result = "certificate"
         sample = static_sample(loaded, "overflow_from" if overflow else "returns_from")
     else:
         entry, main, bodies, header = command_input(module, table, stack, binary=binary)
         src = f"(source entries {main} {stack})"
         check = f"Summary.check entries plan false (Entry.initial {main}) launch"
-        bounds = "Descend.prove"
         result = "certificate.refines"
         outcome = "overflows" if overflow else "returns"
         sample = f"""
 sample : Verified bytes entries {main} {stack} program {entry} labels
 sample = Reference.verify (Reference.{outcome} certificate)
 """
-    # Propose the constant in the base case of a self-call. Descend.prove
-    # checks the entire helper on both sides, including the recursive edge.
+    # Propose a branch count and base value. AnTT checks both bodies,
+    # including every call site even when the argument is zero.
     helpers = []
     picker = "(λ _. none)"
     for index, ident in enumerate(list(table)[1:], 3):
         body = bodies.get(index, [])
-        if f"call {index}" not in body:
+        children = body.count(f"call {index}")
+        if children not in (1, 2):
             continue
         constants = [int(op.split()[1]) for prev, op in zip(body, body[1:])
                      if prev == "if_then" and op.startswith("const ")]
         if len(constants) != 1 or not 0 <= constants[0] < 256:
             continue
         value = constants[0]
-        helpers.append({"index": index, "result": value})
+        helper = {"index": index, "result": value}
+        if children == 2:
+            helper["children"] = 2
+        helpers.append(helper)
+        kind = "Descend.twice" if children == 2 else "Descend.single"
+        items = "items" if statics else "[]"
         args = f"{ident} {index} {value}"
-        proof = f"{bounds} entries {main} {stack} program {args} refl refl omega"
-        picker = f"(Summary.prefer (SummaryCall.select {args} ({proof})) {picker})"
+        proof = f"Descend.prove_for {kind} {items} entries {main} {stack} program {args} refl refl omega"
+        picker = f"(Summary.prefer (SummaryCall.select {kind} {args} ({proof})) {picker})"
     if not helpers:
         raise ValueError("no candidate for a descending recursive call")
     header = """use RattleWasm.Descend
