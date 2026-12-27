@@ -265,24 +265,30 @@ The [integration test](../../../../tests/wasm/machine.py) checks the projected f
 
 ### Composing replay with call proofs
 
-Use `--summarize` with `--expect` to apply the descending-call theorem inside a command. The flag requires at least one successful application. The fuel budget still covers every Wasm instruction, including those accounted for by induction.
+Use `--summarize` with `--expect` or `--overflow` to apply the descending-call theorem inside a command. The flag requires at least one successful application. For an overflow, the refused reservation must occur in a summarized call. The fuel budget still covers every Wasm instruction, including those accounted for by induction.
 
 ```sh
 ./wasm.sh verify-mir tests/wasm/replay_tree.rt build/tree.wasm --stack-size 64 --expect 42 --summarize --fuel 147
 ./wasm.sh recheck-mir tests/wasm/replay_tree.rt build/tree.wasm --stack-size 64 --expect 42 --summarize --fuel 147
 python3 -B tests/wasm/replay.py tests/wasm/replay_tree.rt --expect 42 --summarize
+python3 -B tests/wasm/replay.py tests/wasm/replay_tree.rt --stack-size 48 --overflow --summarize
 ```
 
 [Summary.antt](src/Summary.antt) combines any number of replayed instruction sequences with independently proved segments. Each segment supplies at least one actual MIR move and a positive number of Wasm steps. It must start with matching live memory and leave disjoint MIR blocks. Replay cannot stop halfway through a split transfer. The proof composes the time spent in the segment with the following silent instructions and derives the same `ExecutionOf` and sampled behavior as ordinary replay.
 
-The driver proposes helpers from self-calls with a constant base case. AnTT checks each selected definition against the full packed body and instruction sequence. [SummaryCall.antt](src/SummaryCall.antt) reads the argument and continuation from the running Wasm machine. At each proposed call it checks the actual MIR target, typed argument, Wasm index, stack capacity, caller depths and live bytes. It resumes both callers with the proved result. A mismatch fails verification. The report lists the proposed helpers in `recursive_helpers`.
+The driver proposes helpers from self-calls with a constant base case. AnTT checks each selected definition against the full packed body and instruction sequence. [SummaryCall.antt](src/SummaryCall.antt) reads the argument and continuation from the running Wasm machine. At each proposed call it checks the actual MIR target, typed argument, Wasm index, stack capacity, caller depths and live bytes. A mismatch fails verification. The report lists the proposed helpers in `recursive_helpers`.
 
-| Test | Total Wasm steps | Individually replayed steps |
-|---|---:|---:|
-| Argument 4,096 loaded from the caller's live word, followed by a read of its tag | 118,873 | 63 |
-| Successive calls with arguments 128, 0 and 256 | 11,269 | 55 |
+With enough space, both callers resume with the proved result. Otherwise [SummaryGuard.antt](src/SummaryGuard.antt) composes the preceding calls with the final descent up to the failing guard. The proof checks that exactly `k` more frames fit and that the input requires at least `k + 1`. It locates the guard before its first instruction and connects it to the pending MIR reservation. The [same seven-instruction rule](#refusing-a-frame-reservation) proves the trap and excludes a successful exit at any fuel.
 
-Both tests exit with 42 in the interpreter, JIT and AOT. The first rejects a budget of 118,872. The second rejects changing only the second MIR argument from 0 to 1, which preserves the final byte.
+| Arguments | Guest stack bytes | Total Wasm steps | Individually replayed steps | Outcome |
+|---|---:|---:|---:|---|
+| 4,096 loaded from the caller's live word | 65,568 | 118,873 | 63 | Read the caller's tag and exit 42 |
+| 4,096 | 65,552 | 86,052 | 28 | Refuse the base case |
+| 4,294,967,295 | 16 | 36 | 28 | Refuse the first helper frame |
+| 128, 0, 256 | 4,128 | 11,269 | 55 | Exit 42 |
+| 128, 0, 256 | 4,112 | 9,171 | 23 | Return twice, then overflow |
+
+The interpreter, JIT and AOT agree on all five outcomes. AnTT rejects a budget of 118,872 for the first case. It also rejects changing only the second MIR argument of the returning three-call command from 0 to 1, which preserves the final byte.
 
 ### Copying an aggregate across live blocks
 
@@ -468,7 +474,8 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] Link a variable function list with [mixed i32 and i64 signatures](#passing-wide-values-across-calls) and locals into the full `proc_exit` binary. Check the code of both branches on each build.
 - [x] [Prove return and overflow bounds](#proving-bounds-for-recursive-calls) for pure calls that descend one rank at each recursive branch.
 - [x] [Compose proved calls with replay](#composing-replay-with-call-proofs) across live memory and multiple call sites in a returning command.
-- [ ] Use compositional call proofs for short-stack commands, multiple recursive children and stateful recursion.
+- [x] [Compose a stack refusal with returning calls](#composing-replay-with-call-proofs) and derive the overflow behavior of the complete command.
+- [ ] Generalize the recursive call proofs to multiple recursive children and stateful recursion.
 - [ ] Connect heap allocation and data segments to ordinary compiled commands.
 - [x] [Observe the whole pure execution](#observing-the-full-execution) through one fair MIR run for every nondecreasing, unbounded sampling of the Wasm machine.
 - [x] [Prove silent divergence](#proving-silent-divergence) for productive serial invariants, including replayed cycles with branching, calls and live memory.

@@ -31,6 +31,7 @@ from RattleWasm.Recursion use
 from RattleWasm.Scalar use value
 from RattleWasm.Simulation use Move, compose, schedule
 from RattleWasm.SlotMir use Top, exact, small, typed
+use RattleWasm.Trap
 from RattleWasm.Unary use store
 from native.Bool use eqb, leb, ltb
 from native.List use get_elem?, length
@@ -165,6 +166,7 @@ mod _ (id index result : ℕ) where
         → result < 256
         → Rule p image (site id index result)
     rule image compiled bound = record {
+      positive = λ _. omega;
       base = λ _ w awake k ks top bottom room fits_top globals memory f back.
           let moves_in = begin 0 w awake k ks in
           let bits : ltb result 4294967296 ≡ true = grind_qf in
@@ -192,15 +194,28 @@ mod _ (id index result : ℕ) where
         → get_elem? image index ≡ some (defined 1 4 true (code index result))
         → (n : ℕ) → Short p image (site id index result) n 0 8
     short image compiled n w awake k ks top bottom room lacks fits_top globals memory f back =
-        let refused : Move p (request (site id index result) n w k ks)
-            (halted (aborted stack_overflow) w.trace) =
-          compose (schedule awake (moves (first n k ks)))
-            (schedule awake (exhausts (at_node (reservation n) (k ∷ ks)) refl)) in
+        let reserved = at_node (reservation n) (k ∷ ks) in
+        let first_step : Move p (request (site id index result) n w k ks) (running [ reserved ] w) =
+          schedule awake (moves (first n k ks)) in
+        let last : Move p (running [ reserved ] w) (halted (aborted stack_overflow) w.trace) =
+          schedule awake (exhausts reserved refl) in
         let enough : leb 1 (suc (length f.stack)) ≡ true = grind_qf in
         let guard : ltb (sub32 top bottom) 16 ≡ true = grind_qf in
         let same : n + 0 ≡ n = omega in
         let unchanged : top - 0 ≡ top = omega in
-        (rw same refused, rw (same, compiled, enough, guard, unchanged) refl)
+        rw same (compose first_step last, rw (compiled, enough, guard, unchanged) refl,
+          λ floor clear.
+            let marker : Trap.guard
+                  (run image 1 (start (site id index result) n top bottom globals memory f back))
+                ≡ true =
+              rw (compiled, enough) grind_qf in
+            (marker,
+              λ mem. Trap.segment mem first_step 0 (
+                Trap.refusal marker (rw (compiled, enough) mem) (
+                  subst
+                    (λ trace.
+                      Move p (running [ reserved ] w) (halted (aborted stack_overflow) trace))
+                    clear last))))
 
   abbrev spec : Site
   spec = site id index result
@@ -213,9 +228,9 @@ mod _ (id index result : ℕ) where
   size zero = refl
   size (suc n) = omega (size n)
 
-  prefix_cost : (n k : ℕ) → until spec n 8 k ≡ 21 * k + 8
-  prefix_cost _ zero = refl
-  prefix_cost n (suc k) = omega (prefix_cost n k)
+  prefix_cost : (n ticks k : ℕ) → until spec n ticks k ≡ 21 * k + ticks
+  prefix_cost _ _ zero = omega
+  prefix_cost n ticks (suc k) = omega (prefix_cost n ticks k)
 
   occupied : (n k : ℕ) → used spec n k ≡ 16 * k
   occupied _ zero = refl
@@ -245,6 +260,12 @@ pub record Bounds (p : Program) (image : Image) (id index result : ℕ) : Type 0
         Move p (request s (n + k) w caller ks) (halted (aborted stack_overflow) w.trace)
         × (run image (21 * k + 8) (start s (n + k) top bottom globals memory f back)
             ≡ stopped (store (top - 16 * k) bottom globals memory) trapped)
+        × (bottom ≡ 1024
+            → w.trace ≡ []
+            → Trap.AtGuard p image
+                (request s (n + k) w caller ks)
+                (start s (n + k) top bottom globals memory f back)
+                (21 * k + 1))
 
 pub prove : (entries : Table) (main stack : ℕ) (image : Image) (id index result : ℕ)
     → lookup entries id ≡ some (body id result)
@@ -267,5 +288,6 @@ prove entries main stack image id index result found compiled bound =
           let pair =
             refused prog image s proof n 8 leaf k valid w awake caller ks top bottom (omega total)
               (omega total) fits_top globals memory f back in
-          (pair.0, rw (prefix_cost id index result n k, total) at pair.1);
+          (pair.0, rw (prefix_cost id index result n 8 k, total) at pair.1,
+            rw (prefix_cost id index result n 1 k) at pair.2);
     }

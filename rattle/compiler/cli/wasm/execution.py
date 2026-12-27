@@ -250,22 +250,56 @@ def summary_claim(module, table, stack, expected, *, budget=512, binary=None):
         picker = f"(Summary.prefer (SummaryCall.select {args} ({proof})) {picker})"
     if not helpers:
         raise ValueError("no candidate for a descending recursive call")
-    claim = """use RattleWasm.Descend
+    header = """use RattleWasm.Descend
 use RattleWasm.Summary
 use RattleWasm.SummaryCall
 from Prim.Native.Nat use ◌<◌
-""" + header + f"""
+""" + header
+    overflow = expected == "overflow"
+    if overflow:
+        header = """from Prim.Native.Nat use ◌+◌
+from RattleWasm.Execution use trap
+use RattleWasm.SummaryGuard
+from RattleWasmReference use OverflowCertificate, certify_overflow
+""" + header
+    duration = "SummaryGuard.at route + 7" if overflow else "Summary.ticks plan"
+    claim = header + f"""
+abbrev route : Summary.Route {{p = (source entries {main} {stack}).program}} {{code = program}}
+route = Summary.route {picker} {budget} launch
+
 abbrev plan : Summary.Plan (source entries {main} {stack}).program program
-plan = Summary.plan {picker} {budget} launch
+plan = route.0
 
 abbrev duration : ℕ
-duration = Summary.ticks plan
+duration = {duration}
 
 summarized : Summary.replayed plan < duration
 summarized = omega
 
 bounded : duration ≤ {budget}
 bounded = omega
+"""
+    if overflow:
+        return claim + f"""
+checked : SummaryGuard.reached route.1 (Summary.check entries plan false (Entry.initial {main}) launch)
+    ≡ true
+unfolding RattleTrees.Tree.iterate
+checked = simp (pure-bind, root-bind, root-node, root-generate)
+
+certificate : OverflowCertificate bytes entries {main} {stack} program {entry} (SummaryGuard.at route) labels
+certificate = certify_overflow aligned encoded
+    (SummaryGuard.prove entries {main} {stack} program {entry} route checked)
+
+observed : outcome (run program duration launch) ≡ some trap
+observed = SummaryGuard.observed (run program duration launch) certificate.refines.trapped_at
+
+stable : run program duration launch ≡ run program {budget} launch
+stable = SummaryGuard.stable program launch duration {budget} bounded certificate.refines.trapped_at
+
+sample : Verified bytes entries {main} {stack} program {entry} labels
+sample = Reference.verify (Reference.overflows certificate)
+""", helpers
+    claim += f"""
 
 checked : Summary.observe (Summary.check entries plan false (Entry.initial {main}) launch)
     ≡ some (last {expected}, some (expected {1024 + stack} {expected}))
@@ -380,15 +414,15 @@ def validate_claim(theory, module, claim, modules, extra):
 def parse_outcome(parser, argv=None):
     parser.add_argument("--fuel", type=int, default=512, help="Wasm instruction budget (default 512)")
     parser.add_argument("--summarize", action="store_true",
-                        help="use proved descending calls during exit replay")
+                        help="use proved descending calls during exit or overflow replay")
     outcome = parser.add_mutually_exclusive_group(required=True)
     outcome.add_argument("--expect", type=int, help="expected exit byte")
     outcome.add_argument("--overflow", action="store_true", help="expect a refused guest stack frame")
     outcome.add_argument("--cycle", type=int, nargs=2, metavar=("PREFIX", "PERIOD"),
                          help="prove silent divergence from a repeating pair of states (Wasm steps)")
     args = parser.parse_args(argv)
-    if args.summarize and args.expect is None:
-        parser.error("--summarize requires --expect")
+    if args.summarize and args.cycle:
+        parser.error("--summarize requires --expect or --overflow")
     if args.cycle and (args.cycle[0] < 0 or args.cycle[1] <= 0 or sum(args.cycle) > args.fuel):
         parser.error("--cycle requires PREFIX >= 0, PERIOD > 0 and PREFIX + PERIOD <= --fuel")
     if args.fuel <= 0:
@@ -412,6 +446,12 @@ def certify(candidate, module, stack, options):
     }
     modules = set()
     required = set()
+    if args.summarize:
+        expected = "overflow" if args.overflow else args.expect
+        claim, helpers = summary_claim(candidate, table, stack, expected, budget=args.fuel, binary=module)
+        modules.update(SUMMARY_MODULES)
+        required.add("summarized")
+        details["recursive_helpers"] = helpers
     if args.cycle:
         prefix, period = args.cycle
         claim = cycle_claim(candidate, table, stack, prefix, period, binary=module)
@@ -419,18 +459,16 @@ def certify(candidate, module, stack, options):
         details.update(outcome="diverges", prefix=prefix, period=period)
         summary = "silent divergence"
     elif args.overflow:
-        claim = overflow_claim(candidate, table, stack, budget=args.fuel, binary=module)
+        if args.summarize:
+            modules.add("RattleWasm.SummaryGuard")
+        else:
+            claim = overflow_claim(candidate, table, stack, budget=args.fuel, binary=module)
+            required.add("before_trap")
         modules.add("RattleWasm.Trap")
-        required.add("before_trap")
         details.update(outcome="stack_overflow")
         summary = "stack overflow"
     else:
-        if args.summarize:
-            claim, helpers = summary_claim(candidate, table, stack, args.expect, budget=args.fuel, binary=module)
-            modules.update(SUMMARY_MODULES)
-            required.add("summarized")
-            details["recursive_helpers"] = helpers
-        else:
+        if not args.summarize:
             claim = replay_claim(candidate, table, stack, args.expect, budget=args.fuel, binary=module)
             required.add("before_exit")
         details.update(outcome="exited", exit_status=args.expect)

@@ -631,6 +631,8 @@ def check_overflows(theory):
 
 def verify_summaries(theory, module, table, stack, expected, budget, *, source=None, exact=None):
     claim, helpers = summary_claim(module, table, stack, expected, budget=budget)
+    overflow = expected == "overflow"
+    modules = SUMMARY_MODULES | ({"RattleWasm.SummaryGuard", "RattleWasm.Trap"} if overflow else set())
     required = {"summarized"}
     if exact:
         total, replayed = exact
@@ -639,10 +641,11 @@ exact : (duration ≡ {total}) × (Summary.replayed plan ≡ {replayed})
 exact = (refl, refl)
 """
         required.add("exact")
-    check_claim(theory, module, stack, claim, SUMMARY_MODULES, required, source)
-    check_modes(module, expected, trap=False)
+    check_claim(theory, module, stack, claim, modules, required, source)
+    check_modes(module, 134 if overflow else expected, trap=overflow)
+    status = "stack overflow" if overflow else f"exit {expected}"
     print(f"AnTT and WasmEdge agree for {(source or module).stem} with {len(helpers)} "
-          f"recursive helpers, budget {budget}, exit {expected}.")
+          f"recursive helper(s), budget {budget}, {status}.")
 
 
 def check_summaries(theory):
@@ -658,6 +661,14 @@ def check_summaries(theory):
         (theory / "Lib.antt").write_text(summary_claim(module, table, stack, 42, budget=total - 1)[0])
         reference.expect_failure(theory, "bounded", "stable", diagnostic="TacticRefused")
         print("AnTT charged the full execution cost of the recursive helper.")
+
+        # With one fewer frame there is no unwinding. The final guard
+        # refuses the base case, after exactly 4,096 successful entries.
+        module, table = build(folder, deep, stack - 16, name="short", functions=3)
+        verify_summaries(theory, module, table, stack - 16, "overflow", 86052, exact=(86052, 28))
+        huge = deep.replace("4096", "4294967295")
+        module, table = build(folder, huge, 16, name="first", functions=3)
+        verify_summaries(theory, module, table, 16, "overflow", 36, exact=(36, 28))
 
         repeated = """fn descend(n: u32) -> u8 {
     if n == 0 { 14 } else { descend(n - 1) }
@@ -679,6 +690,10 @@ fn main() -> u8 {
         reference.expect_failure(theory, "checked", "certificate", "sample", diagnostic="NoProofFound",
                                  branches={"observed": "checked", "stable": "certificate"})
         print("AnTT rejected a disagreement at the second summarized call.")
+
+        # The first two calls return. Only the third runs out of space.
+        module, table = build(folder, repeated, 4112, name="later", functions=2)
+        verify_summaries(theory, module, table, 4112, "overflow", 9171, exact=(9171, 23))
 
 
 def recursive_claim(module, table, expected):

@@ -55,6 +55,7 @@ pub mod ReplayEvent
 pub mod Replay
 pub mod Summary
 pub mod SummaryCall
+pub mod SummaryGuard
 pub mod Placement
 pub mod Trap
 pub mod Serial

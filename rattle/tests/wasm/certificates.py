@@ -99,6 +99,9 @@ def exercise_replay(folder):
         ("tests/wasm/replay_tree.rt", ["--stack-size", "64"], "exited",
          ["--expect", "42", "--summarize", "--fuel", "147"],
          {"exit_status": 42, "recursive_helpers": [{"index": 3, "result": 41}]}),
+        ("tests/wasm/replay_tree.rt", ["--stack-size", "48"], "stack_overflow",
+         ["--overflow", "--summarize", "--fuel", "78"],
+         {"stack": 48, "recursive_helpers": [{"index": 3, "result": 41}]}),
         ("tests/wasm/replay_copy.rt", [], "exited", ["--expect", "42"],
          {"exit_status": 42, "stack": 8388608, "fuel": 512}),
     ]:

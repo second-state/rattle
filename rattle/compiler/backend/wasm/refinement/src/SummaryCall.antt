@@ -1,9 +1,8 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- Resume a caller directly from an all-input call theorem. Recover its
--- continuations from the replayed states, checking the two actual targets,
--- types, argument, caller depths, available stack and live memory first.
-from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌%◌, ◌*◌, ◌<◌
+-- Recover both continuations from the replayed states, checking the
+-- actual targets, types, argument, caller depths and live memory first.
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
 from RattleDenotation.Operations use call as invoke
 from RattleDenotation.Program use Program
 from RattleIntegers.Integer use pos
@@ -17,43 +16,91 @@ from RattleMachine.Thread use Caller, at_node
 from RattleMachine.World use World
 from RattleTrees.Node use op
 from RattleWasm.Descend use Bounds, site
-from RattleWasm.Machine use Frame, Image, Stack, State as Wasm, active
+from RattleWasm.Machine use Frame, Image, Stack, State as Wasm, active, run
 from RattleWasm.Memory use Memory
 from RattleWasm.Module use Code, call
 from RattleWasm.Recursion use Site, finish, reply, request, start
 from RattleWasm.Replay use image_at, sync
 from RattleWasm.ReplayMir use Separated
-from RattleWasm.Summary use Advances, Pair, Picker, Summary, advance
+from RattleWasm.Summary use Advances, Barrier, Pair, Picker, Summary, advance, refuse, resume
+use RattleWasm.Trap
 from native.Bool use eqb, leb, ltb
 from native.List use length
-from std.Bool use Bool, false, not, true, ◌&&◌
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Logic use inr
 from std.Option use Option, none, none-ne-some, some
-from std.Path use subst, ◌≡◌
+from std.Path use refl, subst, sym, ◌≡◌
+
+pub record Context : Type 0 where
+  world : World
+  caller : Caller
+  callers : List Caller
+  top : ℕ
+  bottom : ℕ
+  globals : Stack
+  memory : Memory
+  frame : Frame
+  back : List Frame
 
 mod _ (id index result n : ℕ) where
   abbrev spec : Site
   spec = site id index result
 
+  abbrev before : Context → State
+  before c = request spec n c.world c.caller c.callers
+
+  abbrev first : Context → Wasm
+  first c = start spec n c.top c.bottom c.globals c.memory c.frame c.back
+
+  abbrev returned : Context → Pair
+  returned c = (reply spec n c.world c.caller c.callers,
+      finish spec n c.top c.bottom c.globals c.memory c.frame c.back)
+
+  abbrev ready : Context → Bool
+  ready c =
+      not (is_asleep c.world 0)
+      && eqb (length c.callers) (length c.back)
+      && ltb c.top 4294967296
+      && sync (before c) c.memory
+
   mod _ (w : World) (k : Caller) (ks : List Caller) (memory : Memory) (f : Frame)
       (back : List Frame) where
-    abbrev ready : ℕ → ℕ → Bool
-    ready top bottom =
-        not (is_asleep w 0)
-        && eqb (length ks) (length back)
-        && leb (bottom + 16 * (n + 1)) top
-        && ltb top 4294967296
-        && sync (request spec n w k ks) memory
+    abbrev context : ℕ → ℕ → Stack → Code → Stack → Context
+    context top bottom globals body rest = record {
+      world = w;
+      caller = k;
+      callers = ks;
+      top = top;
+      bottom = bottom;
+      globals = globals;
+      memory = memory;
+      frame = record f { code = body; stack = rest };
+      back = back;
+    }
 
-    abbrev pick : Stack → Code → Stack → Option Pair
+    abbrev pick : Stack → Code → Stack → Option Context
     pick (top ∷ bottom ∷ globals) (call i ∷ body) (v ∷ rest) =
-        only_if (eqb i index && eqb v n && ready top bottom) (reply spec n w k ks,
-          finish spec n top bottom globals memory (record f { code = body; stack = rest }) back)
+        only_if (eqb i index && eqb v n) (context top bottom globals body rest)
     pick _ _ _ = none
 
-  abbrev predict : State → Wasm → Option Pair
-  predict
+    picked : (globals : Stack) (code : Code) (stack : Stack) (c : Context)
+        → pick globals code stack ≡ some c
+        → (request spec n w k ks ≡ before c)
+          × (active
+                (record { globals = globals; memory = memory })
+                (record f { code = code; stack = stack })
+                back
+              ≡ first c)
+    picked (top ∷ bottom ∷ globals) (call i ∷ body) (v ∷ rest) c ok =
+        let proposed = context top bottom globals body rest in
+        let has = only_if_found (eqb i index && eqb v n) proposed ok in
+        let target : i ≡ index = grind_qf only has.0 in
+        let arg : v ≡ n = grind_qf only has.0 in rw (target, arg, sym has.1) (refl, refl)
+    picked _ _ _ c bad = absurd (none-ne-some c bad)
+
+  abbrev recover : State → Wasm → Option Context
+  recover
         (running
           [ at_node (op (inr (invoke target [ int u32 (pos a) ] (scalar (Ty.int u8)))) k) ks ]
           w)
@@ -61,86 +108,126 @@ mod _ (id index result n : ℕ) where
       let matches =
         eqb target.id id && eqb a n && elim target.generic_args [ [] ↦ true | _ ↦ false ] in
       bind (only_if matches tt) λ _. pick w k ks st.memory f back st.globals f.code f.stack
-  predict _ _ = none
+  recover _ _ = none
+
+  recovered :
+      (m : State) (s : Wasm) (c : Context) → recover m s ≡ some c → (m ≡ before c) × (s ≡ first c)
+  recovered
+        (running
+          [ at_node (op (inr (invoke target [ int u32 (pos a) ] (scalar (Ty.int u8)))) k) ks ]
+          w)
+        (active st f back) c ok =
+      let matches =
+        eqb target.id id && eqb a n && elim target.generic_args [ [] ↦ true | _ ↦ false ] in
+      let checked =
+        bind_found (only_if matches tt)
+          (λ _. pick w k ks st.memory f back st.globals f.code f.stack) ok in
+      let yes = (only_if_found matches tt checked.1).0 in
+      let name : target.id ≡ id = grind_qf only yes in
+      let args : target.generic_args ≡ [] = grind_qf only yes in
+      let arg : a ≡ n = grind_qf only yes in
+      let same : target ≡ record { id = id; generic_args = [] } = grind_qf only (name, args) in
+      rw (same, arg) (picked w k ks st.memory f back st.globals f.code f.stack c checked.2)
+  recovered _ _ c bad = absurd (none-ne-some c bad)
 
   abbrev delay : ℕ
   delay = 29 * n + 25
 
+  abbrev room : Context → Bool
+  room c = ready c && leb (c.bottom + 16 * (n + 1)) c.top
+
+  abbrev success : Context → Option Pair
+  success c = only_if (room c) (returned c)
+
+  abbrev short : ℕ → Context → Bool
+  short frames c =
+      let used = c.bottom + 16 * frames in
+      ready c
+      && eqb c.bottom 1024
+      && leb frames n
+      && leb used c.top
+      && ltb c.top (used + 16)
+      && elim c.world.trace [ [] ↦ true | _ ↦ false ]
+
+  abbrev stopped : ℕ → Option Context → Bool
+  stopped _ none = false
+  stopped k (some c) = short k c
+
   mod _ {p : Program} {image : Image} (proof : Bounds p image id index result)
       (valid : n < 4294967296) where
-    picked :
-        (w : World) (k : Caller) (ks : List Caller) (memory : Memory) (f : Frame)
-        (back : List Frame) (globals : Stack) (code : Code) (stack : Stack) (end : Pair)
-        → Separated (request spec n w k ks)
-        → pick w k ks memory f back globals code stack ≡ some end
-        → Advances p image delay
-            (request spec n w k ks)
-            (active
-              (record { globals = globals; memory = memory })
-              (record f { code = code; stack = stack })
-              back)
-            end
-    picked w k ks memory f back (top ∷ bottom ∷ globals) (call i ∷ body) (v ∷ rest) end apart ok =
-        let frame = record f { code = body; stack = rest } in
-        let actual : Pair =
-          (reply spec n w k ks, finish spec n top bottom globals memory frame back) in
-        let has =
-          only_if_found (eqb i index && eqb v n && ready w k ks memory f back top bottom) actual
-            ok in
-        let target : i ≡ index = grind_qf only has.0 in
-        let arg : v ≡ n = grind_qf only has.0 in
-        let pair =
-          proof.returns n valid w (grind_qf only has.0) k ks top bottom (grind_qf only has.0)
-            (grind_qf only has.0) globals memory frame back in
-        let mem =
-          image_at (request spec n w k ks) (start spec n top bottom globals memory frame back) apart
-            (grind_qf only has.0) in
-        let time : suc delay ≡ 29 * n + 26 = omega in
-        rw (target, arg)
-          (subst
-            (Advances p image delay (request spec n w k ks)
-              (start spec n top bottom globals memory frame back))
-            has.1 (advance mem pair.0 apart (rw time pair.1)))
-    picked _ _ _ _ _ _ _ _ _ end _ bad = absurd (none-ne-some end bad)
-
     pub sound : (m : State) (s : Wasm) (end : Pair)
         → Separated m
-        → predict m s ≡ some end
+        → bind (recover m s) success ≡ some end
         → Advances p image delay m s end
-    sound
-          (running
-            [ at_node (op (inr (invoke target [ int u32 (pos a) ] (scalar (Ty.int u8)))) k) ks ]
-            w)
-          (active st f back) end apart ok =
-        let matches =
-          eqb target.id id && eqb a n && elim target.generic_args [ [] ↦ true | _ ↦ false ] in
-        let checked =
-          bind_found (only_if matches tt)
-            (λ _. pick w k ks st.memory f back st.globals f.code f.stack) ok in
-        let yes = (only_if_found matches tt checked.1).0 in
-        let name : target.id ≡ id = grind_qf only yes in
-        let args : target.generic_args ≡ [] = grind_qf only yes in
-        let arg : a ≡ n = grind_qf only yes in
-        let same : target ≡ record { id = id; generic_args = [] } = grind_qf only (name, args) in
-        rw (same, arg)
-          (picked w k ks st.memory f back st.globals f.code f.stack end apart checked.2)
-    sound _ _ end _ bad = absurd (none-ne-some end bad)
+    sound m s end apart ok =
+        let found = bind_found (recover m s) success ok in
+        let c = found.0 in
+        let match = recovered m s c found.1 in
+        let has = only_if_found (room c) (returned c) found.2 in
+        let pair =
+          proof.returns n valid c.world (grind_qf only has.0) c.caller c.callers c.top c.bottom
+            (grind_qf only has.0) (grind_qf only has.0) c.globals c.memory c.frame c.back in
+        let disjoint = subst Separated match.0 apart in
+        let mem = image_at (before c) (first c) disjoint (grind_qf only has.0) in
+        let time : suc delay ≡ 29 * n + 26 = omega in
+        let result : Advances p image delay (before c) (first c) end =
+          subst (Advances p image delay (before c) (first c)) has.1
+            (advance mem pair.0 disjoint (rw time pair.1)) in
+        subst (λ q. Advances p image delay q s end) (sym match.0)
+          (subst (λ q. Advances p image delay (before c) q end) (sym match.1) result)
 
     abbrev pub summary : Summary p image
-    summary = record { delay = delay; apply = predict; sound = sound }
+    summary = record { delay = delay; apply = λ m s. bind (recover m s) success; sound = sound }
 
--- A caller may use the same helper repeatedly with different arguments.
--- Predict a return only at the declared target. The actual argument
--- and all state preserved by the call are checked again by 'sound'.
+    pub blocked : (frames : ℕ) (m : State) (s : Wasm)
+        → stopped frames (recover m s) ≡ true
+        → (Trap.guard (run image (21 * frames + 1) s) ≡ true)
+          × (Separated m → Trap.Path p image m s)
+    blocked frames m s ok = go (recover m s) refl ok
+      where
+        go : (r : Option Context)
+            → recover m s ≡ r
+            → stopped frames r ≡ true
+            → (Trap.guard (run image (21 * frames + 1) s) ≡ true)
+              × (Separated m → Trap.Path p image m s)
+        go none _ bad = absurd (false≢true bad)
+        go (some c) found enough =
+            let match = recovered m s c found in
+            let limit : frames ≤ n = grind_qf only enough in
+            let rank : (n - frames) + frames ≡ n = omega in
+            let pair =
+              proof.overflow (n - frames) frames omega c.world (grind_qf only enough) c.caller
+                c.callers c.top c.bottom (grind_qf only enough) (grind_qf only enough)
+                (grind_qf only enough) c.globals c.memory c.frame c.back in
+            let refusal = pair.2 (grind_qf only enough) (grind_qf only enough) in
+            let path = rw rank at refusal in
+            rw (match.0, match.1)
+              (path.0, λ apart. path.1 (image_at (before c) (first c) apart (grind_qf only enough)))
+
+    abbrev pub barrier : ℕ → Barrier p image
+    barrier frames = record {
+      ticks = 21 * frames + 1;
+      test = λ m s. stopped frames (recover m s);
+      sound = blocked frames;
+    }
+
+-- The predicted continuation is used for planning only. Both branches
+-- independently validate the argument and available space on replay.
 abbrev pub select : {p : Program} {image : Image} (id index result : ℕ)
     → Bounds p image id index result
     → Picker {p = p} {code = image}
 select id index result proof (active st f back) = elim f.code [
   | call i ∷ body ↦ elim f.stack [
-    | v ∷ rest ↦
-        let n = v % 4294967296 in
-        let saved = record f { code = body; stack = result ∷ rest } in
-        only_if (eqb i index) (summary id index result n proof omega, active st saved back)
+    | v ∷ rest ↦ elim st.globals [
+      | top ∷ bottom ∷ _ ↦
+          let n = v % 4294967296 in
+          let frames = (top - bottom) / 16 in
+          let saved = record f { code = body; stack = result ∷ rest } in
+          only_if (eqb i index) (
+            cond (leb frames n) (refuse (barrier id index result n proof omega frames))
+              (resume (summary id index result n proof omega) (active st saved back)))
+      | _ ↦ none
+    ]
     | _ ↦ none
   ]
   | _ ↦ none

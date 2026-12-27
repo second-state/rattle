@@ -1,0 +1,73 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Compose replay and any number of returning segments with a final
+-- segment that proves arrival at a particular failing stack guard.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from RattleDenotation.Program use Program
+from RattleWasm.Command use initial, source
+use RattleWasm.Entry
+from RattleWasm.Execution use outcome, trap
+from RattleWasm.Machine use Image, State, run, run_after, step, stopped, trapped
+from RattleWasm.Packed use Table
+from RattleWasm.Summary use Barrier, Pair, Route, Target, after_stop, check, follow, ticks
+from RattleWasm.Trap use Overflow, Path, conclude, did_trap, guard, segment
+from std.Bool use Bool, false, false≢true, true
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+mod _ {p : Program} {code : Image} where
+  abbrev position : Option (Barrier p code) → ℕ
+  position none = 0
+  position (some stop) = stop.ticks
+
+  abbrev pub at : Route {p = p} {code = code} → ℕ
+  at route = ticks route.0 + position route.1
+
+  abbrev pub reached : Option (Barrier p code) → Option Pair → Bool
+  reached (some stop) (some (m, s)) = stop.test m s
+  reached _ _ = false
+
+pub prove :
+    (entries : Table) (main stack : ℕ) (code : Image) (start : ℕ)
+    (route : Route {p = (source entries main stack).program} {code = code})
+    → let entry = initial code start stack in
+      reached route.1 (check entries route.0 false (Entry.initial main) entry) ≡ true
+      → Overflow (source entries main stack) main stack code start (at route)
+prove entries main stack code start route ok =
+    go route.1 (check entries route.0 false (Entry.initial main) entry) refl ok
+  where
+    p : Program
+    p = (source entries main stack).program
+
+    entry : State
+    entry = initial code start stack
+
+    go : (b : Option (Barrier p code)) (result : Option Pair)
+        → check entries route.0 false (Entry.initial main) entry ≡ result
+        → reached b result ≡ true
+        → Overflow (source entries main stack) main stack code start (ticks route.0 + position b)
+    go (some stop) (some (m, s)) checked has =
+        let end = stop.sound m s has in
+        let target : Target p code = record { holds = Path p code; extend = segment } in
+        let prefix =
+          follow target entries route.0 false (Entry.initial main) entry (m, s)
+            (λ _ _ _ has _. absurd (false≢true has)) checked end.1 in
+        let time = ticks route.0 in
+        let same = run_after code time stop.ticks entry ∙ ap (run code stop.ticks) prefix.0 in
+        conclude entries main stack code start (time + stop.ticks) prefix.1 (ap guard same ∙ end.0)
+    go _ _ _ bad = absurd (false≢true bad)
+
+pub observed : (s : State) → did_trap s ≡ true → outcome s ≡ some trap
+observed (stopped _ trapped) _ = refl
+observed _ bad = absurd (false≢true bad)
+
+pub stable : (code : Image) (s : State) (duration budget : ℕ)
+    → duration ≤ budget
+    → did_trap (run code duration s) ≡ true
+    → run code duration s ≡ run code budget s
+stable code s duration budget small reached =
+    after_stop code s duration budget small (fixed (run code duration s) reached)
+  where
+    fixed : (s : State) → did_trap s ≡ true → step code s ≡ s
+    fixed (stopped _ trapped) _ = refl
+    fixed _ bad = absurd (false≢true bad)

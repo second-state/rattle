@@ -17,6 +17,7 @@ from RattleWasm.Machine use Frame, Image, Stack, State, active, run, stopped, tr
 from RattleWasm.Memory use Memory
 from RattleWasm.Module use call
 from RattleWasm.Simulation use Move, compose
+from RattleWasm.Trap use AtGuard, earlier
 from RattleWasm.Unary use store
 from std.Bool use false
 from std.List use List, [], ◌++◌, ◌∷◌
@@ -72,6 +73,7 @@ Returns p image site n =
 -- Check just the base case and the code on each side of one recursive
 -- edge. Neither premise assumes that the recursive call terminates.
 pub record Rule (p : Program) (image : Image) (site : Site) : Type 0 where
+  pub positive : (n : ℕ) → 0 < site.before n
   pub base : 0 < site.limit → Returns p image site 0
   pub edge : (n : ℕ)
       → suc n < site.limit
@@ -129,6 +131,10 @@ Short p image site n k ticks =
     → Move p (request site (n + k) w k0 ks) (halted (aborted stack_overflow) w.trace)
       × (run image (until site n ticks k) (start site (n + k) top bottom globals memory f back)
           ≡ stopped (store (top - size) bottom globals memory) trapped)
+      × (bottom ≡ 1024
+          → w.trace ≡ []
+          → AtGuard p image (request site (n + k) w k0 ks)
+              (start site (n + k) top bottom globals memory f back) (until site n (ticks - 7) k))
 
 pub refused : (p : Program) (image : Image) (site : Site)
     → Rule p image site
@@ -148,5 +154,8 @@ refused p image site rule n ticks leaf (suc k) valid =
       let time = until site n ticks k in
       let rank : n + suc k ≡ suc (n + k) = omega in
       let end : top - used site n (suc k) ≡ base - used site n k = omega in
-      rw (rank, end)
-        (compose link.2 child.0, chain image (site.before (n + k)) time first link.3 child.1)
+      rw (rank, end) (compose link.2 child.0,
+          chain image (site.before (n + k)) time first link.3 child.1,
+          λ floor empty.
+            earlier (site.before (n + k)) (until site n (ticks - 7) k) (rule.positive (n + k))
+              link.2 link.3 (λ mem. mem) (child.2 floor empty))

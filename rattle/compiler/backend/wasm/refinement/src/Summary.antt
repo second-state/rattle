@@ -21,6 +21,7 @@ from RattleWasm.ReplayMir use Separated
 from RattleWasm.Serial use move
 from RattleWasm.Simulation use Exits, Move, Path, completed, host, last, segment, success
 from RattleWasm.Status use expected
+use RattleWasm.Trap
 from std.Bool use Bool, false, false≢true, true
 from std.List use List
 from std.Option use Option, none, none-ne-some, some, some-injective
@@ -182,22 +183,38 @@ prove entries main stack code start n plan bound ok =
 -- Propose a plan by inspecting just the Wasm machine. Only 'check'
 -- validates the proposal on both sides. A bad prediction cannot supply
 -- an execution, even if it happens to predict the right exit byte.
+pub record Barrier (p : Program) (code : Image) : Type 0 where
+  pub ticks : ℕ
+  pub test : State → Wasm → Bool
+  pub sound : (m : State) (s : Wasm)
+      → test m s ≡ true
+      → (Trap.guard (run code ticks s) ≡ true) × (Separated m → Trap.Path p code m s)
+
+pub data Choice (p : Program) (code : Image) : Type 0 where
+  resume : Summary p code → Wasm → Choice p code
+  refuse : Barrier p code → Choice p code
+
 mod _ {p : Program} {code : Image} where
   abbrev pub Picker : Type 0
-  Picker = Wasm → Option (Summary p code × Wasm)
+  Picker = Wasm → Option (Choice p code)
+
+  abbrev pub Route : Type 0
+  Route = Plan p code × Option (Barrier p code)
 
   abbrev pub prefer : Picker → Picker → Picker
   prefer a b s = elim (a s) [ none ↦ b s | some hit ↦ some hit ]
 
-  abbrev scan : Picker → ℕ → ℕ → Wasm → Plan p code
-  scan _ zero count _ = final count infer
+  abbrev scan : Picker → ℕ → ℕ → Wasm → Route
+  scan _ zero count _ = (final count infer, none)
   scan pick (suc fuel) count (active st f back) =
       let s = active st f back in
       elim (pick s) [
         | none ↦ scan pick fuel (suc count) (step code s)
-        | some (rule, next) ↦ through count infer rule (scan pick fuel 0 next)
+        | some (resume rule next) ↦
+            let tail = scan pick fuel 0 next in (through count infer rule tail.0, tail.1)
+        | some (refuse stop) ↦ (final count infer, some stop)
       ]
-  scan _ _ count _ = final count infer
+  scan _ _ count _ = (final count infer, none)
 
   abbrev pub replayed : Plan p code → ℕ
   replayed (final n _) = n
@@ -209,20 +226,30 @@ mod _ {p : Program} {code : Image} where
   work (final n _) = n
   work (through n _ _ rest) = n + suc (work rest)
 
-  abbrev pub plan : Picker → ℕ → Wasm → Plan p code
-  plan pick fuel s = scan pick (work (scan pick fuel 0 s)) 0 s
+  abbrev pub route : Picker → ℕ → Wasm → Route
+  route pick fuel s =
+      let proposal = scan pick fuel 0 s in
+      let extra : ℕ = elim proposal.1 [ none ↦ 0 | some _ ↦ 1 ] in
+      scan pick (work proposal.0 + extra) 0 s
 
--- 'plan' spends one search step at a summarized call. Bound its actual
--- duration separately, including every instruction of every such call.
+-- The planner spends one search step at a summarized call. Bound the
+-- full duration separately, including every instruction of every call.
+pub after_stop : (code : Image) (s : Wasm) (duration budget : ℕ)
+    → duration ≤ budget
+    → step code (run code duration s) ≡ run code duration s
+    → run code duration s ≡ run code budget s
+after_stop code s duration budget small fixed =
+    let same : duration + (budget - duration) ≡ budget = omega in
+    let later = run_after code duration (budget - duration) s in
+    let end = run code duration s in
+    sym (rw same at later ∙ steady code (budget - duration) end fixed)
+
 pub stable : (code : Image) (s : Wasm) (duration budget n : ℕ)
     → duration ≤ budget
     → Exits (run code duration s) n
     → run code duration s ≡ run code budget s
 stable code s duration budget n small reached =
-    let same : duration + (budget - duration) ≡ budget = omega in
-    let later = run_after code duration (budget - duration) s in
-    let end = run code duration s in
-    sym (rw same at later ∙ steady code (budget - duration) end (fixed reached))
+    after_stop code s duration budget small (fixed reached)
   where
     fixed : {s : Wasm} {n : ℕ} → Exits s n → step code s ≡ s
     fixed success = refl

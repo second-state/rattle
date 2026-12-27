@@ -2,7 +2,7 @@
 
 -- A stack guard can explain an overflow only at a pending MIR frame
 -- reservation, on the same execution that reached this guard.
-from Prim.Native.Nat use zero, suc, ℕ, ◌+◌
+from Prim.Native.Nat use zero, suc, ℕ, ◌+◌, ◌<◌
 from RattleBehavior.Behavior use Allows, Source, has_aborted, overflowed
 from RattleDenotation.Operations use for_frame, reserve
 from RattleDenotation.Program use Program
@@ -183,14 +183,37 @@ exclusive code s ticks seen fuel n exit =
       ∙ ap did_trap same
       ∙ after_trap code fuel (run code ticks s) seen)
 
-reached : (code : Image) (r : Option State) (s : Wasm)
-    → refused r s ≡ true
-    → (guard s ≡ true) × (did_trap (run code 7 s) ≡ true)
-reached code (some (running [ at_node (op (inl (reserve for_frame)) _) _ ] _)) (active st f back)
-      ok =
-    let checked : guard (active st f back) ≡ true = grind_qf only ok in
-    (checked, rw (forced code st f back checked) refl)
-reached _ _ _ bad = absurd (false≢true bad)
+at_guard : (r : Option State) (s : Wasm) → refused r s ≡ true → guard s ≡ true
+at_guard (some (running [ at_node (op (inl (reserve for_frame)) _) _ ] _)) (active _ _ _) ok =
+    grind_qf only ok
+at_guard _ _ bad = absurd (false≢true bad)
+
+fires : (code : Image) (s : Wasm) → guard s ≡ true → did_trap (run code 7 s) ≡ true
+fires code (active st f back) ok = rw (forced code st f back ok) refl
+fires _ _ bad = absurd (false≢true bad)
+
+-- A proved prefix ending at the failing guard. The second component
+-- requests the memory relation only at the start of this segment.
+abbrev pub AtGuard : Program → Image → State → Wasm → ℕ → Type 0
+AtGuard p code m s ticks =
+    (guard (run code ticks s) ≡ true) × (MemoryRelation m s → Path p code m s)
+
+pub earlier :
+    {p : Program} {code : Image} {m after : State} {st : Store} {f : Frame} {back : List Frame}
+    {next : Wasm} (n ticks : ℕ)
+    → 0 < n
+    → Move p m after
+    → run code n (active st f back) ≡ next
+    → (MemoryRelation m (active st f back) → MemoryRelation after next)
+    → AtGuard p code after next ticks
+    → AtGuard p code m (active st f back) (n + ticks)
+earlier zero _ bad _ _ _ _ = absurd (omega bad)
+earlier {p} {code} {after = after} {st = st} {f = f} {back = back} (suc n) ticks _ moves reaches
+      memory next =
+    let s = active st f back in
+    let same = run_after code (suc n) ticks s ∙ ap (run code ticks) reaches in
+    (ap guard same ∙ next.0,
+      λ mem. segment mem moves n (subst (Path p code after) (sym reaches) (next.1 (memory mem))))
 
 pub record Overflow (src : Source) (main stack : ℕ) (code : Image) (start ticks : ℕ) : Type 1 where
   pub path : Path src.program code (Entry.initial main) (initial code start stack)
@@ -198,6 +221,28 @@ pub record Overflow (src : Source) (main stack : ℕ) (code : Image) (start tick
   pub trapped_at : did_trap (run code (ticks + 7) (initial code start stack)) ≡ true
   pub no_exit : (fuel n : ℕ) → Exits (run code fuel (initial code start stack)) n → ⊥
   pub explains : Allows src (λ _ _. false) (terminal_status overflowed [])
+
+pub conclude : (entries : Table) (main stack : ℕ) (code : Image) (start ticks : ℕ)
+    → let src = source entries main stack in
+      let entry = initial code start stack in
+      Path src.program code (Entry.initial main) entry
+      → guard (run code ticks entry) ≡ true
+      → Overflow src main stack code start ticks
+conclude entries main stack code start ticks paired seen =
+    let src = source entries main stack in
+    let entry = initial code start stack in
+    let first = Entry.initial main in
+    let end : did_trap (run code (ticks + 7) entry) ≡ true =
+      ap did_trap (run_after code ticks 7 entry) ∙ fires code (run code ticks entry) seen in
+    record {
+      path = paired;
+      at_guard = seen;
+      trapped_at = end;
+      no_exit = exclusive code entry (ticks + 7) end;
+      explains =
+          finish_as src first (starts entries main stack) (aborted stack_overflow) overflowed []
+            has_aborted (λ _ _. refl) (steps paired);
+    }
 
 pub prove : (entries : Table) (main stack : ℕ) (code : Image) (start ticks : ℕ) (bases : Bases)
     → let src = source entries main stack in
@@ -212,15 +257,5 @@ prove entries main stack code start ticks bases checked =
     let paired =
       trace src.program entries code ticks bases first entry
         (λ _ _ _ has _. absurd (false≢true has)) checked in
-    let fired = reached code result (run code ticks entry) checked in
-    let end : did_trap (run code (ticks + 7) entry) ≡ true =
-      ap did_trap (run_after code ticks 7 entry) ∙ fired.1 in
-    record {
-      path = paired;
-      at_guard = fired.0;
-      trapped_at = end;
-      no_exit = exclusive code entry (ticks + 7) end;
-      explains =
-          finish_as src first (starts entries main stack) (aborted stack_overflow) overflowed []
-            has_aborted (λ _ _. refl) (steps paired);
-    }
+    conclude entries main stack code start ticks paired
+      (at_guard result (run code ticks entry) checked)
