@@ -39,6 +39,14 @@ The machine assumes a validated, instantiated module with i32 parameters and mut
 
 The [constant entry](src/Mir.antt) instantiates this relation at call, frame reservation, return and halt. Its [certificate](src/Lib.antt) also proves that the model reaches its expected outcome within 40 steps. A conditional result about exits alone would allow an infinite loop.
 
+### Observing the full execution
+
+[Observation.antt](src/Observation.antt) defines a behavior indexed by the number of Wasm steps from launch. A live frame reports `running`. A normal return from `_start` reports exit 0 and `proc_exit` reports its argument. Only a trap following a recognized failing stack guard reports `overflowed`. Other traps, invalid states and stray results report `crashed`. These pure commands have no observable system calls or host resource requests, so their trace and ledger stay empty.
+
+[The reference checker](reference/src/Lib.antt) combines the three forms of execution evidence in `verify`. Its common conclusion, `Verified`, requires the complete encoded file, every packed row's agreement with the compiler and `Observation.Refines` for the launched machine. This proves `Allows` for every nondecreasing, unbounded sampling of the behavior, including every individual instruction. One fair MIR run explains all snapshots. The sampler may pause or skip steps. It cannot stop permanently before a terminal result.
+
+For finite runs the proof extends the terminal explanation backwards over each running observation. It can reuse MIR time zero until the command ends because the prefix is silent. The state simulation separately accounts for intermediate memory and control. For divergent runs the productive invariant supplies a fair, continuously running explanation. The tests check the snapshots at launch, immediately before termination, at termination and one step later. The array example also samples steps 0, 0, 2, 4 and so on.
+
 ### Reusable instruction rules
 
 [ByteAccess.antt](src/ByteAccess.antt) matches a plain MIR request to a single Wasm `store8`, unsigned `load8`, `store32` or `load32`. Each transition schedules thread 0, executes the instruction and supplies the next memory image to the continuation. A word operation records one four-byte access in the MIR history. The thread must be awake, the history must accept the access, and the Wasm base plus offset must equal the MIR address. MIR alignment and write permission remain explicit obligations. The Wasm word instructions encode alignment hints of 1, 2 or 4 bytes, as in [the compiler](../src/code.rt). The hint affects the binary. Only the effective address and access width determine whether the Wasm bounds check succeeds.
@@ -395,6 +403,7 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] Link a variable function list with i32 signatures and mixed locals into the full `proc_exit` binary. Check the code of both branches on each build.
 - [ ] Generalize the bounds for branching and recursive calls beyond individual terminating executions.
 - [ ] Connect heap allocation and data segments to ordinary compiled commands.
+- [x] [Observe the whole pure execution](#observing-the-full-execution) through one fair MIR run for every nondecreasing, unbounded sampling of the Wasm machine.
 - [x] [Prove silent divergence](#proving-silent-divergence) for productive serial invariants, including replayed cycles with branching, calls and live memory.
 - [ ] Define how other traps, resource refusals, observable infinite executions and scheduling relate to MIR. Restrict claims to supported programs until the serial scheduler can justify the required progress properties.
 

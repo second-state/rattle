@@ -82,7 +82,8 @@ from RattleWasm.Scalar use ImplementsCall, addition, apply_helper, multiplicatio
 from RattleWasm.Stages use Inputs, binary as pair_args, one, two, unary
 from RattleWasm.Status use Linked
 from RattleWasm.Termination use terminal
-from RattleWasmReference use Certificate, certify, source as compiler_source
+use RattleWasmReference as Reference
+from RattleWasmReference use Certificate, Verified, certify, source as compiler_source
 from native.Bool use eqb, ltb
 from native.List use take
 from std.Bool use false, true
@@ -402,9 +403,11 @@ certificate =
         omega omega mir_main linked (count_call p) {rules} in
     (checked.0, certify aligned (record {{ emitted = encoded; refines = checked.1 }}))
 
-sample : Allows (compiler_source entries {main} {stack}) (λ _ _. false) (terminal {expected} [])
-sample = certificate.1.refines.all_exits {fuel} {expected}
-    (exit_of (run program {fuel} (initial program {entry} {stack})) {expected} (subst (λ end. Gives end {expected}) (sym executed) refl))
+sample : Verified bytes entries {main} {stack} program {entry} labels
+    × Allows (compiler_source entries {main} {stack}) (λ _ _. false) (terminal {expected} [])
+sample = (Reference.verify (Reference.returns certificate.1),
+    certificate.1.refines.all_exits {fuel} {expected}
+    (exit_of (run program {fuel} (initial program {entry} {stack})) {expected} (subst (λ end. Gives end {expected}) (sym executed) refl)))
 """
     else:
         # The callee has eight additional locals. Its frame setup takes
@@ -458,7 +461,7 @@ from RattleWasm.Command use initial, source
 use RattleWasm.Entry
 from RattleWasm.Execution use Gives, exit_of, outcome
 from RattleWasm.File use binary
-from RattleWasm.Machine use elapsed, run, same_end, within
+from RattleWasm.Machine use State, elapsed, run, same_end, within
 from RattleWasm.Module use
     Bytes, Image, add, add64, align1, align2, align4, align8, and32, block, br, br_if, call, const,
     const64, defined, defined_locals, discard, end_block, eq, eqz, exit_host, extend_i32_u,
@@ -470,7 +473,8 @@ from RattleWasm.Replay use prove, replay
 from RattleWasm.Simulation use last
 from RattleWasm.Status use expected
 from RattleWasm.Termination use terminal
-from RattleWasmReference use Certificate, certify, source as compiler_source
+use RattleWasmReference as Reference
+from RattleWasmReference use Certificate, Verified, certify, source as compiler_source
 from std.Bool use false, true
 from std.List use List, [], ◌∷◌
 from std.Option use none, some
@@ -501,8 +505,11 @@ labels = [ {symbols} ]
 encoded : binary program {entry} {stack} labels ≡ some bytes
 encoded = refl
 
+abbrev launch : State
+launch = initial program {entry} {stack}
+
 abbrev duration : ℕ
-duration = elapsed program {budget} (initial program {entry} {stack})
+duration = elapsed program {budget} launch
 
 bounded : duration ≤ {budget}
 bounded = within program {budget} (initial program {entry} {stack})
@@ -540,10 +547,12 @@ certificate = certify aligned (record {{
     refines = (prove entries {main} {stack} program {entry} {expected} ticks bases omega checked observed).0;
 }})
 
-sample : Allows (compiler_source entries {main} {stack}) (λ _ _. false) (terminal {expected} [])
-sample = certificate.refines.all_exits ticks {expected}
+sample : Verified bytes entries {main} {stack} program {entry} labels
+    × Allows (compiler_source entries {main} {stack}) (λ _ _. false) (terminal {expected} [])
+sample = (Reference.verify (Reference.returns certificate),
+    certificate.refines.all_exits ticks {expected}
     (exit_of (run program ticks (initial program {entry} {stack})) {expected}
-        (subst (λ end. Gives end {expected}) (sym observed) refl))
+        (subst (λ end. Gives end {expected}) (sym observed) refl)))
 """
 
 
@@ -573,9 +582,9 @@ certificate : OverflowCertificate bytes entries {main} {stack} program {entry} t
 certificate = certify_overflow aligned encoded
     (Trap.prove entries {main} {stack} program {entry} ticks bases checked)
 
-sample : Allows (compiler_source entries {main} {stack}) (λ _ _. false)
-    (terminal_status overflowed [])
-sample = certificate.refines.explains
+sample : Verified bytes entries {main} {stack} program {entry} labels
+    × Allows (compiler_source entries {main} {stack}) (λ _ _. false) (terminal_status overflowed [])
+sample = (Reference.verify (Reference.overflows certificate), certificate.refines.explains)
 """
 
 
@@ -606,9 +615,11 @@ certificate : DivergenceCertificate bytes entries {main} {stack} program {entry}
 certificate = certify_divergence aligned encoded
     (Cycle.prove entries {main} {stack} program {entry} ticks {period - 1} bases [] checked observed)
 
-sample : ((fuel : ℕ) → Active (run program fuel (initial program {entry} {stack})))
+sample : Verified bytes entries {main} {stack} program {entry} labels
+    × ((fuel : ℕ) → Active (run program fuel (initial program {entry} {stack})))
     × Allows (compiler_source entries {main} {stack}) (λ _ _. false) (terminal_status running [])
-sample = (certificate.refines.forever, certificate.refines.explains)
+sample = (Reference.verify (Reference.diverges certificate),
+    certificate.refines.forever, certificate.refines.explains)
 """
 
 
@@ -636,7 +647,20 @@ def verify_replay(theory, module, table, stack, expected, *, budget=512, exact=N
         claim = overflow_claim(module, table, stack, budget=budget)
     else:
         claim = replay_claim(module, table, stack, expected, budget=budget)
-    required = {"before_trap" if overflow else "before_exit"}
+    required = {"before_trap" if overflow else "before_exit", "timeline"}
+    status = "Status.overflowed" if overflow else f"Status.exited {expected}"
+    claim = """from Prim.Native.Nat use ◌+◌
+use RattleBehavior.Behavior as Status
+from RattleWasm.Observation use behavior
+""" + claim + f"""
+timeline :
+    let seen = behavior program launch in
+    ((seen 0).status ≡ Status.running)
+    × ((seen (duration - 1)).status ≡ Status.running)
+    × ((seen duration).status ≡ {status})
+    × ((seen (duration + 1)).status ≡ {status})
+timeline = (refl, refl, refl, refl)
+"""
     if exact is not None:
         claim += f"""
 exact : duration ≡ {exact}
@@ -644,6 +668,27 @@ exact = refl
 """
         required.add("exact")
     if pinned:
+        # Check both observing every instruction and sampling at 0, 0,
+        # 2, 4, ... on the computed-address command.
+        claim = """from RattleWasm.Observation use every_step
+""" + claim + f"""
+abbrev tick : ℕ → ℕ
+tick n = (n - 1) + (n - 1)
+
+all_steps : Allows (compiler_source entries {next(iter(table))} {stack}) (λ _ _. false)
+    (behavior program launch)
+all_steps = every_step {{code = program}} {{entry = launch}} sample.0.behavior
+
+sampled : Allows (compiler_source entries {next(iter(table))} {stack}) (λ _ _. false)
+    (λ n. behavior program launch (tick n))
+sampled = sample.0.behavior _ (record {{
+    clock = tick;
+    ordered = λ _. omega;
+    unbounded = λ n. (n + 1, omega);
+    reads = λ _. refl;
+}})
+"""
+        required.update({"all_steps", "sampled"})
         # Keep the independent request lemmas and instruction-level examples
         # on exactly the compiler output used by the end-to-end certificate.
         claim = """from RattleWasm.Checks use dynamic_payload

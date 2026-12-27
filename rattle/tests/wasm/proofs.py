@@ -117,7 +117,7 @@ def main():
                                       "RattleWasm.DynamicMir", "RattleWasm.ReplayMir",
                                       "RattleWasm.ReplayEvent", "RattleWasm.Replay", "RattleWasm.Trap",
                                       "RattleWasm.Placement", "RattleWasm.Serial", "RattleWasm.Divergence",
-                                      "RattleWasm.Cycle"}
+                                      "RattleWasm.Cycle", "RattleWasm.Observation"}
     report = check(THEORY / "src", required, ROOT / "build/wasm/proofs/refinement.json")
     print(f"AnTT accepted {report['sums']['admitted']} declarations without holes or axioms.")
     check_reference()
@@ -134,6 +134,10 @@ def main():
                   "floor code 0 (active st f back)", "inferred", diagnostic="NoProofFound")
     reject_change("machine", "Trap", "run code 7 (active st f back)",
                   "run code 6 (active st f back)", "forced")
+    reject_change("machine", "Observation", "cond refused overflowed crashed",
+                  "overflowed", "unmarked_trap")
+    reject_change("machine", "Observation", "clock (suc n) = why.clock n",
+                  "clock (suc n) = 0", "explains")
     reject_change("machine", "WideWord",
                   "wide_zero_effect = wide_word_effect (empty 1) 0 42",
                   "wide_zero_effect = wide_word_effect (empty 1) 0 43", "wide_zero_effect")

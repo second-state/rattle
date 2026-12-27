@@ -8,7 +8,7 @@ import subprocess
 from checker import ANTT, ROOT, THEORY, rebased
 
 
-REFERENCE = {"RattleWasmReference", "Rattle-encoding-specs.File",
+REFERENCE = {"RattleWasmReference", "RattleWasm.Observation", "Rattle-encoding-specs.File",
              "Rattle-mir-specs.Formats.PackedPackedFunction", "Rattle-mir-specs.Internal.Grammar",
              "Rattle-mir-specs.Internal.Sound", "Rattle-mir-specs.Items",
              "Rattle-mir-specs.Bodies", "Rattle-mir-specs.Meaning"}

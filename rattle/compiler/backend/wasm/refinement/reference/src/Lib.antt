@@ -15,6 +15,7 @@ from RattleWasm.Divergence use Diverges
 use RattleWasm.File
 from RattleWasm.Mir use command
 from RattleWasm.Module use Bytes, Image
+use RattleWasm.Observation
 from RattleWasm.Packed use Table, decode, lookup, lookup_with
 from RattleWasm.Trap use Overflow
 from std.List use List, [], ◌∷◌
@@ -137,3 +138,46 @@ certify_divergence {entries = entries} {main = main} {stack = stack} {image = im
           subst (λ src. Diverges src image (Command.initial image root stack))
             (same_source entries main stack ok) proof;
     }
+
+-- A client can check the same conclusion for each kind of execution.
+-- It includes the full file, agreement of all projected functions and
+-- one fair MIR run accounting for every Wasm snapshot from launch.
+pub record Verified (bytes : Bytes) (entries : Table) (main stack : ℕ) (image : Image) (root : ℕ)
+    (labels : List Bytes) : Type 0 where
+  pub emitted : File.binary image root stack labels ≡ some bytes
+  pub aligned : Aligned entries
+  pub behavior :
+      Observation.Refines (source entries main stack) image (Command.initial image root stack)
+
+pub data Evidence (bytes : Bytes) (entries : Table) (main stack : ℕ) (image : Image) (root : ℕ)
+    (labels : List Bytes) : Type 1 where
+  returns : {fuel : ℕ}
+      → Certificate bytes entries main stack image root fuel labels
+      → Evidence bytes entries main stack image root labels
+  overflows : {ticks : ℕ}
+      → OverflowCertificate bytes entries main stack image root ticks labels
+      → Evidence bytes entries main stack image root labels
+  diverges :
+      DivergenceCertificate bytes entries main stack image root labels
+      → Evidence bytes entries main stack image root labels
+
+pub verify :
+    {bytes : Bytes} {entries : Table} {main stack : ℕ} {image : Image} {root : ℕ}
+    {labels : List Bytes}
+    → Evidence bytes entries main stack image root labels
+    → Verified bytes entries main stack image root labels
+verify (returns it) = record {
+  emitted = it.emitted;
+  aligned = it.aligned;
+  behavior = Observation.returns it.refines;
+}
+verify (overflows it) = record {
+  emitted = it.emitted;
+  aligned = it.aligned;
+  behavior = Observation.overflow it.refines;
+}
+verify (diverges it) = record {
+  emitted = it.emitted;
+  aligned = it.aligned;
+  behavior = Observation.diverges it.refines;
+}

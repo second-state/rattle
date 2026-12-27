@@ -1,0 +1,270 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One observable behavior, indexed by Wasm instruction count. A failed
+-- frame guard is the only trap admitted as a resource refusal.
+from Prim.Native.Nat use zero, suc, ℕ, ◌+◌, ◌≤◌
+from RattleBehavior.Behavior use
+    Allows, Behavior, Explains, Explanation, Shows, Snapshot, Source, StartsIn, Status, as_loaded,
+    crashed, exited, is_deadlocked, is_running, overflowed, running
+from RattleDenotation.Platform use Event, calls_in
+from RattleDenotation.Program use Program
+from RattleMachine.Fairness use Run
+from RattleMachine.Machine use State, Step, faulted, halted, pauses, running as executing, start
+from RattleMachine.Statics use initial_memory
+from RattleMachine.Thread use Thread
+from RattleMachine.World use World
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use Result, done, undefined
+from RattleWasm.Command use ExecutionOf, initial
+from RattleWasm.Divergence use Active, Diverges
+from RattleWasm.Machine use
+    Image, State as Wasm, Store, active, exited as host_exit, invalid, returned, run, step, stopped,
+    trapped
+from RattleWasm.Simulation use Exits, host, success
+from RattleWasm.Termination use terminal_status
+from RattleWasm.Trap use Overflow, did_trap, guard
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, cond, false, false≢true, true, ◌||◌
+from std.List use List, []
+from std.Logic use ∥∥₁_map
+from std.Option use none-ne-some, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub status : Wasm → Bool → Status
+status (active _ _ _) _ = running
+status (stopped _ (returned [])) _ = exited 0
+status (stopped _ (host_exit n)) _ = exited n
+status (stopped _ trapped) refused = cond refused overflowed crashed
+status _ _ = crashed
+
+-- Carry just one bit of history alongside the ordinary Wasm machine.
+-- Trap.forced proves that a recognized guard always traps seven steps
+-- later. No other instruction sequence can set this flag.
+abbrev seen : Image → Wasm → Bool → ℕ → Bool
+seen _ _ flag zero = flag
+seen code s flag (suc n) = seen code (step code s) (flag || guard s) n
+
+abbrev watch : Image → Wasm → Bool → Behavior
+watch code s flag n = terminal_status (status (run code n s) (seen code s flag n)) [] n
+
+abbrev pub behavior : Image → Wasm → Behavior
+behavior code s = watch code s false
+
+-- A host may take samples at different speeds, including repeated
+-- observations at one instruction. It must eventually pass every tick.
+pub record Samples (whole observed : Behavior) : Type 0 where
+  pub clock : ℕ → ℕ
+  pub ordered : (n : ℕ) → clock n ≤ clock (suc n)
+  pub unbounded : (target : ℕ) → (n : ℕ) × target ≤ clock n
+  pub reads : (n : ℕ) → whole (clock n) ≡ observed n
+
+abbrev pub Refines : Source → Image → Wasm → Type 0
+Refines src code entry =
+    (observed : Behavior)
+    → Samples (behavior code entry) observed
+    → Allows src (λ _ _. false) observed
+
+pub every_step : {src : Source} {code : Image} {entry : Wasm}
+    → Refines src code entry
+    → Allows src (λ _ _. false) (behavior code entry)
+every_step refines = refines _ (record {
+  clock = λ n. n;
+  ordered = λ _. omega;
+  unbounded = λ n. (n, omega);
+  reads = λ _. refl;
+})
+
+mod _ (f : ℕ → ℕ) (monotone : (n : ℕ) → f n ≤ f (suc n)) where
+  later : (n k : ℕ) → n ≤ k → f n ≤ f k
+  later n zero small = let same : n ≡ 0 = omega in rw same omega
+  later n (suc k) small = elim (ℕ_discrete n (suc k)) [
+    | yes same ↦ rw same omega
+    | no apart ↦ omega (later n k (omega apart), monotone k)
+  ]
+
+-- Compose the two clocks while preserving the original fair MIR run.
+sample : {src : Source} {code : Image} {entry : Wasm}
+    → Allows src (λ _ _. false) (behavior code entry)
+    → Refines src code entry
+sample {src} ok observed view = ∥∥₁_map ok λ why.
+    let increasing = later why.clock why.never_goes_back in
+    record {
+      run = why.run;
+      starts = why.starts;
+      is_fair = why.is_fair;
+      clock = λ n. why.clock (view.clock n);
+      never_goes_back = λ n. increasing _ _ (view.ordered n);
+      never_stops = λ t.
+          let (k, late) = why.never_stops t in
+          let (n, beyond) = view.unbounded k in
+          (n, omega (late, increasing k (view.clock n) beyond));
+      explains = λ n.
+          subst (Explains src why.run (why.clock (view.clock n))) (view.reads n)
+            (why.explains (view.clock n));
+    }
+
+-- Undefined static initialization starts faulted. It cannot be the
+-- initial state of an explanation, since no step can leave it.
+abbrev fault : State
+fault = halted faulted []
+
+absorbing : {p : Program} {s : State} → Step p fault s → s ≡ fault
+absorbing (pauses _) = refl
+
+unexplained : (st : Status) (events : List Event) → Shows fault st events → ⊥
+unexplained _ _ (is_deadlocked dead) = dead
+
+-- A silent, running observation can always be explained at MIR time
+-- zero. This uses StartsIn, including successful initial memory setup.
+mod _ (src : Source) (r : Run src.program) where
+  stays : (n : ℕ) → r.state 0 ≡ fault → r.state n ≡ fault
+  stays zero bad = bad
+  stays (suc n) bad =
+      absorbing (subst (λ m. Step src.program m (r.state (suc n))) (stays n bad) (r.step n))
+
+  starts_live : (n : ℕ) (st : Status) (events : List Event)
+      → Shows (r.state n) st events
+      → StartsIn src (r.state 0)
+      → Explains src r 0 (terminal_status running [] 0)
+  starts_live n st events shown (places, ok) =
+      let loaded = as_loaded src.config src.program in
+      let info = shape (initial_memory loaded places) ok in
+      rw info.2 (subst (Shows (executing info.0 info.1) running) (ap calls_in info.3) is_running,
+        λ _. omega, λ _. rw info.3 omega, λ _. rw info.3 omega)
+    where
+      shape : (mem : Result Memory)
+          → start src.main mem ≡ some (r.state 0)
+          → (ts : List Thread) × (w : World) × (r.state 0 ≡ executing ts w) × (w.trace ≡ [])
+      shape (done mem) same = (_, _, sym (some-injective _ _ same), refl)
+      shape undefined bad = absurd (
+          unexplained st events
+            (subst (λ m. Shows m st events) (stays n (sym (some-injective _ _ bad))) shown))
+      shape _ bad = absurd (none-ne-some (r.state 0) bad)
+
+mod _ (src : Source) (code : Image) (s : Wasm) (flag : Bool) where
+  abbrev tail : Behavior
+  tail = watch code (step code s) (flag || guard s)
+
+  -- Spend one Wasm step at the initial MIR snapshot, then reuse the
+  -- entire fair run for the tail. This delays its clock by one tick.
+  mod _ (active_now : Active s) (why : Explanation src (λ _ _. false) tail) where
+    abbrev clock : ℕ → ℕ
+    clock zero = 0
+    clock (suc n) = why.clock n
+
+    explains : (n : ℕ) → Explains src why.run (clock n) (watch code s flag n)
+    explains zero =
+        rw (live s active_now)
+          (starts_live src why.run (why.clock 0) _ _ (why.explains 0).0 why.starts)
+      where
+        live : (current : Wasm) → Active current → status current flag ≡ running
+        live (active _ _ _) _ = refl
+        live _ bad = absurd bad
+    explains (suc n) = why.explains n
+
+    delay : Explanation src (λ _ _. false) (watch code s flag)
+    delay = record {
+      run = why.run;
+      starts = why.starts;
+      is_fair = why.is_fair;
+      clock = clock;
+      never_goes_back = λ n. elim n as (λ k. clock k ≤ clock (suc k)) [
+        | zero ↦ omega
+        | suc k ↦ why.never_goes_back k
+      ];
+      never_stops = λ t. (suc (why.never_stops t).0, (why.never_stops t).1);
+      explains = explains;
+    }
+
+-- A terminal observation cannot change after the machine has stopped.
+data Ends : Wasm → Bool → Status → Type 0 where
+  exit : {s : Wasm} {flag : Bool} {n : ℕ} → Exits s n → Ends s flag (exited n)
+  refused : {st : Store} → Ends (stopped st trapped) true overflowed
+
+constant : (code : Image) (s : Wasm) (flag : Bool)
+    → step code s ≡ s
+    → flag || guard s ≡ flag
+    → (time : ℕ) → watch code s flag time ≡ terminal_status (status s flag) [] time
+constant _ _ _ _ _ zero = refl
+constant code s flag same unchanged (suc n) =
+    rw (same, unchanged) (constant code s flag same unchanged n)
+
+settled : {s : Wasm} {flag : Bool} {st : Status} → Ends s flag st → status s flag ≡ st
+settled (exit success) = refl
+settled (exit host) = refl
+settled refused = refl
+
+inactive : (code : Image) (s : Wasm) (flag : Bool) (n : ℕ) (st : Status)
+    → step code s ≡ s
+    → flag || guard s ≡ flag
+    → Ends (run code n s) (seen code s flag n) st
+    → watch code s flag ≡ terminal_status st []
+inactive code s flag n st same unchanged end =
+    let fixed = constant code s flag same unchanged in
+    let final = sym (ap (λ (snap : Snapshot). snap.status) (fixed n)) ∙ settled end in
+    fun_ext fixed ∙ ap (λ result. terminal_status result []) final
+
+finite : (src : Source) (code : Image) (s : Wasm) (flag : Bool) (n : ℕ) (st : Status)
+    → Ends (run code n s) (seen code s flag n) st
+    → Allows src (λ _ _. false) (terminal_status st [])
+    → Allows src (λ _ _. false) (watch code s flag)
+finite _ _ (active _ _ _) _ zero _ (exit bad) _ = elim bad [ ]
+finite src code (active store f back) flag (suc n) st end why =
+    let s = active store f back in
+    ∥∥₁_map (finite src code (step code s) (flag || guard s) n st end why)
+      (delay src code s flag tt)
+finite src code (stopped store outcome) flag n st end why =
+    let s = stopped store outcome in
+    subst (Allows src λ _ _. false) (sym (inactive code s flag n st refl grind_qf end)) why
+finite src code invalid flag n st end why =
+    subst (Allows src λ _ _. false) (sym (inactive code invalid flag n st refl grind_qf end)) why
+
+pub returns : {src : Source} {stack : ℕ} {code : Image} {root fuel : ℕ}
+    → ExecutionOf src stack code root fuel
+    → Refines src code (initial code root stack)
+returns {src} {stack} {code} {root} {fuel} it = sample (
+    finite src code (initial code root stack) false fuel (exited it.code) (exit it.reaches)
+      it.explains)
+
+pub diverges : {src : Source} {code : Image} {s : Wasm} → Diverges src code s → Refines src code s
+diverges {src} {code} {s} it = sample (subst (Allows src λ _ _. false) (fun_ext same) it.explains)
+  where
+    same : (n : ℕ) → terminal_status running [] n ≡ behavior code s n
+    same n = here (run code n s) (it.forever n)
+      where
+        here : (q : Wasm)
+            → Active q
+            → terminal_status running [] n ≡ terminal_status (status q (seen code s false n)) [] n
+        here (active _ _ _) _ = refl
+        here _ bad = absurd bad
+
+marked : (code : Image) (s : Wasm) (flag : Bool) (ticks : ℕ)
+    → guard (run code ticks s) ≡ true
+    → seen code s flag (ticks + 7) ≡ true
+marked code s flag zero good = let yes : flag || guard s ≡ true = grind_qf in rw yes refl
+marked code s flag (suc n) good =
+    let more : suc n + 7 ≡ suc (n + 7) = omega in
+    rw more (marked code (step code s) (flag || guard s) n good)
+
+trap : (s : Wasm) → did_trap s ≡ true → Ends s true overflowed
+trap (stopped _ trapped) _ = refused
+trap _ bad = absurd (false≢true bad)
+
+pub overflow : {src : Source} {main stack : ℕ} {code : Image} {root ticks : ℕ}
+    → Overflow src main stack code root ticks
+    → Refines src code (initial code root stack)
+overflow {src} {main} {stack} {code} {root} {ticks} it =
+    let entry = initial code root stack in
+    sample (
+      finite src code entry false (ticks + 7) overflowed
+        (rw (marked code entry false ticks it.at_guard)
+          (trap (run code (ticks + 7) entry) it.trapped_at))
+        it.explains)
+
+-- Even though the target can report the same process exit byte, the
+-- model distinguishes an unclassified trap from a host exit.
+pub unmarked_trap : (st : Store) → status (stopped st trapped) false ≡ crashed
+unmarked_trap _ = refl
+
+pub explicit_exit : (st : Store) → status (stopped st (host_exit 134)) false ≡ exited 134
+explicit_exit _ = refl

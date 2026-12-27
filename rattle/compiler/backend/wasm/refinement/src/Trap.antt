@@ -184,15 +184,16 @@ exclusive code s ticks seen fuel n exit =
 
 reached : (code : Image) (r : Option State) (s : Wasm)
     → refused r s ≡ true
-    → did_trap (run code 7 s) ≡ true
+    → (guard s ≡ true) × (did_trap (run code 7 s) ≡ true)
 reached code (some (running [ at_node (op (inl (reserve for_frame)) _) _ ] _)) (active st f back)
       ok =
     let checked : guard (active st f back) ≡ true = grind_qf only ok in
-    rw (forced code st f back checked) refl
+    (checked, rw (forced code st f back checked) refl)
 reached _ _ _ bad = absurd (false≢true bad)
 
 pub record Overflow (src : Source) (main stack : ℕ) (code : Image) (start ticks : ℕ) : Type 1 where
   pub path : Path src.program code (Entry.initial main) (initial code start stack)
+  pub at_guard : guard (run code ticks (initial code start stack)) ≡ true
   pub trapped_at : did_trap (run code (ticks + 7) (initial code start stack)) ≡ true
   pub no_exit : (fuel n : ℕ) → Exits (run code fuel (initial code start stack)) n → ⊥
   pub explains : Allows src (λ _ _. false) (terminal_status overflowed [])
@@ -210,11 +211,12 @@ prove entries main stack code start ticks bases checked =
     let paired =
       trace src.program entries code ticks bases first entry
         (λ _ _ _ has _. absurd (false≢true has)) checked in
+    let fired = reached code result (run code ticks entry) checked in
     let end : did_trap (run code (ticks + 7) entry) ≡ true =
-      ap did_trap (run_after code ticks 7 entry)
-      ∙ reached code result (run code ticks entry) checked in
+      ap did_trap (run_after code ticks 7 entry) ∙ fired.1 in
     record {
       path = paired;
+      at_guard = fired.0;
       trapped_at = end;
       no_exit = exclusive code entry (ticks + 7) end;
       explains =
