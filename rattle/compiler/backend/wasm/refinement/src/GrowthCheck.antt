@@ -21,11 +21,13 @@ from RattleWasm.Entry use world
 from RattleWasm.FrameMemory use Ready, record_one
 from RattleWasm.Growth use Region, grow, mapped, mapping
 from RattleWasm.LinearMemory use empty_image, pointer_image
-from RattleWasm.Machine use Store, active, exited, frame, invalid, launch, returned, run, stopped
-from RattleWasm.Memory use empty, extend, put
+from RattleWasm.Machine use
+    Store, active, exited, frame, invalid, launch, returned, run, stopped, trapped
+from RattleWasm.Memory use empty, extend, fill, put
 from RattleWasm.Module use
-    Bytes, Image, and32, call, const, defined, envelope, eq, eqz, exit_host, load8, memory_grow,
-    memory_size, mul, store8
+    Bytes, Image, and32, and64, call, const, const64, defined, defined_full, div_u64, envelope, eq,
+    eqz, exit_host, i64_local, load8, memory_fill, memory_grow, memory_size, mul, mul64, return,
+    store8, sub64, xor64
 from RattleWasm.PointerOffset use pointer_offset
 from RattleWasm.Simulation use Path, finish, last, schedule, segment
 from native.Bool use eqb
@@ -142,3 +144,55 @@ past_limit :
     run [] 3 (active full (frame [ const 1, memory_grow ] [] true) [])
     ≡ stopped full (returned [ 4294967295 ])
 past_limit = refl
+
+-- Bulk fills truncate the value and check bounds before the first write.
+filled :
+    run [] 7 (
+      active start
+        (frame [ const 65534, const 298, const 2, memory_fill, const 65535, load8 0 ] [] true)
+        [])
+    ≡ stopped (record start { memory = fill start.memory 65534 298 2 }) (returned [ 42 ])
+filled = refl
+
+fill_crosses_end :
+    run [] 4 (active start (frame [ const 65535, const 42, const 2, memory_fill ] [] false) [])
+    ≡ stopped start trapped
+fill_crosses_end = refl
+
+fill_empty :
+    run [] 5 (active start (frame [ const 65536, const 1, const 0, memory_fill ] [] false) [])
+    ≡ stopped (record start { memory = fill start.memory 65536 1 0 }) (returned [])
+fill_empty = refl
+
+-- The allocator passes two i64 results back to its caller. The top
+-- of the stack is the last result and the caller's tail follows both.
+abbrev pair : Image
+pair = [ defined_full [] [] [] [ i64_local, i64_local ] [ const64 19, const64 23, return ] ]
+
+two_results :
+    run pair 4 (active start (record (frame [ call 0 ] [] false) { stack = [ 7 ] }) [])
+    ≡ active start (record (frame [] [] false) { stack = [ 23, 19, 7 ] }) []
+two_results = refl
+
+short_return :
+    run
+      [ defined_full [] [] [] [ i64_local, i64_local ] [ const64 1, return ] ]
+      3
+      (active start (frame [ call 0 ] [] false) [])
+    ≡ invalid
+short_return = refl
+
+divide_by_zero :
+    run [] 3 (active start (frame [ const64 42, const64 0, div_u64 ] [] true) [])
+    ≡ stopped start trapped
+divide_by_zero = refl
+
+wide_wrap :
+    run [] 10 (
+      active start
+        (frame
+          [ const64 0, const64 1, sub64, const64 2, mul64, const64 255, and64, const64 212, xor64 ]
+          [] true)
+        [])
+    ≡ stopped start (returned [ 42 ])
+wide_wrap = refl

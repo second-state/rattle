@@ -80,7 +80,7 @@ apply_helper {op} {i} {result} rule image id lookup store f back a b small_a sma
       stack = [];
       locals = [ a, b, 0 ];
       labels = [];
-      result = true;
+      results = 1;
     } in
     let enough : leb 2 (suc (suc (length f.stack))) ≡ true = grind_qf in
     (result a b, proof.0, proof.1, rw (lookup, enough, proof.2 image store body (f ∷ back)) refl)

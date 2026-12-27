@@ -2,16 +2,16 @@
 
 -- Small steps of an instantiated i32/i64 module. Arguments are in source
 -- order in locals. Operand and control stacks have the top at the head.
-from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌≤◌
-from RattleLanguage.Options use is_some
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌≤◌
 from RattleWasm.Memory use
-    Memory, byte, extend, fits, half, put, put_half, put_word, put_word64, word, word64
+    Memory, byte, extend, fill, fits, half, put, put_half, put_word, put_word64, word, word64
 from RattleWasm.Module use
-    Instruction, add, add64, and32, block, br, br_if, call, const, const64, defined_typed, discard,
-    end_block, eq, eq64, eqz, extend_i32_u, global_get, global_set, if_then, load16_with,
-    load32_with, load64_with, load8, local_count, local_get, local_set, local_tee, loop, lt_u,
-    memory_grow, memory_op, memory_size, mul, ne, ne64, nop, or64, otherwise, return, shl64,
-    shr_u64, store16_with, store32_with, store64_with, store8, sub, unreachable, wrap_i64
+    Instruction, add, add64, and32, and64, block, br, br_if, call, const, const64, defined_full,
+    discard, div_u64, end_block, eq, eq64, eqz, extend_i32_u, ge_u64, global_get, global_set,
+    gt_u64, if_then, le_u64, load16_with, load32_with, load64_with, load8, local_count, local_get,
+    local_set, local_tee, loop, lt_u, lt_u64, memory_fill, memory_grow, memory_op, memory_size, mul,
+    mul64, ne, ne64, nop, or64, otherwise, return, shl64, shr_u64, store16_with, store32_with,
+    store64_with, store8, sub, sub64, unreachable, wrap_i64, xor64
 pub from RattleWasm.Module use Code, Function, Image, defined, exit_host
 from native.Bool use eqb, leb, ltb
 from native.List use drop, get_elem?, length, set, take
@@ -37,7 +37,7 @@ pub record Frame : Type 0 where
   pub code : Code
   pub stack : Stack
   pub locals : Stack
-  pub result : Bool
+  pub results : ℕ
   pub labels : List Label
 
 pub data Outcome : Type 0 where
@@ -55,7 +55,7 @@ frame code locals result = record {
   code = code;
   stack = [];
   locals = locals;
-  result = result;
+  results = cond result 1 0;
   labels = [];
 }
 
@@ -85,18 +85,19 @@ deliver store (outer ∷ callers) values =
 
 -- A branch to the implicit function label and an explicit return
 -- discard unused operands. Fallthrough has to leave exactly the results.
-abbrev leave : Store → List Frame → Bool → Stack → State
-leave store callers false _ = deliver store callers []
-leave store callers true (x ∷ _) = deliver store callers [ x ]
-leave _ _ _ _ = invalid
+abbrev leave : Store → List Frame → ℕ → Stack → State
+leave store callers zero _ = deliver store callers []
+leave store callers (suc n) [] = invalid
+leave store callers (suc n) (x ∷ xs) =
+    cond (leb n (length xs)) (deliver store callers (x ∷ take n xs)) invalid
 
 abbrev finish : Store → List Frame → Frame → State
 finish store callers f =
-    cond (eqb (length f.stack) (cond f.result 1 0)) (leave store callers f.result f.stack) invalid
+    cond (eqb (length f.stack) f.results) (leave store callers f.results f.stack) invalid
 
 abbrev jump : Store → Frame → List Frame → ℕ → State
 jump store f callers depth = elim (drop depth f.labels) [
-  | [] ↦ cond (eqb depth (length f.labels)) (leave store callers f.result f.stack) invalid
+  | [] ↦ cond (eqb depth (length f.labels)) (leave store callers f.results f.stack) invalid
   | label ∷ outer ↦
       active store (record f { code = label.target; stack = label.saved; labels = outer }) callers
 ]
@@ -127,12 +128,14 @@ invoke store f callers (some (defined params zeros result code)) =
     let outer = record f { stack = drop params f.stack } in
     cond (leb params (length f.stack)) (active store (frame code locals result) (outer ∷ callers))
       invalid
-invoke store f callers (some (defined_typed types groups result code)) =
+invoke store f callers (some (defined_full _ types groups results code)) =
     let params = length types in
     let locals = reverse (take params f.stack) ++ zeroes (local_count groups) in
     let outer = record f { stack = drop params f.stack } in
     cond (leb params (length f.stack))
-      (active store (frame code locals (is_some result)) (outer ∷ callers)) invalid
+      (active store (record (frame code locals false) { results = length results })
+        (outer ∷ callers))
+      invalid
 invoke store f _ (some exit_host) = elim f.stack [ [] ↦ invalid | x ∷ _ ↦ stopped store (exited x) ]
 invoke _ _ _ none = invalid
 
@@ -162,6 +165,11 @@ mod _ (image : Image) (store : Store) (f : Frame) (callers : List Frame) where
   dispatch (const n) xs = cond (ltb n 4294967296) (push (n ∷ xs)) invalid
   dispatch (const64 n) xs = cond (ltb n 18446744073709551616) (push (n ∷ xs)) invalid
   dispatch discard (_ ∷ xs) = push xs
+  dispatch memory_fill (count ∷ value ∷ addr ∷ xs) =
+      cond (fits store.memory addr count)
+        (active (record store { memory = fill store.memory addr value count })
+          (record f { stack = xs }) callers)
+        (stopped store trapped)
   dispatch memory_size xs = push (store.memory.pages ∷ xs)
   -- The emitted memory has no declared maximum. Assume sufficient host
   -- resources up to the memory32 limit. Failure returns i32(-1).
@@ -184,6 +192,15 @@ mod _ (image : Image) (store : Store) (f : Frame) (callers : List Frame) where
   dispatch mul (b ∷ a ∷ xs) = push (((a * b) % 4294967296) ∷ xs)
   dispatch and32 (b ∷ a ∷ xs) = push (bit_and a b ∷ xs)
   dispatch add64 (b ∷ a ∷ xs) = push (((a + b) % 18446744073709551616) ∷ xs)
+  dispatch sub64 (b ∷ a ∷ xs) = push (((a + 18446744073709551616 - b) % 18446744073709551616) ∷ xs)
+  dispatch mul64 (b ∷ a ∷ xs) = push (((a * b) % 18446744073709551616) ∷ xs)
+  dispatch div_u64 (b ∷ a ∷ xs) = cond (eqb b 0) (stopped store trapped) (push ((a / b) ∷ xs))
+  dispatch and64 (b ∷ a ∷ xs) = push (bit_and a b ∷ xs)
+  dispatch xor64 (b ∷ a ∷ xs) = push (bit_xor a b ∷ xs)
+  dispatch lt_u64 (b ∷ a ∷ xs) = push (cond (ltb a b) 1 0 ∷ xs)
+  dispatch gt_u64 (b ∷ a ∷ xs) = push (cond (ltb b a) 1 0 ∷ xs)
+  dispatch le_u64 (b ∷ a ∷ xs) = push (cond (leb a b) 1 0 ∷ xs)
+  dispatch ge_u64 (b ∷ a ∷ xs) = push (cond (leb b a) 1 0 ∷ xs)
   dispatch shl64 (b ∷ a ∷ xs) = push (((a * (2 ^ (b % 64))) % 18446744073709551616) ∷ xs)
   dispatch shr_u64 (b ∷ a ∷ xs) = push ((a / (2 ^ (b % 64))) ∷ xs)
   dispatch or64 (b ∷ a ∷ xs) = push (bit_or a b ∷ xs)
@@ -218,7 +235,7 @@ mod _ (image : Image) (store : Store) (f : Frame) (callers : List Frame) where
   dispatch (br_if depth) (x ∷ xs) =
       cond (eqb x 0) (push xs) (jump store (record f { stack = xs }) callers depth)
   dispatch (call id) _ = invoke store f callers (get_elem? image id)
-  dispatch return xs = leave store callers f.result xs
+  dispatch return xs = leave store callers f.results xs
   dispatch _ _ = invalid
 
 abbrev next : Image → Store → Frame → List Frame → Code → State
@@ -230,7 +247,7 @@ next image store f callers (op ∷ rest) =
 abbrev pub launch : Image → Store → ℕ → State
 launch image store index = elim (get_elem? image index) [
   | some (defined zero n false body) ↦ active store (frame body (zeroes n) false) []
-  | some (defined_typed [] groups none body) ↦
+  | some (defined_full _ [] groups [] body) ↦
       active store (frame body (zeroes (local_count groups)) false) []
   | _ ↦ invalid
 ]

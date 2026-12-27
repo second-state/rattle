@@ -133,6 +133,9 @@ def main():
     reject_change("machine", "Data", "leb top segment.0", "true", "stack_overlap")
     reject_change("machine", "Memory", "(mem.contents q) 0)", "(mem.contents q) 1)", "fresh")
     reject_change("machine", "Machine", "push (4294967295 ∷ xs)", "push (0 ∷ xs)", "refuse_step")
+    reject_change("machine", "Machine", "fits store.memory addr count",
+                  "fits store.memory addr 1", "fill_crosses_end")
+    reject_change("machine", "Machine", "x ∷ take n xs", "x ∷ take 0 xs", "two_results")
     reject_change("machine", "ReplayEvent", "classify memory_grow = barrier",
                   "classify memory_grow = silent", "growth_barrier")
     reject_change("machine", "ReplayEvent", "store64_with _ n) = writing 8",
@@ -165,7 +168,8 @@ def main():
     reject_change("machine", "WideWord",
                   "wide_zero_effect = wide_word_effect (empty 1) 0 42",
                   "wide_zero_effect = wide_word_effect (empty 1) 0 43", "wide_zero_effect")
-    reject_change("machine", "Machine", "ltb a b", "ltb b a", "less")
+    reject_change("machine", "Machine", "dispatch lt_u (b ∷ a ∷ xs)",
+                  "dispatch lt_u (a ∷ b ∷ xs)", "less")
     reject_change("machine", "Machine", "write 1 put (a + offset) x xs",
                   "write 1 put (a + offset) (x + 1) xs", "write_step")
     reject_change("machine", "Machine", "read 1 byte (a + offset) xs",

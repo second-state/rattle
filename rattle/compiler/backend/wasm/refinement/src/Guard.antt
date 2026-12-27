@@ -16,7 +16,7 @@ from RattleWasm.Locals use
     local
 from RattleWasm.Machine use
     Frame, Image, Stack, Store, active, after, alternative, run, run_after, seek, step
-from RattleWasm.Module use Code, Instruction, const, defined, defined_typed, if_then, local_get, local_tee
+from RattleWasm.Module use Code, Instruction, const, defined, defined_full, if_then, local_get, local_tee
 from RattleWasm.Scalar use value
 from native.Bool use eqb
 from native.List use drop, get_elem?, length, set
@@ -118,7 +118,7 @@ compare layout types i {a = a} {b} first second rule agree at bound =
 abbrev pub at : Image → ℕ → ℕ → Code
 at image id pc = elim (get_elem? image id) [
   | some (defined _ _ _ code) ↦ drop pc code
-  | some (defined_typed _ _ _ code) ↦ drop pc code
+  | some (defined_full _ _ _ _ code) ↦ drop pc code
   | _ ↦ []
 ]
 

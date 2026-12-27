@@ -872,7 +872,30 @@ fn main() -> u8 { LOW + fetch() }
         reject_replay(theory, static_claim(module, table, statics, 64, 42), "a shifted static load")
 
 
+def check_mappings(theory):
+    source = ROOT / "tests/wasm/replay_pages.rt"
+    with tempfile.TemporaryDirectory() as work:
+        folder = Path(work)
+        module = folder / "pages.wasm"
+        table = compile_projected(source, module, 512)
+        verify_replay(theory, module, table, 512, 42, budget=1024, exact=964, source=source)
+        # Both requested sizes fit the same host page and produce the same exit.
+        # The runtime argument must agree with the MIR request before rounding.
+        small, other = build(folder, source.read_text().replace("4096", "8"), 512,
+                             name="pages_small", functions=1)
+        check_modes(small, 42, trap=False)
+        reject_replay(theory, replay_claim(module, other, 512, 42, budget=1024),
+                      "a different map_pages request")
+        reject_replay(theory, replay_claim(module, table, 512, 42, budget=1024, override=[69632]),
+                      "an aligned address different from the allocator result")
+        # The delay for the runtime must still spend all its instructions.
+        (theory / "Lib.antt").write_text(replay_claim(module, table, 512, 42, budget=963))
+        reference.expect_failure(theory, "observed", "certificate", "sample")
+        print("AnTT charged the allocator's instructions to the replay budget.")
+
+
 def check_replays(theory):
+    check_mappings(theory)
     check_statics(theory)
     check_recursion(theory)
     with tempfile.TemporaryDirectory() as work:

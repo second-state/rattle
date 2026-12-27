@@ -18,6 +18,9 @@ SIMPLE = {
     "loop": "loop", "if": "if_then", "else": "otherwise", "end": "end_block", "return": "return",
     "i32.add": "add", "i32.sub": "sub", "i32.mul": "mul", "i32.and": "and32", "i32.lt_u": "lt_u",
     "i64.eq": "eq64", "i64.ne": "ne64",
+    "i64.sub": "sub64", "i64.mul": "mul64", "i64.div_u": "div_u64",
+    "i64.and": "and64", "i64.xor": "xor64", "i64.lt_u": "lt_u64", "i64.gt_u": "gt_u64",
+    "i64.le_u": "le_u64", "i64.ge_u": "ge_u64", "memory.fill": "memory_fill",
     "memory.size": "memory_size", "memory.grow": "memory_grow",
     "i32.eq": "eq", "i32.eqz": "eqz", "i32.ne": "ne", "i64.add": "add64", "i64.or": "or64",
     "i64.shl": "shl64", "i64.shr_u": "shr_u64", "i64.extend_i32_u": "extend_i32_u", "i32.wrap_i64": "wrap_i64",
@@ -63,6 +66,14 @@ def instruction(line):
     raise ValueError(f"unsupported instruction {line}")
 
 
+def local_types(kinds):
+    return reference.literal([f"{kind}_local" for kind in kinds])
+
+
+# WABT prints the same lists in the type section and on defined functions.
+SIGNATURE = r"(?: \(param((?: i(?:32|64))+)\))?(?: \(result((?: i(?:32|64))+)\))?"
+
+
 def disassemble(module):
     wat = subprocess.check_output(["wasm2wat", "--no-debug-names", module], text=True)
     imports = re.findall(r'^  \(import "([^"]+)" "([^"]+)"', wat, re.MULTILINE)
@@ -73,29 +84,46 @@ def disassemble(module):
         raise ValueError("missing _start export")
     entry = int(start[1])
     names = subprocess.check_output(["wasm-objdump", "-x", "-j", "Function", module], text=True)
-    labels = ["proc_exit", *re.findall(r"func\[\d+\] .*<(.+)>", names)]
+    labels = ["proc_exit", *re.findall(r"func\[\d+\] .*?<(.+)>", names)]
     symbols = ", ".join(reference.literal(label.encode()) for label in labels)
     functions = ["exit_host"]
+    # Host intrinsics can intern a type without adding a function to the
+    # module. Preserve gaps in the sequence of first uses. File.declarations
+    # still reconstructs every function's type number from its signature.
+    types = {int(i): f"({local_types(args.split())}, {local_types(results.split())})"
+             for i, args, results in re.findall(
+                 r"^  \(type \(;(\d+);\) \(func" + SIGNATURE + r"\)\)$", wat, re.MULTILINE)}
+    following = 2  # main and proc_exit
     bodies = {}
     for header, body in re.findall(r"^  \(func (.+)\n((?:    .*\n)+)", wat, re.MULTILINE):
-        signature = re.fullmatch(
-            r"\(;\d+;\) \(type \d+\)(?: \(param((?: i(?:32|64))+)\))?(?: \(result (i32|i64)\))?",
-            header)
+        signature = re.fullmatch(r"\(;\d+;\) \(type (\d+)\)" + SIGNATURE, header)
         if not signature:
             raise ValueError(f"unsupported signature {header}")
-        params = (signature[1] or "").split()
-        result = signature[2]
+        index = int(signature[1])
+        if index not in types:
+            raise ValueError(f"unsupported type {index}")
+        prior = []
+        for i in range(following, index):
+            if i not in types:
+                raise ValueError(f"unsupported auxiliary type {i}")
+            prior.append(types[i])
+        following = max(following, index + 1)
+        params = (signature[2] or "").split()
+        results = (signature[3] or "").split()
         lines = [line.partition(";;")[0].partition("(;")[0].strip().rstrip(")") for line in body.splitlines()]
         locals_ = lines.pop(0).split()[1:] if lines[0].startswith("(local ") else []
         if not set(locals_) <= {"i32", "i64"}:
             raise ValueError("unsupported local type")
-        if "i64" in params or result == "i64" or "i64" in locals_:
-            args = reference.literal([f"{kind}_local" for kind in params])
+        if prior or len(results) > 1 or "i64" in params + results + locals_:
+            args = local_types(params)
             runs = reference.literal([f"({len(list(run))}, {kind}_local)" for kind, run in groupby(locals_)])
-            output = f"(some {result}_local)" if result else "none"
-            form = f"defined_typed {args} {runs} {output}"
+            if prior or len(results) > 1:
+                form = f"defined_full {reference.literal(prior)} {args} {runs} {local_types(results)}"
+            else:
+                output = f"(some {results[0]}_local)" if results else "none"
+                form = f"defined_typed {args} {runs} {output}"
         else:
-            form = f"defined {len(params)} {len(locals_)} {str(result is not None).lower()}"
+            form = f"defined {len(params)} {len(locals_)} {str(bool(results)).lower()}"
         ops = [instruction(line) for line in lines]
         bodies[len(functions)] = ops
         functions.append(f"{form} [ {', '.join(ops)} ]")
@@ -147,9 +175,10 @@ from RattleWasm.File use binary
 from RattleWasm.Machine use State, elapsed, run, same_end, within
 from RattleWasm.Module use
     Bytes, Image, add, add64, align1, align2, align4, align8, and32, block, br, br_if, call, const,
-    const64, defined, defined_typed, eq64, ne64, discard, end_block, eq, eqz, exit_host, extend_i32_u,
+    const64, defined, defined_full, defined_typed, eq64, ne64, discard, end_block, eq, eqz, exit_host, extend_i32_u,
     global_get, global_set, i32_local, i64_local, if_then, load8, load32_with, load64_with,
     local_get, local_set, local_tee, loop, lt_u, mul, ne, nop, load16_with, store16_with, or64, otherwise, return, shl64,
+    sub64, mul64, div_u64, and64, xor64, lt_u64, gt_u64, le_u64, ge_u64, memory_fill,
     shr_u64, load64_8, load64_16, load64_32, store64_8, store64_16, store64_32, memory_size, memory_grow,
     store8, store32_with, store64_with, sub, unreachable, wrap_i64
 from RattleWasm.Placement use Bases, infer, supplied
@@ -223,7 +252,7 @@ def replay_claim(module, table, stack, expected, *, budget=512, override=None, b
 checked : replay (source entries {main} {stack}).program entries program ticks false bases
     (Entry.initial {main}) (initial program {entry} {stack}) ≡ some (last {expected})
 unfolding RattleTrees.Tree.iterate
-checked = simp (pure-bind, root-bind, root-node, root-generate)
+checked = simp (pure-bind, root-bind, root-node, root-generate) steps 32000000
 
 before_exit : outcome (run program (duration - 1) (initial program {entry} {stack})) ≡ none
 before_exit = refl

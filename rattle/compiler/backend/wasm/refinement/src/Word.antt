@@ -7,15 +7,12 @@ from RattleLanguage.Target use little_endian
 from RattleLanguage.Value use Byte, Pointer, Provenance, byte, uninit
 from RattleMemory.Memory use Memory as MirMemory
 from RattleWasm.LinearMemory use ByteImage, PointerImage, StoreEffect, load8_byte, loaded_bytes
+pub from RattleWasm.Memory use digit
 from RattleWasm.Memory use Memory, half, put_half, put_word, word
 from native.Bool use eqb
 from std.Bool use false, true
 from std.Option use Option, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
-
-abbrev pub digit : ℕ → ℕ → ℕ
-digit n zero = n % 256
-digit n (suc i) = digit (n / 256) i
 
 abbrev pub WordImage : Bytes → ℕ → Type 0
 WordImage bytes n = (i : ℕ) → i < 4 → ByteImage (bytes i) (digit n i)

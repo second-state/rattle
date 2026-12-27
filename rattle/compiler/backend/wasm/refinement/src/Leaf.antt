@@ -94,7 +94,7 @@ invoke {op} {i} {a} {b} {v} {x} rule small_a small_b ty typed image id lookup c 
             stack = [];
             locals = ws;
             labels = [];
-            result = true;
+            results = 1;
           } in
           rw (lookup, enough) (ap (run image 1) (proof.executes true image s body (f ∷ back)));
     }

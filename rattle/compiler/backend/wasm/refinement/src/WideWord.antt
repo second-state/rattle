@@ -8,10 +8,9 @@ from RattleLanguage.Target use little_endian
 from RattleLanguage.Value use Byte, Pointer, Provenance, byte, no_provenance, uninit
 from RattleMemory.Memory use Memory as MirMemory
 from RattleWasm.LinearMemory use ByteImage, PointerImage, StoreEffect, load8_byte, loaded_bytes
-from RattleWasm.Memory use Memory, empty, put_word64, word64
+from RattleWasm.Memory use Memory, empty, put_word64, word64, written_digit64
 from RattleWasm.Word use Initialized, digit
-from native.Bool use eqb
-from std.Bool use false, true
+from std.Bool use true
 from std.Option use Option, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -24,30 +23,6 @@ encoded_word64 n p i _ = digits_match n i
     digits_match : (v j : ℕ) → ByteImage (number_bytes little_endian 8 v p j) (digit v j)
     digits_match v zero = omega
     digits_match v (suc j) = digits_match (v / 256) j
-
-written_digit64 : (linear : Memory) (address value i : ℕ)
-    → i < 8
-    → (put_word64 linear address value).contents (address + i) ≡ digit value i
-written_digit64 linear address value i small =
-    let just : (j : ℕ) → eqb (address + j) (address + i) ≡ eqb j i = λ j. grind_qf in
-    let first : eqb address (address + i) ≡ eqb 0 i = grind_qf in
-    rw (just 7, just 6, just 5, just 4, just 3, just 2, just 1, first)
-      (select value i small)
-  where
-    select : (v j : ℕ)
-        → j < 8
-        → (put_word64 (record linear { contents = λ k. linear.contents (address + k) }) 0 v).contents j
-          ≡ digit v j
-    select v zero _ = refl
-    select v (suc zero) _ = refl
-    select v (suc (suc zero)) _ = omega
-    select v (suc (suc (suc zero))) _ = omega
-    select v (suc (suc (suc (suc zero)))) _ = omega
-    select v (suc (suc (suc (suc (suc zero))))) _ = omega
-    select v (suc (suc (suc (suc (suc (suc zero)))))) _ = omega
-    select v (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = omega
-    select _ (suc (suc (suc (suc (suc (suc (suc (suc j)))))))) small =
-      absurd (omega only small)
 
 pub wide_word_effect : (linear : Memory) (address value : ℕ) (bytes : Bytes)
     → WideWordImage bytes value
@@ -62,12 +37,7 @@ wide_word_effect linear address value bytes equal = record {
         ap (put_word64 linear address value).contents same
         ∙ written_digit64 linear address value i small in
       subst (ByteImage (bytes i)) (sym saved) (equal i small);
-  outside = λ q miss.
-      let first : eqb address q ≡ false = grind_qf only miss in
-      let apart : (j : ℕ) → j < 8 → eqb (address + j) q ≡ false =
-        λ j small. grind_qf only (miss, small) in
-      rw (apart 7 omega, apart 6 omega, apart 5 omega, apart 4 omega,
-        apart 3 omega, apart 2 omega, apart 1 omega, first) refl;
+  outside = λ q miss. rw miss refl;
 }
 
 read_digit64 : (linear : Memory) (address i : ℕ)

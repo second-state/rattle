@@ -24,7 +24,7 @@ For a pointer spanning a whole live stack block, `free_matches` proves that MIR 
 
 [Word.antt](src/Word.antt) proves the four-byte effect of Wasm's `put_word`. `WordImage` relates each MIR byte to the corresponding little-endian digit. `encoded_word` establishes this relation for MIR's `number_bytes` with any provenance. `load32_matches` recovers the relation for the bytes returned by a load. If all four are initialized and in range, `decoded_load32` proves that MIR's little-endian `read_number` returns the exact Wasm word.
 
-The machine assumes a validated, instantiated module with i32 or i64 parameters, mutable i32 globals, at most one i32 or i64 function result and empty block signatures. The only modeled host call here is a terminating `proc_exit`. It distinguishes a live state, an invalid step, a trap, a normal return and a host exit. A finite evaluation budget can leave a live state. The model does not validate arbitrary binary input or model engine resource limits.
+The machine assumes a validated, instantiated module with i32 or i64 parameters and results, mutable i32 globals and empty block signatures. A return delivers the declared number of results in stack order. An implicit return must have exactly that many operands. The only modeled host call here is a terminating `proc_exit`. It distinguishes a live state, an invalid step, a trap, a normal return and a host exit. A finite evaluation budget can leave a live state. The model does not validate arbitrary binary input or model engine resource limits.
 
 ### P0.2 · Simulation
 
@@ -75,7 +75,20 @@ The machine models `memory.size` and `memory.grow` for one unshared memory32 wit
 
 [GrowthCheck.antt](src/GrowthCheck.antt) connects a MIR mapping request, load and halt to a seven-instruction Wasm fixture. It multiplies the old page count by 65,536 and reads the new page's last byte. A second fixture checks preservation of a sentinel across growth by one, zero and `0xffffffff` pages. The integration test checks both complete binaries and runs them in three WasmEdge modes. The 4 GiB boundary cases run in AnTT only.
 
-These instruction rules cover fresh memory. The [runtime allocator](../../../../library/wasi/src/pages.rt) also maintains free runs, rounds requests, clears reused bytes and reserves the final host page. Standalone growth is a synchronization barrier for pure replay.
+These instruction rules cover fresh memory. The [runtime allocator](../../../../library/wasi/src/pages.rt) also maintains free runs, rounds requests, clears reused bytes and reserves the final host page. Standalone growth and bulk fills are synchronization barriers for pure replay.
+
+### Replaying a compiled page mapping
+
+[The page example](../../../../tests/wasm/replay_pages.rt) requests 4,096 bytes, stores 42 through the returned pointer and reads it back. The ordinary compiler emits 21 defined functions, including the allocator, its memory helpers and `_start`. The replay checks every instruction on the actual path and re-encodes all function bodies. The type section includes an auxiliary signature interned for a host intrinsic. The runtime reads a free run's length and link through a helper returning two i64 values.
+
+```sh
+./wasm.sh verify-mir tests/wasm/replay_pages.rt build/pages.wasm --stack-size 512 --expect 42 --fuel 1024
+./wasm.sh recheck-mir tests/wasm/replay_pages.rt build/pages.wasm --stack-size 512 --expect 42 --fuel 1024
+```
+
+[ReplayEvent.antt](src/ReplayEvent.antt) requires an i64 → i64 call with the original MIR byte count on the operand stack. The pending mapping spans the runtime's internal calls and memory operations. Only the matching outer return supplies the nonzero address to the MIR machine. MIR checks the placement, creates a zero-filled block with its own provenance and records the access. The next synchronization checks the live memory image, including the new block. A prefix cannot end inside the runtime call.
+
+With 512 bytes of stack the first terminal step is 964. Tests reject a budget of 963, a different aligned address and an 8-byte MIR request paired with the same Wasm. Both requests round to the same allocation and produce exit 42. A failed request has an observable refusal event and falls outside pure command replay.
 
 ### Counted loops and a complete function call
 
@@ -243,7 +256,7 @@ python3 -B tests/wasm/replay.py tests/wasm/replay_copy.rt --expect 42
 - [Machine.antt](src/Machine.antt) computes the number of steps to the first inactive state within the budget. `within` proves that this count is bounded and `same_end` proves that the machine reaches the same state at the full budget. Both finite claims require a terminal outcome. For [the recursive sample](../../../../tests/wasm/replay_tree.rt), `--fuel 146` falls one step short and the proof fails.
 - [Placement.antt](src/Placement.antt) proposes an address at each stack allocation during replay. It looks ahead up to 16 instructions for the prologue's stack-pointer update, rounds the address up to the requested alignment and skips overlapping live slots in allocation order. This heuristic targets ascending frame layouts and can miss valid placements. Replay checks inferred and explicitly supplied addresses against the same MIR operations and Wasm accesses. Explicit lists must be consumed exactly.
 - [ReplayMir.antt](src/ReplayMir.antt) uses the real MIR entry, continuations, silent loop choices and world operations. Every successful step is a scheduled move of the awake thread. The world checks memory access history and the proof preserves disjointness of live blocks.
-- [ReplayEvent.antt](src/ReplayEvent.antt) checks call depth, projected target, parameter types, arguments in operand-stack order, result type and return values. For each load or store it checks the direction, width and effective address including the instruction offset. A delay before the next MIR move can include the remaining parts of the current memory access. It cannot skip an unrelated access, call or return. The initial move admits no delay.
+- [ReplayEvent.antt](src/ReplayEvent.antt) checks call depth, projected target, parameter types, arguments in operand-stack order, result type and return values. For each load or store it checks the direction, width and effective address including the instruction offset. A delay before the next MIR move can include the remaining parts of the current memory access or a pending [runtime page mapping](#replaying-a-compiled-page-mapping). The initial move admits no delay.
 - At each synchronization point the proof checks the page bound, every live block's bounds and absence of holes, and all initialized bytes. `prefix` extends a proof of the remaining execution through an accepted prefix, absorbing a finite delay into the preceding segment. `prepend` specializes this rule to successful simulation paths. `prove` gives bounded progress and a fair MIR explanation for every successful exit at any fuel.
 - The certificate checks every packed function against the compiler's MIR semantics and re-encodes the complete module, including inactive functions. The test checks the step immediately before termination and compares the result with WasmEdge interpreter, JIT and AOT.
 
@@ -336,7 +349,7 @@ Replay schedules one complete MIR request at the first matching instruction. It 
 
 ### Passing wide values across calls
 
-The encoder and call checker share [the same signature](src/Module.antt), including the ordered parameter types and optional result. In this fragment booleans, `u8`, `u16` and `u32` use i32. Pointers, `usize` and `u64` use i64. The target uses 64-bit pointer values even though Wasm loads and stores consume a 32-bit effective address. The model assumes a validated module and stores raw bit patterns on the operand stack.
+The encoder and call checker share [the same signature](src/Module.antt), including ordered parameter and result types. Projected scalar MIR calls return at most one value. Runtime helpers may return multiple values. In this fragment booleans, `u8`, `u16` and `u32` use i32. Pointers, `usize` and `u64` use i64. The target uses 64-bit pointer values even though Wasm loads and stores consume a 32-bit effective address. The model assumes a validated module and stores raw bit patterns on the operand stack.
 
 [The scaled-index example](../../../../tests/wasm/replay_scaled.rt) calls a helper with `(i64, i32) → i64`. Its returned index selects the second word of a two-element array. The compiler multiplies the index by four with `i64.shl`, adds the base and narrows the address. Replay checks both the store and the load at that address. Other tests pass a caller pointer through a `u16` swap and a `u64` overwrite. Two negative cases keep all numeric values and exit 42 unchanged but change just a parameter width or just the result width.
 
@@ -457,7 +470,7 @@ This case accepts an exact MIR entry returning any constant `u8`. It needs enoug
 
 Each command pair accepts a source file or a target, with an optional `--stack-size BYTES`. The first writes the checked bytes and an adjacent `.proof.json` only after a fresh AnTT verdict. The second rebuilds the MIR, checks the bytes **on disk** against a newly generated theorem, then compares the module and report with the rebuild. Use the same options. The checker never executes a proof from the report. Treat a missing or mismatched report as a failed recheck. The SHA-256 values identify the inputs and module for auditing.
 
-All checks assume a single thread with no foreign code, input or heap. Crate names are limited to 128 UTF-8 bytes. The constant and specialized write checks require a nonzero stack and modules of at most 512 bytes. Replay accepts a zero stack for a guard refusal and bounds the saved file by the size of the fresh candidate. Ordinary `./wasm.sh INPUT OUTPUT` and the prebuilt SDK still skip verification.
+All checks assume a single thread with no foreign code or input. Replay supports [successful page mappings](#replaying-a-compiled-page-mapping). Crate names are limited to 128 UTF-8 bytes. The constant and specialized write checks require a nonzero stack and modules of at most 512 bytes. Replay accepts a zero stack for a guard refusal and bounds the saved file by the size of the fresh candidate. Ordinary `./wasm.sh INPUT OUTPUT` and the prebuilt SDK still skip verification.
 
 ## First milestone
 
@@ -516,7 +529,8 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [ ] Generalize recursive call proofs to stateful recursion and children with different ranks.
 - [x] [Load static declarations and active data segments](#loading-statics-and-active-data-segments) for ordinary compiled commands and match the initialized memory before replay.
 - [x] [Relate memory growth to fresh MIR mappings](#growing-linear-memory-and-mapping-fresh-pages), including the explicit refusal event.
-- [ ] Connect heap allocation to ordinary compiled commands.
+- [x] [Replay a successful page mapping](#replaying-a-compiled-page-mapping) through the ordinary compiler and runtime.
+- [ ] Cover released and reused pages, remapping, allocation failures and the higher-level heap allocator.
 - [x] [Observe the whole pure execution](#observing-the-full-execution) through one fair MIR run for every nondecreasing, unbounded sampling of the Wasm machine.
 - [x] [Prove silent divergence](#proving-silent-divergence) for productive serial invariants, including replayed cycles with branching, calls and live memory.
 - [ ] Define how other traps, resource refusals, observable infinite executions and scheduling relate to MIR. Restrict claims to supported programs until the serial scheduler can justify the required progress properties.

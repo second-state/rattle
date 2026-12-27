@@ -216,7 +216,7 @@ mod _ (id index result : ℕ) where
     code = again kind index ++ (local_set 2 ∷ end_block ∷ suffix kind);
     stack = [];
     locals = [ suc n, 0, 0, n ] ++ elim kind [ single ↦ [ base ] | twice ↦ [ 0, base ] ];
-    result = true;
+    results = 1;
     labels = [ record { target = suffix kind; saved = [] } ];
   }
 

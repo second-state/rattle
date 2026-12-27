@@ -98,27 +98,29 @@ action entries code bases (running [ t ] w) (active st f back) pending =
 action _ _ _ (halted _ _) _ idle = wait idle
 action _ _ _ _ _ _ = reject
 
-abbrev Next : Type 0
-Next = Transfer → Bases → State → Option State
+-- Demand a concrete cursor before unfolding the next instruction.
+-- Otherwise normalization under a pending MIR tree rewrite can unfold
+-- the entire Wasm suffix, including large allocator bodies.
+pub data Cursor : Type 0 where
+  cursor : Transfer → Bases → State → Cursor
 
-abbrev follow :
-    (ℕ → State → Option State) → Bool → Bases → State → Wasm → Next → Action → Option State
-follow _ true bases m _ next (wait pending) = next pending bases m
-follow take _ _ m (active st _ _) next (move base rest pending) =
-    bind (only_if (sync m st.memory) tt) λ _. bind (take base m) (next pending rest)
-follow _ _ _ _ _ _ _ = none
+abbrev follow : (ℕ → State → Option State) → Bool → Bases → State → Wasm → Action → Option Cursor
+follow _ true bases m _ (wait pending) = some (cursor pending bases m)
+follow take _ _ m (active st _ _) (move base rest pending) =
+    bind (only_if (sync m st.memory) tt) λ _. bind (take base m) λ x. some (cursor pending rest x)
+follow _ _ _ _ _ _ = none
 
 -- Expose the next node once before passing the state to the event,
 -- allocation and memory checks. Otherwise each copy of an unresolved
 -- tree root needs the same sequence of rewrites.
-abbrev expose : State → (State → Option State) → Option State
+abbrev expose : State → (State → Option Cursor) → Option Cursor
 expose (running [ at_node (op o k) ks ] w) next = next (running [ at_node (op o k) ks ] w)
 expose (running [ at_node (ret v) ks ] w) next = next (running [ at_node (ret v) ks ] w)
 expose (running [ at_node (choose a k) ks ] w) next = next (running [ at_node (choose a k) ks ] w)
 expose (running [ at_node fault ks ] w) next = next (running [ at_node fault ks ] w)
 expose m next = next m
 
-exposed : (m : State) (next : State → Option State) → expose m next ≡ next m
+exposed : (m : State) (next : State → Option Cursor) → expose m next ≡ next m
 exposed (running [ at_node (op _ _) _ ] _) _ = refl
 exposed (running [ at_node (ret _) _ ] _) _ = refl
 exposed (running [ at_node (choose _ _) _ ] _) _ = refl
@@ -127,6 +129,15 @@ exposed _ _ = refl
 
 -- Only a previous segment can pay for a delay. At the initial state the
 -- first Wasm step must coincide with the first real MIR scheduling step.
+abbrev walk : {p : Program} → Policy p → Table → Image → ℕ → Bool → Wasm → Cursor → Option State
+walk _ _ _ zero _ _ (cursor idle infer m) = some m
+walk _ _ _ zero _ _ (cursor idle (supplied []) m) = some m
+walk _ _ _ zero _ _ _ = none
+walk policy entries code (suc n) delay s (cursor pending bases m) =
+    let tick = expose m λ current.
+      follow policy.take delay bases current s (action entries code bases current s pending) in
+    bind tick (walk policy entries code n true (step code s))
+
 abbrev replay_from : {p : Program}
     → Policy p
     → Table
@@ -138,13 +149,8 @@ abbrev replay_from : {p : Program}
     → State
     → Wasm
     → Option State
-replay_from _ _ _ zero _ idle infer m _ = some m
-replay_from _ _ _ zero _ idle (supplied []) m _ = some m
-replay_from _ _ _ zero _ _ _ _ _ = none
-replay_from policy entries code (suc n) delay pending bases m s = expose m λ current.
-    let plan = action entries code bases current s pending in
-    let next : Next = λ left bs a. replay_from policy entries code n true left bs a (step code s) in
-    follow policy.take delay bases current s next plan
+replay_from policy entries code n delay pending bases m s =
+    walk policy entries code n delay s (cursor pending bases m)
 
 abbrev pub replay_with :
     {p : Program} → Policy p → Table → Image → ℕ → Bool → Bases → State → Wasm → Option State
@@ -195,24 +201,27 @@ mod _ {p : Program} {code : Image} (c : Continuation p code) where
     -- One delayed Wasm instruction increases the delay by one. A scheduling
     -- step discharges the delay of the tail and restores the memory relation.
     mod _ (bases : Bases) (m end : State) where
-      extend : (s : Wasm) (delay : Bool) (next : Next) (a : Action)
+      extend : (s : Wasm) (delay : Bool) (next : Cursor → Option State) (a : Action)
           → Separated m
-          → follow policy.take delay bases m s next a ≡ some end
+          → bind (follow policy.take delay bases m s a) next ≡ some end
           → ((left : Transfer) (bs : Bases) (x : State)
               → Separated x
-              → next left bs x ≡ some end
+              → next (cursor left bs x) ≡ some end
               → Pending true x (step code s))
           → Begun delay m s
       extend s true next (wait pending) apart ok tail =
           let more = tail pending bases m apart ok in (suc more.0, more.1)
       extend (active st f back) delay next (move base rest pending) apart ok tail =
           let check = sync m st.memory in
-          let guard =
-            bind_found (only_if check tt) (λ _. bind (policy.take base m) (next pending rest)) ok in
+          let tick = follow policy.take delay bases m (active st f back) (move base rest pending) in
+          let found = bind_found tick next ok in
+          let save = λ (x : State). some (cursor pending rest x) in
+          let guard = bind_found (only_if check tt) (λ _. bind (policy.take base m) save) found.1 in
           let good = (only_if_found check tt guard.1).0 in
-          let result = bind_found (policy.take base m) (next pending rest) guard.2 in
+          let result = bind_found (policy.take base m) save guard.2 in
           let proof = policy.sound base m result.0 result.1 in
-          let more = tail pending rest result.0 (proof.1 apart) result.2 in
+          let same = some-injective (cursor pending rest result.0) found.0 result.2 in
+          let more = tail pending rest result.0 (proof.1 apart) (rw same found.2) in
           begin {after = result.0} delay (image_at m (active st f back) apart good) proof.0 more.0
             more.1
       extend _ _ _ _ _ bad _ = absurd (none-ne-some end bad)
@@ -236,8 +245,7 @@ mod _ {p : Program} {code : Image} (c : Continuation p code) where
         let later = step code s in
         let plan = action entries code bases m s pending in
         join delay (
-          extend bases m end s delay
-            (λ left bs x. replay_from policy entries code n true left bs x later) plan apart
+          extend bases m end s delay (walk policy entries code n true later) plan apart
             (rw (exposed m _) at ok)
             λ left bs x d accepted. continue entries n true left bs x later end d accepted tail)
 
@@ -258,8 +266,7 @@ mod _ {p : Program} {code : Image} (c : Continuation p code) where
     first entries n bases m s end apart ok tail =
         let later = step code s in
         let plan = action entries code bases m s idle in
-        extend bases m end s false
-          (λ left bs x. replay_from policy entries code n true left bs x later) plan apart
+        extend bases m end s false (walk policy entries code n true later) plan apart
           (rw (exposed m _) at ok)
           λ left bs x d accepted. continue entries n true left bs x later end d accepted tail
 

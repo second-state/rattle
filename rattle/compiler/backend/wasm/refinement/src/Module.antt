@@ -58,11 +58,12 @@ typed_locals groups = leb 4 128 (length groups) ++ local_entries groups
 pub data Instruction : Type 0 where
   discard unreachable nop block loop if_then otherwise end_block return : Instruction
   sub add mul and32 lt_u ne eq eqz : Instruction
-  memory_size memory_grow : Instruction
+  memory_size memory_grow memory_fill : Instruction
   br br_if call local_get local_set local_tee global_get global_set const : ℕ → Instruction
   -- The compiler keeps pointer values in i64 until the final Wasm32
   -- conversion. Wide integers also cross calls and support comparisons.
   const64 : ℕ → Instruction
+  sub64 mul64 div_u64 and64 xor64 lt_u64 le_u64 gt_u64 ge_u64 : Instruction
   add64 shl64 shr_u64 or64 eq64 ne64 extend_i32_u wrap_i64 : Instruction
   load8 store8 : (offset : ℕ) → Instruction
   load16_with store16_with : WordAlignment → (offset : ℕ) → Instruction
@@ -105,23 +106,29 @@ negative (suc more) n = cond (ltb n 64) [ 127 - n ] ((255 - n % 128) ∷ negativ
 abbrev pub Code : Type 0
 Code = List Instruction
 
+abbrev pub Signature : Type 0
+Signature = List LocalType × List LocalType
+
+-- A host intrinsic may intern a signature without emitting a function.
+-- Keep these entries in discovery order with the next defined function.
 pub data Function : Type 0 where
   defined : (params zeros : ℕ) (result : Bool) → Code → Function
-  defined_typed :
-      (params : List LocalType) (locals : List (ℕ × LocalType)) (result : Option LocalType)
+  defined_full :
+      (prior : List Signature) (params : List LocalType) (locals : List (ℕ × LocalType))
+      (results : List LocalType)
       → Code
       → Function
   exit_host : Function
 
--- Keep the compact i32 form used by scalar proofs. All functions have
--- one signature for file encoding and for checking MIR call operands.
-abbrev pub Signature : Type 0
-Signature = List LocalType × Option LocalType
+abbrev pub defined_typed :
+    List LocalType → List (ℕ × LocalType) → Option LocalType → Code → Function
+defined_typed params groups result =
+    defined_full [] params groups (elim result [ none ↦ [] | some t ↦ [ t ] ])
 
 abbrev pub signature : Function → Option Signature
 signature exit_host = none
-signature (defined n _ result _) = some (repeat n i32_local, cond result (some i32_local) none)
-signature (defined_typed params _ result _) = some (params, result)
+signature (defined n _ result _) = some (repeat n i32_local, cond result [ i32_local ] [])
+signature (defined_full _ params _ results _) = some (params, results)
 
 abbrev pub defined_locals : ℕ → List (ℕ × LocalType) → Bool → Code → Function
 defined_locals n groups result =
@@ -152,7 +159,16 @@ opcode (const64 n) =
     66 ∷ cond (ltb n 9223372036854775808) (leb 9 64 n) (negative 9 (18446744073709551615 - n))
 opcode eq64 = [ 81 ]
 opcode ne64 = [ 82 ]
+opcode lt_u64 = [ 84 ]
+opcode gt_u64 = [ 86 ]
+opcode le_u64 = [ 88 ]
+opcode ge_u64 = [ 90 ]
 opcode add64 = [ 124 ]
+opcode sub64 = [ 125 ]
+opcode mul64 = [ 126 ]
+opcode div_u64 = [ 128 ]
+opcode and64 = [ 131 ]
+opcode xor64 = [ 133 ]
 opcode shl64 = [ 134 ]
 opcode shr_u64 = [ 136 ]
 opcode or64 = [ 132 ]
@@ -174,6 +190,7 @@ opcode (store64_16 hint n) = 61 ∷ exponent hint ∷ leb 4 128 n
 opcode (store64_32 hint n) = 62 ∷ exponent hint ∷ leb 4 128 n
 opcode memory_size = [ 63, 0 ]
 opcode memory_grow = [ 64, 0 ]
+opcode memory_fill = [ 252, 11, 0 ]
 opcode (const n) = 65 ∷ cond (ltb n 2147483648) (leb 4 64 n) (negative 4 (4294967295 - n))
 opcode eqz = [ 69 ]
 opcode eq = [ 70 ]
@@ -197,7 +214,7 @@ abbrev pub bodies : Image → List Bytes
 bodies [] = []
 bodies (exit_host ∷ rest) = bodies rest
 bodies (defined _ n _ body ∷ rest) = sized (locals n ++ encode body) ∷ bodies rest
-bodies (defined_typed _ groups _ body ∷ rest) =
+bodies (defined_full _ _ groups _ body ∷ rest) =
     sized (typed_locals groups ++ encode body) ∷ bodies rest
 
 abbrev concatenate : List Bytes → Bytes

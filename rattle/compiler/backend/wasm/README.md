@@ -102,7 +102,7 @@ For [commands with statics](refinement/README.md#loading-statics-and-active-data
 
 For [aggregate copies](refinement/README.md#copying-an-aggregate-across-live-blocks), replay matches one MIR access to a sequence of Wasm loads or stores. It checks every part's width and effective address, including writes that leave the bytes unchanged.
 
-The [memory growth rules](refinement/README.md#growing-linear-memory-and-mapping-fresh-pages) relate a fresh region of linear memory to a MIR page mapping and model a refused request. They assume enough host resources up to the memory32 limit. The allocator also has to manage previously used pages.
+The [memory growth rules](refinement/README.md#growing-linear-memory-and-mapping-fresh-pages) relate a fresh region of linear memory to a MIR page mapping and model a refused request. They assume enough host resources up to the memory32 limit. [Page mapping replay](refinement/README.md#replaying-a-compiled-page-mapping) checks a successful `map_pages` request through the emitted allocator, including its internal calls and the actual address it returns.
 
 The [recursive call proof](refinement/README.md#proving-bounds-for-recursive-calls) relates a base case and one or two descending calls on both machines. It gives return and overflow bounds for every `u32` argument of the compiled `descend` and [`visit`](../../../tests/wasm/replay_branches.rt) helpers. Add [`--summarize`](refinement/README.md#composing-replay-with-call-proofs) to `--expect BYTE` or `--overflow` to apply this proof at calls during replay. The full instruction count still has to fit within `--fuel`.
 

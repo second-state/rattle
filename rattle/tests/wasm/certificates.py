@@ -117,6 +117,8 @@ def exercise_replay(folder):
          {"projected_statics": 1, "recursive_helpers": [{"index": 3, "result": 42}]}),
         ("tests/wasm/replay_static_loop.rt", ["--stack-size", "32"], "diverges", ["--cycle", "9", "2"],
          {"projected_statics": 1, "prefix": 9, "period": 2}),
+        ("tests/wasm/replay_pages.rt", ["--stack-size", "512"], "exited", ["--expect", "42", "--fuel", "1024"],
+         {"exit_status": 42, "stack": 512, "fuel": 1024}),
         ("tests/wasm/replay_copy.rt", [], "exited", ["--expect", "42"],
          {"exit_status": 42, "stack": 8388608, "fuel": 512}),
     ]:

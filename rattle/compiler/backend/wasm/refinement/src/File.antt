@@ -6,8 +6,8 @@ from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌/◌
 from RattleLanguage.Options use only_if, ◌>>=◌
 from RattleWasm.Command use Refines
 from RattleWasm.Module use
-    Bytes, Image, LocalType, Segments, Signature, exit_host, i32_local, initialized, leb,
-    local_byte, names, signature
+    Bytes, Function, Image, LocalType, Segments, Signature, defined_full, exit_host, i32_local,
+    initialized, leb, local_byte, names, signature
 from RattleWasm.Packed use Table
 from native.Bool use eqb, ltb
 from native.List use length
@@ -16,17 +16,14 @@ from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
 
-abbrev result_bytes : Option LocalType → Bytes
-result_bytes none = [ 0 ]
-result_bytes (some t) = [ 1, local_byte t ]
-
 abbrev signatures : List Signature → Bytes
 signatures [] = []
 signatures ((params, result) ∷ rest) =
     [ 96 ]
     ++ leb 4 128 (length params)
     ++ map local_byte params
-    ++ result_bytes result
+    ++ leb 4 128 (length result)
+    ++ map local_byte result
     ++ signatures rest
 
 abbrev same_types : List LocalType → List LocalType → Bool
@@ -34,24 +31,23 @@ same_types [] [] = true
 same_types (a ∷ more) (b ∷ rest) = eqb (local_byte a) (local_byte b) && same_types more rest
 same_types _ _ = false
 
-abbrev same_result : Option LocalType → Option LocalType → Bool
-same_result none none = true
-same_result (some a) (some b) = eqb (local_byte a) (local_byte b)
-same_result _ _ = false
-
 abbrev same : Signature → Signature → Bool
-same (a, x) (b, y) = same_types a b && same_result x y
+same (a, x) (b, y) = same_types a b && same_types x y
 
 abbrev intern : Signature → List Signature → ℕ × List Signature
 intern key [] = (0, [ key ])
 intern key (sig ∷ rest) =
     let next = intern key rest in cond (same key sig) (0, sig ∷ rest) (suc next.0, sig ∷ next.1)
 
+abbrev prior : Function → List Signature
+prior (defined_full extra _ _ _ _) = extra
+prior _ = []
+
 abbrev declarations : Image → List Signature → Option (List Signature × Bytes)
 declarations [] types = some (types, [])
 declarations (f ∷ rest) types = do
   sig ← signature f
-  let entry = intern sig types
+  let entry = intern sig (types ++ prior f)
   tail ← declarations rest entry.1
   some (tail.0, leb 4 128 entry.0 ++ tail.1)
 
@@ -64,7 +60,7 @@ with_data (exit_host ∷ body) root stack pages contents labels = do
           && ltb root (length image)
           && eqb (length labels) (length image))
         tt
-  table ← declarations body [ ([], some i32_local), ([ i32_local ], none) ]
+  table ← declarations body [ ([], [ i32_local ]), ([ i32_local ], []) ]
   let types = leb 4 128 (length table.0) ++ signatures table.0
   let ids = leb 4 128 (length body) ++ table.1
   some (initialized types ids (names labels) (1024 + stack) root pages contents image)
