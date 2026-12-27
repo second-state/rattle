@@ -145,7 +145,7 @@ def disassemble(module):
 
 # encoding::to_payload starts with a little-endian length and the
 # Declaration tag. AnTT independently reads and checks each payload.
-DECLARATION_TAGS = {"type": 0, "impl": 1, "static": 3}
+DECLARATION_TAGS = {"type": 0, "impl": 1, "thread_local": 2, "static": 3}
 
 
 class Declarations(dict):
@@ -166,11 +166,11 @@ def projected_tables(output):
         if not isinstance(row, list):
             raise ValueError("invalid MIR projection row")
         address = size = None
-        if len(row) == 5 and row[0] == "static":
+        if len(row) == 5 and row[0] in ("static", "thread_local"):
             size = row.pop()
             if type(size) is not int or not 0 <= size < 2**32:
                 raise ValueError("invalid static size")
-        if len(row) == 4 and row[0] == "static":
+        if len(row) == 4 and row[0] in ("static", "thread_local"):
             address = row.pop()
             if type(address) is not int or not 0 <= address < 2**32:
                 raise ValueError("invalid static address")
@@ -312,7 +312,7 @@ def replay_claim(module, table, stack, expected, *, budget=512, override=None, b
     return header + f"""
 checked : replay (source entries {main} {stack}).program entries program ticks false bases
     (Entry.initial {main}) (initial program {entry} {stack}) ≡ some (last {expected})
-checked = Compute.replay ticks (source entries {main} {stack}).program silent_only sync entries program
+checked = Compute.replay ticks (source entries {main} {stack}).program silent_only (λ _. 0) sync entries program
     {main} bases Entry.world ticks launch (last {expected}) true refl refl refl
 
 before_exit : outcome (run program (duration - 1) (initial program {entry} {stack})) ≡ none
@@ -367,7 +367,8 @@ def wat_bytes(text):
 def static_extent(declarations):
     # The size hint only changes how the proof is divided. In particular
     # a missing or underestimated size can never shorten the last check.
-    return max(getattr(declarations, "sizes", {}).values(), default=0)
+    return max((size for key, size in getattr(declarations, "sizes", {}).items()
+                if declarations[key][4] == DECLARATION_TAGS["static"]), default=0)
 
 
 def initial_image(args, pages, extent):
@@ -440,6 +441,7 @@ packed = refl
 
 declared : Loaded.declarations rows ≡ some items
 {reference.UNFOLDING}
+    Shapes.thread_local Grammar.thread_local
     Shape.bool Shape.single Shapes.declaration Shapes.static Shapes.constant
     Grammar.declaration Grammar.static Grammar.constant Constants.constants_of
     Shapes.impl Shapes.impl_constant Shapes.method Grammar.impl Grammar.impl_constant Grammar.method
@@ -558,7 +560,7 @@ sample = Loaded.verify {loaded} encoded aligned packed declared initialized apar
 
 def static_return(args, main, stack, pages, expected, replay, declarations, bodies):
     goal = f"checked : {replay} ≡ some (last {expected})"
-    compute = f"Compute.replay ticks (Statics.src {args}).program silent_only"
+    compute = f"Compute.replay ticks (Statics.src {args}).program silent_only (Statics.tls {args} locations)"
     first = f"(Statics.first {args} locations)"
     if static_extent(declarations) < 512:
         return f"""{goal}
@@ -570,7 +572,7 @@ checked = {compute} sync entries program {main} infer
     blocks = f"(Statics.blocks {args} locations)"
     memory = f"(Data.load (empty {pages}) segments)"
     start = f"ReplayRange.prepared contents {first}"
-    policy = f"(Statics.policy {args}) entries program"
+    policy = f"(Statics.policy {args} locations) entries program"
     writes = ("store", "memory_copy", "memory_fill", "memory_grow")
     if any(op.startswith(writes) for body in bodies.values() for op in body):
         # The last byte of a packed static proposes its writable flag.
@@ -620,9 +622,9 @@ def static_claim(module, table, declarations, stack, expected, *, cycle=None, bu
     entry, main, bodies, header, pages, loaded = static_input(module, table, declarations, stack, binary=binary)
     args = f"entries {main} {stack} items"
     common = header + duration_input(budget)
-    proof = f"""(Statics.src {args}) (Statics.policy {args}) entries program (Statics.first {args} locations) launch"""
+    proof = f"""(Statics.src {args}) (Statics.policy {args} locations) entries program (Statics.first {args} locations) launch"""
     start = f"""(Statics.starts {args} locations initialized) (Data.disjoint (Statics.blocks {args} locations) apart)"""
-    replay = f"replay_with (Statics.policy {args}) entries program ticks false infer (Statics.first {args} locations) launch"
+    replay = f"replay_with (Statics.policy {args} locations) entries program ticks false infer (Statics.first {args} locations) launch"
     if cycle:
         prefix, period = cycle
         result = "diverges"
@@ -632,7 +634,7 @@ from RattleWasm.Divergence use Diverges
 abbrev ticks : ℕ
 ticks = {prefix}
 
-checked : Cycle.RepeatsWith (Statics.policy {args}) entries program {period - 1} infer
+checked : Cycle.RepeatsWith (Statics.policy {args} locations) entries program {period - 1} infer
     ({replay}) (run program ticks launch)
 unfolding RattleTrees.Tree.iterate
 checked = simp (pure-bind, root-bind, root-node, root-generate, Cycle.shadow, Cycle.shadow_across)
@@ -699,7 +701,7 @@ def summary_claim(module, table, stack, expected, *, budget=512, binary=None, st
         args = f"entries {main} {stack} items"
         src = f"(Statics.src {args})"
         first = f"(Statics.first {args} locations)"
-        policy = f"(Statics.policy {args})"
+        policy = f"(Statics.policy {args} locations)"
         began = f"(Statics.starts {args} locations initialized) (Data.disjoint (Statics.blocks {args} locations) apart)"
         check = f"Summary.check_with {policy} entries plan false {first} launch"
         result = "certificate"

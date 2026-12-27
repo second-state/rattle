@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#[thread_local]
+static SLOT: u8;
+
+fn main() -> u8 {
+    unsafe { *(&raw const SLOT) + 42 }
+}

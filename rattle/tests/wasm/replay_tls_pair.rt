@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::cell::UnsafeCell;
+
+#[thread_local]
+static FIRST: UnsafeCell<u8>;
+#[thread_local]
+static SECOND: UnsafeCell<u8>;
+
+static DELTA: u8 = 42;
+
+fn read() -> u8 {
+    unsafe { *(&raw const FIRST as *const u8) }
+}
+
+fn main() -> u8 {
+    unsafe {
+        *(&raw const FIRST as *mut u8) = read() + DELTA;
+        *(&raw const SECOND as *mut u8) = 0;
+    }
+    read()
+}

@@ -7,7 +7,7 @@ from RattleBehavior.Behavior use Source, StartsIn
 from RattleDenotation.Context use type_layout
 from RattleDenotation.Program use Program
 from RattleLanguage.Options use bind, traverse
-from RattleLanguage.Syntax use Impl, Static, TypeDefinition
+from RattleLanguage.Syntax use Impl, Static, ThreadLocal, TypeDefinition
 from RattleLanguage.Target use x86_64
 from RattleLanguage.Types use instantiate
 from RattleMachine.Machine use State, running
@@ -23,10 +23,11 @@ from RattleWasm.Machine use Image, State as Wasm, launch, run
 from RattleWasm.Memory use empty
 from RattleWasm.Mir use entry_call
 from RattleWasm.Module use Segments
-from RattleWasm.Packed use Item, Table, decode_item, global, implementation, named
+from RattleWasm.Packed use Item, Table, decode_item, global, implementation, local, named
 from RattleWasm.Placement use infer
 from RattleWasm.Replay use prove_from, replay_with
-from RattleWasm.ReplayMir use Policy, serial
+from RattleWasm.ReplayMir use Policy, lookups
+from RattleWasm.Serial use silent_only
 from RattleWasm.Simulation use last
 use RattleWasm.StaticArray
 from RattleWasm.Status use expected
@@ -52,11 +53,17 @@ impls [] _ = none
 impls (implementation index item ∷ rest) id = cond (eqb id index) (some item) (impls rest id)
 impls (_ ∷ rest) id = impls rest id
 
+abbrev locals : List Item → ℕ → Option ThreadLocal
+locals [] _ = none
+locals (local index item ∷ rest) id = cond (eqb id index) (some item) (locals rest id)
+locals (_ ∷ rest) id = locals rest id
+
 abbrev pub attach : List Item → Source → Source
 attach items src = record src {
   program = record src.program {
     declarations = record src.program.declarations {
       types = definitions items;
+      thread_locals = locals items;
       impls = impls items;
     };
     statics = globals items;
@@ -101,10 +108,13 @@ mod _ (entries : Table) (main stack : ℕ) (items : List Item) where
   abbrev pub src : Source
   src = attach items (source entries main stack)
 
-  abbrev pub policy : Policy src.program
-  policy = serial src.program
-
   mod _ (locations : Locations) where
+    abbrev pub tls : ℕ → ℕ
+    tls = locate (1024 + stack) locations λ _. 0
+
+    abbrev pub policy : Policy src.program
+    policy = lookups silent_only src.program tls 32
+
     abbrev places : Placement x86_64
     places = record {
       of_static =

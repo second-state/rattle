@@ -80,13 +80,13 @@ initial_world _ = world
 abbrev start : (main : ℕ) (bs : Bases) (w : World) → Mark
 start main bs w = mark idle bs (live (request (inr (entry_call main)) value) [] w)
 
-mod _ (limit : ℕ) (p : Program) (mode : TraceMode) where
+mod _ (limit : ℕ) (p : Program) (mode : TraceMode) (tls : ℕ → ℕ) where
   abbrev chosen : (e : Extra) (base : ℕ) (m : Snapshot)
-      → Checked state ((choose_batch (lookups mode p 32) e).take base (state m))
-  chosen none base m = batch limit p mode base m
+      → Checked state ((choose_batch (lookups mode p tls 32) e).take base (state m))
+  chosen none base m = batch limit p mode tls base m
   chosen (some test) base m =
-      then_checked (batch limit p mode base m)
-        λ x. require state (test (state x)) (batch limit p mode 0 x)
+      then_checked (batch limit p mode tls base m)
+        λ x. require state (test (state x)) (batch limit p mode tls 0 x)
 
   mod _ (check : Guard) (entries : Table) (code : Image) where
     abbrev follow :
@@ -95,7 +95,11 @@ mod _ (limit : ℕ) (p : Program) (mode : TraceMode) where
         → ((x : Mark) → Result (k (project x)))
         → Result (
             bind
-              (guarded check (schedule (lookups mode p 32) code s).take delay bases (state m) s a)
+              (guarded check
+                (schedule (lookups mode p tls 32) code s).take
+                delay bases
+                (state m)
+                s a)
               k)
     follow true bases m _ (wait t) _ next = next (mark t bases m)
     follow _ _ m (active st f back) (move base rest t) k next =
@@ -108,15 +112,15 @@ mod _ (limit : ℕ) (p : Program) (mode : TraceMode) where
     follow _ _ _ _ _ _ _ = (none, [], λ _ m bad. absurd (none-ne-some m bad))
 
     abbrev pub walk : (n : ℕ) (delay : Bool) (s : Wasm) (cur : Mark)
-        → Result (scan check (lookups mode p 32) entries code n delay s (project cur))
+        → Result (scan check (lookups mode p tls 32) entries code n delay s (project cur))
     walk zero delay s (mark t bs m) =
         let accept =
-          scan check (lookups mode p 32) entries code 0 delay s (cursor t bs (state m)) in
+          scan check (lookups mode p tls 32) entries code 0 delay s (cursor t bs (state m)) in
         (accept, [], λ _ _ ok. ok)
     walk (suc n) delay s (mark t bs m) =
         let plan = action p.declarations entries code n bs (state m) s t in
         let later = step code s in
-        let k = scan check (lookups mode p 32) entries code n true later in
+        let k = scan check (lookups mode p tls 32) entries code n true later in
         replace (rw (forced s _, exposed (state m) _) refl)
           (follow delay bs m s plan k (walk n true later))
 
@@ -125,7 +129,10 @@ mod _ (limit : ℕ) (p : Program) (mode : TraceMode) where
         → let checked = walk ticks false s (start main bs w) in
           checked.0 ≡ some end
           → checked.1 ≡ repeat (length checked.1) b
-          → scan check (lookups mode p 32) entries code ticks false s (project (start main bs w))
+          → scan check
+              (lookups mode p tls 32)
+              entries code ticks false s
+              (project (start main bs w))
             ≡ some end
     replay main bs w ticks s end b good found all_good =
         let run = walk ticks false s (start main bs w) in

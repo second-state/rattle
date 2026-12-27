@@ -3,7 +3,8 @@
 -- A finite fragment can propose a successor only if the corresponding
 -- MIR transition has that exact result, including the world and history.
 from Prim.Native.Nat use ℕ, suc, zero
-from RattleDenotation.Operations use Call, Op, atomic, fence, on_world, plain, remap_pages, reserve
+from RattleDenotation.Operations use
+    Call, Op, atomic, fence, find_thread_local, on_world, plain, remap_pages, reserve
 from RattleDenotation.Program use Program
 from RattleLanguage.Options use bind
 from RattleLanguage.Proofs.Options use bind_found
@@ -17,7 +18,8 @@ from RattleTrees.Tree use root
 from RattleWasm.Fragment use Fragment, branch, exposed, request, tree, value, view
 from RattleWasm.Preview use invoke
 from RattleWasm.ReplayMir use
-    advance, blocked, destination, dispatch, lookup, lookups, placement, resolve, resume, silent
+    advance, blocked, destination, dispatch, hint, lookup, lookups, placement, resolve, resume,
+    silent
 from RattleWasm.Serial use TraceMode
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], map, ◌∷◌
@@ -97,6 +99,8 @@ mod _ (limit : ℕ) (p : Program) where
         (perform p.declarations.target 0 (remap_pages ptr size wanted) (destination base) w)
   run _ w (request (inl (on_world (atomic order o ptr size))) k) ks =
       resumed k ks (perform p.declarations.target 0 (atomic order o ptr size) 0 w)
+  run base w (request (inl (on_world (find_thread_local id size align))) k) ks =
+      resumed k ks (perform p.declarations.target 0 (find_thread_local id size align) base w)
   run _ w (request (inl (on_world fence)) k) ks =
       resumed k ks (perform p.declarations.target 0 fence tt w)
   run _ w (branch (fin zero) k) ks =
@@ -107,16 +111,17 @@ mod _ (limit : ℕ) (p : Program) where
   run _ w (value v) [] = found state (final (halted (returned v) w.trace)) refl
   run _ _ _ _ = refuse state
 
-  mod _ (mode : TraceMode) where
+  mod _ (mode : TraceMode) (tls : ℕ → ℕ) where
     abbrev turn : (base : ℕ) (m : Snapshot) → Checked state (advance mode p base (state m))
     turn base (live t ks w) = select state (blocked mode w) (refuse state) (run base w t ks)
     turn _ (final _) = refuse state
 
-    abbrev more : (n : ℕ) (m : Snapshot) → Checked state (resolve mode p n (state m))
+    abbrev more : (n : ℕ) (m : Snapshot) → Checked state (resolve mode p tls n (state m))
     more zero m = found state m refl
     more (suc n) m =
-        select state (lookup (state m)) (then_checked (turn 0 m) (more n)) (found state m refl)
+        select state (lookup (state m)) (then_checked (turn (hint tls (state m)) m) (more n))
+          (found state m refl)
 
     abbrev pub batch :
-        (base : ℕ) (m : Snapshot) → Checked state ((lookups mode p 32).take base (state m))
+        (base : ℕ) (m : Snapshot) → Checked state ((lookups mode p tls 32).take base (state m))
     batch base m = then_checked (turn base m) (more 32)

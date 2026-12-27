@@ -5,8 +5,8 @@
 -- come from the program, the denotation and the current world.
 from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
 from RattleDenotation.Operations use
-    Request, RequestAnswer, atomic, fence, for_frame, for_tables, on_world, plain, remap_pages,
-    reserve
+    Request, RequestAnswer, atomic, fence, find_thread_local, for_frame, for_tables, on_world,
+    plain, remap_pages, reserve
 from RattleDenotation.Program use Program, enter
 from RattleLanguage.MemoryOp use
     MemoryAnswer, MemoryOp, allocate_stack, find_static, load, map_pages, store, unmap_pages
@@ -21,8 +21,9 @@ from RattleMachine.Thread use
     Caller, Computation, Thread, at_node, calls, chooses, reserves, returns
 from RattleMachine.World use RequestChoice, World, perform, perform_plain, plain_access
 from RattleMemory.Memory use MemoryChoice, perform_memory
-from RattleMemory.Proofs.Memory use Disjoint, IfDone, if_done-bind, stays_disjoint
+from RattleMemory.Proofs.Memory use Disjoint, IfDone, copy_disjoint, if_done-bind, stays_disjoint
 from RattleMemory.Result use Result, assumed, done, ◌>>=◌
+from RattleMemory.ThreadLocals use own_copy
 from RattleTrees.Node use choose, fin, op, ret
 from RattleTrees.Tree use root
 use RattleWasm.Atomics
@@ -136,6 +137,8 @@ mod _ (p : Program) (base : ℕ) (w : World) where
         (perform p.declarations.target 0 (remap_pages ptr size wanted) (destination base) w)
   dispatch (at_node (op (inl (on_world (atomic order o ptr size))) k) ks) =
       resume k ks (perform p.declarations.target 0 (atomic order o ptr size) 0 w)
+  dispatch (at_node (op (inl (on_world (find_thread_local id size align))) k) ks) =
+      resume k ks (perform p.declarations.target 0 (find_thread_local id size align) base w)
   dispatch (at_node (op (inl (on_world fence)) k) ks) =
       resume k ks (perform p.declarations.target 0 fence tt w)
   dispatch (at_node (choose (fin zero) k) ks) =
@@ -161,6 +164,13 @@ mod _ (p : Program) (base : ℕ) (w : World) where
   sound mode (at_node (op (inl (on_world (atomic order o ptr size))) k) ks) allowed awake =
       performed mode p w (atomic order o ptr size) 0 (nothing_newer w ptr size)
         (Atomics.preserves p.declarations.target ptr size order o w) k ks allowed awake
+  sound mode (at_node (op (inl (on_world (find_thread_local id size align))) k) ks) allowed awake =
+      let target = p.declarations.target in
+      performed mode p w (find_thread_local id size align) base refl
+        (λ prior.
+          if_done-bind _ (own_copy target 0 id size align base w.memory) _
+            λ pair ok. copy_disjoint target 0 id size align base w.memory pair ok prior)
+        k ks allowed awake
   sound mode (at_node (op (inl (on_world fence)) k) ks) allowed awake =
       performed mode p w fence tt refl (λ d. d) k ks allowed awake
   sound mode (at_node (choose (fin zero) k) ks) allowed awake =
@@ -266,14 +276,22 @@ single_turn mode p = record {
 abbrev pub lookup : State → Bool
 lookup (running [ at_node (op (inl (reserve for_tables)) _) _ ] _) = true
 lookup (running [ at_node (op (inl (on_world (plain (find_static _)))) _) _ ] _) = true
+lookup (running [ at_node (op (inl (on_world (find_thread_local _ _ _))) _) _ ] _) = true
 -- A fence emits no instruction, but publishes the actual MIR view.
 lookup (running [ at_node (op (inl (on_world fence)) _) _ ] _) = true
 lookup _ = false
 
-mod _ (mode : TraceMode) (p : Program) where
+-- A thread-local address may be folded into a memory offset too.
+-- own_copy checks the proposed location the first time and ignores
+-- it thereafter, retaining the original block and its provenance.
+abbrev pub hint : (ℕ → ℕ) → State → ℕ
+hint tls (running [ at_node (op (inl (on_world (find_thread_local id _ _))) _) _ ] _) = tls id
+hint _ _ = 0
+
+mod _ (mode : TraceMode) (p : Program) (tls : ℕ → ℕ) where
   abbrev pub resolve : ℕ → State → Option State
   resolve zero m = some m
-  resolve (suc n) m = cond (lookup m) (bind (advance mode p 0 m) (resolve n)) (some m)
+  resolve (suc n) m = cond (lookup m) (bind (advance mode p (hint tls m) m) (resolve n)) (some m)
 
   abbrev Preserved : State → State → Type 0
   Preserved m end = BatchFor mode p m end × (Separated m → Separated end)
@@ -294,13 +312,13 @@ mod _ (mode : TraceMode) (p : Program) where
   resolves (suc n) first m end prior ok = go (lookup m) ok λ x. resolves n first x end
     where
       go : (b : Bool)
-          → cond b (bind (advance mode p 0 m) (resolve n)) (some m) ≡ some end
+          → cond b (bind (advance mode p (hint tls m) m) (resolve n)) (some m) ≡ some end
           → ((x : State) → Preserved first x → resolve n x ≡ some end → Preserved first end)
           → Preserved first end
       go false same _ = subst (Preserved first) (some-injective m end same) prior
       go true more rec =
-          let next = bind_found (advance mode p 0 m) (resolve n) more in
-          rec next.0 (extend first m next.0 0 prior next.1) next.2
+          let next = bind_found (advance mode p (hint tls m) m) (resolve n) more in
+          rec next.0 (extend first m next.0 (hint tls m) prior next.1) next.2
 
   abbrev pub lookups : ℕ → PolicyFor mode p
   lookups n = record {
@@ -318,7 +336,7 @@ Policy = PolicyFor silent_only
 -- instructions. This applies even to a command with no static data,
 -- e.g. when array types occur before a runtime call.
 abbrev pub serial : (p : Program) → Policy p
-serial p = lookups silent_only p 32
+serial p = lookups silent_only p (λ _. 0) 32
 
 abbrev pub tracing : (p : Program) → PolicyFor recorded p
-tracing p = lookups recorded p 32
+tracing p = lookups recorded p (λ _. 0) 32

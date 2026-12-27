@@ -12,6 +12,7 @@ pub struct Projection {
     pub functions: Vec<(u64, Vec<u8>)>,
     pub types: Vec<(u64, Vec<u8>)>,
     pub impls: Vec<(u64, Vec<u8>)>,
+    pub thread_locals: Vec<(u64, Vec<u8>)>,
     pub statics: Vec<(u64, Vec<u8>)>,
 }
 
@@ -20,6 +21,7 @@ pub struct Projection {
 // in that case, including those defining associated types and supertraits.
 struct References {
     statics: Vec<(u64, Vec<u8>)>,
+    thread_locals: Vec<ItemId>,
     unwritten: Vec<(usize, ItemId)>,
     types: Vec<ItemId>,
     impls: Vec<ItemId>,
@@ -92,6 +94,7 @@ impl References {
 }
 
 enum Kind {
+    ThreadLocal,
     Static,
     Type,
     Impl,
@@ -113,6 +116,7 @@ fn declaration(
                     refs.initializer(&item.initial, 16)?;
                     item.terms
                 }
+                (Kind::ThreadLocal, Declaration::ThreadLocal(item)) if it.id() == id => item.terms,
                 (Kind::Type, Declaration::Type(item)) if it.id() == id => item.generics.terms,
                 (Kind::Impl, Declaration::Impl(item)) if it.id() == id => item.generics.terms,
                 _ => continue,
@@ -160,6 +164,7 @@ pub fn project(units: &[Unit], root: ItemId, options: &wasm::Options) -> Result<
     let mut refs = References {
         statics: Vec::new(),
         unwritten: Vec::new(),
+        thread_locals: Vec::new(),
         types: Vec::new(),
         impls: Vec::new(),
         witnesses: Vec::new(),
@@ -223,12 +228,24 @@ pub fn project(units: &[Unit], root: ItemId, options: &wasm::Options) -> Result<
                 }
             } else if let Statement::Assign(_, Rvalue::StaticPointer(id)) = statement {
                 refs.reserve(id)?;
+            } else if let Statement::Assign(_, Rvalue::ThreadLocalPointer(id)) = statement
+                && !refs.thread_locals.contains(&id)
+            {
+                if refs.thread_locals.len() >= 32 {
+                    return Err(String::from("error: too many thread locals in MIR projection"));
+                }
+                refs.thread_locals.push(id);
             }
         }
     }
     while let Some((index, id)) = refs.unwritten.pop() {
         let bytes = declaration(units, id, Kind::Static, &mut refs)?;
         refs.statics[index].1 = bytes;
+    }
+    let mut thread_locals = Vec::new();
+    for id in std::mem::take(&mut refs.thread_locals) {
+        let bytes = declaration(units, id, Kind::ThreadLocal, &mut refs)?;
+        thread_locals.push((id.to_bits(), bytes));
     }
     let mut types = Vec::new();
     let mut impls = Vec::new();
@@ -241,5 +258,5 @@ pub fn project(units: &[Unit], root: ItemId, options: &wasm::Options) -> Result<
             impls.push((id.to_bits(), declaration(units, id, Kind::Impl, &mut refs)?));
         }
     }
-    Ok(Projection { functions: result, types, impls, statics: refs.statics })
+    Ok(Projection { functions: result, types, impls, thread_locals, statics: refs.statics })
 }

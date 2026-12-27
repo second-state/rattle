@@ -9,10 +9,10 @@ from RattleIntegers.Integer use negsuc, pos, ℤ
 from RattleLanguage.Syntax use
     Arms, BinaryOp, Body, BulkOp, Constant, Constants, Function, FunctionRef, GenericArg, Impl,
     ImplConstant, IntTy, Intrinsic, Mode, Operand, Ordering, Place, Rvalue, Statement, Static, Term,
-    Ty, TypeDefinition, UnaryOp, add, addr, address_of, aggregate_constant, align_of, apply_term,
-    arm, array_term, assign, binary, bit_cast, block, bulk, call, cast, const_term, constant,
-    construct, copy, deref, element_of, eq, exit, expose_provenance, extract, field_of, function,
-    further, impl_term, known, load, loop, lt, map_pages, method, mul, named_term, ne,
+    ThreadLocal, Ty, TypeDefinition, UnaryOp, add, addr, address_of, aggregate_constant, align_of,
+    apply_term, arm, array_term, assign, binary, bit_cast, block, bulk, call, cast, const_term,
+    constant, construct, copy, deref, element_of, eq, exit, expose_provenance, extract, field_of,
+    function, further, impl_term, known, load, loop, lt, map_pages, method, mul, named_term, ne,
     next_constant, no_constants, operand, otherwise, part_term, remap_pages, repeat,
     repeat_constant, return, saturating, saturating_cast, scalar_constant, size_of, skip,
     static_pointer, store, strict, sub, switch, truncating_cast, type_term, u16, u32, u64, u8,
@@ -458,9 +458,13 @@ impl = do
     methods = methods;
   })
 
+abbrev thread_local : Read ThreadLocal
+thread_local = do terms ← items term; t ← ty; pure (record { terms = terms; type = t })
+
 pub data Item : Type 0 where
   implementation : ℕ → Impl → Item
   named : ℕ → TypeDefinition → Item
+  local : ℕ → ThreadLocal → Item
   global : Static → Item
 
 abbrev pub decode_item : ℕ × Bytes → Option Item
@@ -468,6 +472,7 @@ decode_item row =
     let reader = tagged [
       (0, definition >>= λ t. pure (named row.0 t)),
       (1, impl >>= λ item. pure (implementation row.0 item)),
+      (2, thread_local >>= λ item. pure (local row.0 item)),
       (3, declaration >>= λ item. pure (global item)),
     ] in
     elim (sized reader row.1) [ some (item, []) ↦ some item | _ ↦ none ]

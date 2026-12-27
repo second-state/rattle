@@ -14,11 +14,12 @@ from RattleLanguage.Proofs.Options use index_in_bounds
 from RattleLanguage.Target use Target, address_space
 from RattleLanguage.Value use BlockId, Pointer, byte, no_provenance, uninit
 from RattleMemory.Memory use
-    Block, BlockKind, Memory, MemoryChoice, access, allocate, block_id, deallocate, find_block,
-    has_address, holds_static, is_clear_of, is_pages, is_stack, is_thread_local, load_bytes,
-    mark_exposed, new_block, pages, perform_memory, pointer_into, stack, store_bytes, unmap,
-    write_block
+    Block, BlockKind, Memory, MemoryChoice, ThreadId, access, allocate, block_id, deallocate,
+    find_block, has_address, holds_static, is_clear_of, is_pages, is_stack, is_thread_local,
+    load_bytes, mark_exposed, new_block, pages, perform_memory, pointer_into, stack, store_bytes,
+    thread_local, unmap, write_block
 from RattleMemory.Result use Result, assume, done, require, required, undefined, ◌>>=◌, ◌>>◌
+from RattleMemory.ThreadLocals use is_copy_of, own_copy
 from native.Bool use all_below, eqb, ltb
 from native.List use get_elem?, length, set
 from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
@@ -288,6 +289,33 @@ change_keeps_disjoint {before} (added new clear) disjoint =
             (all_passes (is_clear_of new.addresses) before other old clear found)
             (grind_qf only has))
         ∙ also)
+
+-- A thread's first lookup allocates a zeroed block. A repeated lookup
+-- returns a pointer into the same memory, including any intervening writes.
+mod _ (target : Target) (me : ThreadId) (id size align address : ℕ) (before : Memory) where
+  copy_changes :
+      IfDone (own_copy target me id size align address before) λ pair. Change before pair.1
+  copy_changes = by_lookup (find_block (is_copy_of id me) 0 before)
+    where
+      fresh : Block
+      fresh = new_block (thread_local id me) (range address size) λ _. byte 0 no_provenance
+
+      by_lookup : (o : Option (BlockId × Block))
+          → IfDone
+              (elim o [
+                | some found ↦ done (pointer_into found.0 found.1.addresses.start, before)
+                | none ↦ allocate target fresh align before
+              ])
+              λ pair. Change before pair.1
+      by_lookup (some _) = unchanged
+      by_lookup none = allocate_changes before target fresh align
+
+  pub copy_disjoint : (pair : Pointer × Memory)
+      → own_copy target me id size align address before ≡ done pair
+      → Disjoint before
+      → Disjoint pair.1
+  copy_disjoint pair ok = change_keeps_disjoint (
+      subst (λ r. IfDone {A = Pointer × Memory} r λ result. Change before result.1) ok copy_changes)
 
 change_keeps_freed : {before after : Memory} (freed_id : BlockId)
     → Change before after

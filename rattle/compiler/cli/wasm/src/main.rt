@@ -155,12 +155,14 @@ fn write_module(
         for (id, bytes) in projection.impls {
             println!("[\"impl\", {id}, {bytes:?}]");
         }
-        for (id, bytes) in projection.statics {
-            if let Some((address, size)) = placements.get(&ItemId::from_bits(id)) {
-                println!("[\"static\", {id}, {bytes:?}, {address}, {size}]");
-            } else {
-                // A folded branch may never have asked for this object.
-                println!("[\"static\", {id}, {bytes:?}]");
+        for (kind, items) in [("thread_local", projection.thread_locals), ("static", projection.statics)] {
+            for (id, bytes) in items {
+                if let Some((address, size)) = placements.get(&ItemId::from_bits(id)) {
+                    println!("[\"{kind}\", {id}, {bytes:?}, {address}, {size}]");
+                } else {
+                    // A folded branch may never have asked for this object.
+                    println!("[\"{kind}\", {id}, {bytes:?}]");
+                }
             }
         }
     }

@@ -928,12 +928,49 @@ def check_recursion(theory):
         print("AnTT rejected a changed MIR or Wasm decrement even on the inactive branch.")
 
 
+def check_thread_locals(theory):
+    with tempfile.TemporaryDirectory() as work:
+        module = Path(work) / "tls.wasm"
+        source = ROOT / "tests/wasm/replay_tls.rt"
+        table, rows = compile_tables(source, module, 512)
+        if [data[4] for data in rows.values()] != [2]:
+            raise SystemExit("expected only a thread-local declaration")
+        verify_statics(theory, module, table, rows, 512, 42, budget=30, source=source)
+        reject_replay(theory, static_claim(module, table, dict(rows), 512, 42),
+                      "a missing thread-local placement")
+
+        source = ROOT / "tests/wasm/replay_tls_pair.rt"
+        table, rows = compile_tables(source, module, 512)
+        verify_statics(theory, module, table, rows, 512, 42, budget=72, source=source)
+        first, second = [key for key, data in rows.items() if data[4] == 2]
+        delta, = [key for key, data in rows.items() if data[4] == 3]
+        original = rows.locations[second]
+        for base, change in [(rows.locations[first], "overlapping thread-local copies"),
+                             (rows.locations[delta], "a thread local overlapping a static"),
+                             (1535, "a thread local below the initial stack top")]:
+            rows.locations[second] = base
+            reject_replay(theory, static_claim(module, table, rows, 512, 42), change)
+        rows.locations[second] = original
+
+        # Moving the zero store one byte past SECOND changes neither the
+        # final memory contents nor the result of reading FIRST.
+        body = module.read_bytes()
+        before = bytes.fromhex("42 f9 0d 22 04")
+        if original != 1785 or body.count(before) != 1:
+            raise SystemExit("expected the address of SECOND at local.tee 4")
+        module.write_bytes(body.replace(before, bytes.fromhex("42 fa 0d 22 04")))
+        check_modes(module, 42, trap=False)
+        reject_replay(theory, static_claim(module, table, rows, 512, 42),
+                      "a shifted zero store to a thread local")
+
+
 def check_empty_vec(theory):
     with tempfile.TemporaryDirectory() as work:
         source = ROOT / "tests/wasm/replay_empty_vec.rt"
         module = Path(work) / "vec.wasm"
         table, rows = compile_tables(source, module, 512)
-        if len(table) != 145 or len(rows.sizes) != 11 or max(rows.sizes.values()) != 82432:
+        sizes = [rows.sizes[key] for key, data in rows.items() if data[4] == 3]
+        if len(table) != 145 or len(sizes) != 11 or max(sizes) != 82432:
             raise SystemExit("expected the Vec drop path and the allocator statics")
         verify_statics(theory, module, table, rows, 512, 42, budget=237, source=source)
 
@@ -1637,6 +1674,7 @@ def check_atomics(theory):
 
 
 def check_records(theory):
+    check_thread_locals(theory)
     check_atomics(theory)
     check_switches(theory)
     with tempfile.TemporaryDirectory() as work:

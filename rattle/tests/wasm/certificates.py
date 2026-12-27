@@ -188,7 +188,14 @@ def exercise_replay(folder):
         ("tests/wasm/replay_empty_vec.rt", ["--stack-size", "512"], "exited",
          ["--expect", "42", "--fuel", "237"],
          {"exit_status": 42, "stack": 512, "fuel": 237, "projected_statics": 11, "projected_types": 24,
-          "projected_functions": 145, "projected_impls": 2}),
+          "projected_functions": 145, "projected_impls": 2, "projected_thread_locals": 1}),
+        ("tests/wasm/replay_tls.rt", ["--stack-size", "512"], "exited",
+         ["--expect", "42", "--fuel", "30"],
+         {"exit_status": 42, "stack": 512, "fuel": 30, "projected_thread_locals": 1}),
+        ("tests/wasm/replay_tls_pair.rt", ["--stack-size", "512"], "exited",
+         ["--expect", "42", "--fuel", "72"],
+         {"exit_status": 42, "stack": 512, "fuel": 72, "projected_thread_locals": 2,
+          "projected_functions": 2, "projected_types": 1, "projected_statics": 1}),
         ("tests/wasm/replay_copy.rt", [], "exited", ["--expect", "42"],
          {"exit_status": 42, "stack": 8388608, "fuel": 512}),
     ]:
@@ -200,7 +207,8 @@ def exercise_replay(folder):
             raise SystemExit(f"execution proof changed ordinary codegen for {source}")
         original = evidence.read_bytes()
         report = json.loads(original)
-        has_items = bool({"projected_statics", "projected_types", "projected_impls"} & fields.keys())
+        has_items = bool({"projected_statics", "projected_types", "projected_impls",
+                          "projected_thread_locals"} & fields.keys())
         theorem = "Loaded.Verified" if has_items else "Verified"
         if "refused_map_bytes" in fields:
             theorem = "Loaded.Refusals"

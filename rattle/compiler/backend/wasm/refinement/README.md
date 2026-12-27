@@ -217,9 +217,9 @@ The [machine test](../../../../tests/wasm/machine.py) passes `--project-mir main
 
 [Packed.antt](src/Packed.antt) decodes these bytes into the function table used by the MIR machine. The test proposes the three helper IDs in discovery order. AnTT checks every lookup, including the IDs embedded in the calls, the entry, type terms, parameters, result, all local types and the complete nested bodies. The injective layout for `count` maps MIR local 0 to Wasm local 0, return local 1 to slot 7 and locals 2 through 7 to slots 1 through 6. The unused scratch locals remain uninitialized. Wasm slot 8 holds the saved stack pointer.
 
-After the function rows, the projection prints [named types](#checking-named-type-layouts) as `["type", id, payload]`, [trait implementations](#resolving-static-trait-methods) as `["impl", id, payload]` and [statics](#following-pointers-between-statics) as `["static", id, payload, address, size]`. A static that codegen never placed has only the first three fields. The reader also accepts earlier rows with an address alone. Addresses propose memory32 placements. Sizes guide proof splitting and can propose a block header. Both are separate from the packed declarations.
+After the function rows, the projection prints [named types](#checking-named-type-layouts) as `["type", id, payload]`, [trait implementations](#resolving-static-trait-methods) as `["impl", id, payload]`, [thread locals](#looking-up-thread-local-storage) as `["thread_local", id, payload, address, size]` and [statics](#following-pointers-between-statics) as `["static", id, payload, address, size]`. A static or thread local that codegen never placed has only the first three fields. The reader also accepts earlier rows with an address alone. Addresses propose memory32 placements. Sizes guide proof splitting and can propose a block header. Both are separate from the packed declarations.
 
-The projection visits at most 1024 concrete function instances and includes up to 256 distinct functions, 32 named types, 32 impls and 32 statics. Each payload can use up to 4096 bytes. A generic declaration appears once regardless of how many instances codegen emits. The decoder accepts direct and method calls with known generic arguments, `Entry::Start` and up to 16 nested body levels including the outermost body. It reads type, named, array, const, impl, part and apply terms. Unsupported tags, malformed lengths and trailing bytes fail the lookup.
+The projection visits at most 1024 concrete function instances and includes up to 256 distinct functions, 32 named types, 32 impls, 32 thread locals and 32 statics. Each payload can use up to 4096 bytes. A generic declaration appears once regardless of how many instances codegen emits. The decoder accepts direct and method calls with known generic arguments, `Entry::Start` and up to 16 nested body levels including the outermost body. It reads type, named, array, const, impl, part and apply terms. Unsupported tags, malformed lengths and trailing bytes fail the lookup.
 
 The scalar fragment includes strict and wrapping arithmetic, `repeat`, `size_of`, `align_of`, address operations and the three page operations. For `store`, `address_of` and `load`, the decoder applies each `Field`, `Element`, `Further` or `Unaligned` projection in order. Decoding a place still requires the MIR machine to resolve its type and validate the access.
 
@@ -471,7 +471,7 @@ Replay covers a concrete run of each closed command. The general theorem is cond
 ./wasm.sh recheck-mir tests/wasm/replay_empty_vec.rt build/empty.wasm --stack-size 512 --expect 42 --fuel 237
 ```
 
-The [empty vector](../../../../tests/wasm/replay_empty_vec.rt) calls `Vec::<u8>::new()`, checks `is_empty()` and drops the vector. The drop path brings in 145 packed functions, 24 named types, two impls and 11 statics, including an 82,432-byte array. The command returns 42 in 237 Wasm steps. The empty vector never needs a heap allocation. The checker decodes thread-local pointer expressions in inactive functions. Executing a thread-local lookup still requires a separate rule.
+The [empty vector](../../../../tests/wasm/replay_empty_vec.rt) calls `Vec::<u8>::new()`, checks `is_empty()` and drops the vector. The drop path brings in 145 packed functions, 24 named types, two impls, one thread local and 11 statics, including an 82,432-byte array. The command returns 42 in 237 Wasm steps. The empty vector never needs a heap allocation. Its allocator thread local stays on an inactive path.
 
 For ordinary returning commands the checker computes a finite part of the MIR tree. This avoids applying tree laws repeatedly to the full program inside a single tactic.
 
@@ -504,6 +504,20 @@ The [projection](../../../cli/wasm/src/projection.rt) follows named terms in fun
 | [Mapped record](../../../../tests/wasm/replay_mapped_record.rt) | Nested field accesses between a page mapping and its release also satisfy the Wasm growth budget | 1,312 |
 
 Reversing the field order in the packed declaration alone breaks the stack replay. For static data it already breaks the initial byte comparison. Removing the inner definition prevents the layout query from completing even though the Wasm file contains the same constants.
+
+### Looking up thread-local storage
+
+```sh
+./wasm.sh verify-mir tests/wasm/replay_tls_pair.rt build/tls.wasm --stack-size 512 --expect 42 --fuel 72
+./wasm.sh recheck-mir tests/wasm/replay_tls_pair.rt build/tls.wasm --stack-size 512 --expect 42 --fuel 72
+```
+
+[Loaded.antt](reference/src/Loaded.antt) checks the projected declarations against the compiler's `thread_local_of`. The report counts them in `projected_thread_locals`. The MIR loader leaves them out of the initial static image. At a `find_thread_local` request, MIR computes the size and alignment from the declared type. [ReplayMir.antt](src/ReplayMir.antt) performs the lookup for thread zero, even when the address is folded into a Wasm memory offset.
+
+On first use [the memory model](../../../../logic/semantics/memory/src/ThreadLocals.antt) checks the proposed address and allocates a zeroed block. Later lookups return the same block with its original provenance. [The disjointness proof](../../../../logic/semantics/memory/src/Proofs/Memory.antt) covers both cases for any thread ID. Replay checks these blocks with the live dynamic memory. This covers one scheduled thread. It does not cover destruction or switching between threads.
+
+- [A byte](../../../../tests/wasm/replay_tls.rt) reads zero through a folded offset and exits 42 after 30 Wasm steps.
+- [Two cells](../../../../tests/wasm/replay_tls_pair.rt) read and update the first cell across calls, write zero to the second, and read the first again. The program exits 42 after 72 steps. Moving the zero store one byte past the second cell leaves the bytes and exit unchanged but fails replay. Missing, overlapping and below-stack placements also fail.
 
 ### Loading statics and active data segments
 
@@ -913,6 +927,7 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] [Compose a stack refusal with returning calls](#composing-replay-with-call-proofs) and derive the overflow behavior of the complete command.
 - [x] Reuse the recursive hypothesis for [multiple children of the same rank](#proving-bounds-for-recursive-calls), including a compiled two-child helper and its stack refusal.
 - [ ] Generalize recursive call proofs to stateful recursion and children with different ranks.
+- [x] [Check thread-local lookups](#looking-up-thread-local-storage) on one thread, including first use and reuse across calls.
 - [x] [Load static declarations and active data segments](#loading-statics-and-active-data-segments) for ordinary compiled commands and match the initialized memory before replay.
 - [x] [Resolve references between statics](#following-pointers-between-statics), including nested initializers, repeated pointers and cycles.
 - [x] Check [static addresses from codegen](#following-pointers-between-statics) independently of projection order.
