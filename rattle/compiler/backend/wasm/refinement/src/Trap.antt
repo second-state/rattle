@@ -17,6 +17,7 @@ from RattleWasm.Machine use
     Frame, Image, Stack, State as Wasm, Store, active, run, run_after, step, stopped, sub32, trapped
 from RattleWasm.Module use Code, const, end_block, global_get, if_then, lt_u, sub, unreachable
 from RattleWasm.Packed use Table
+from RattleWasm.Placement use Bases
 from RattleWasm.Replay use Continuation, image_at, prefix, replay, sync
 from RattleWasm.ReplayMir use Separated
 from RattleWasm.Serial use move as scheduled
@@ -103,7 +104,7 @@ stop p code (running [ at_node (op (inl (reserve for_frame)) k) ks ] w) (active 
 stop _ _ _ _ bad _ = absurd (false≢true bad)
 
 pub trace :
-    (p : Program) (entries : Table) (code : Image) (ticks : ℕ) (bases : List ℕ) (m : State)
+    (p : Program) (entries : Table) (code : Image) (ticks : ℕ) (bases : Bases) (m : State)
     (s : Wasm)
     → Separated m
     → refused (replay p entries code ticks false bases m s) (run code ticks s) ≡ true
@@ -198,7 +199,7 @@ pub record Overflow (src : Source) (main stack : ℕ) (code : Image) (start tick
   pub no_exit : (fuel n : ℕ) → Exits (run code fuel (initial code start stack)) n → ⊥
   pub explains : Allows src (λ _ _. false) (terminal_status overflowed [])
 
-pub prove : (entries : Table) (main stack : ℕ) (code : Image) (start ticks : ℕ) (bases : List ℕ)
+pub prove : (entries : Table) (main stack : ℕ) (code : Image) (start ticks : ℕ) (bases : Bases)
     → let src = source entries main stack in
       let entry = initial code start stack in
       let result = replay src.program entries code ticks false bases (Entry.initial main) entry in

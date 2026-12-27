@@ -62,11 +62,26 @@ pub data Instruction : Type 0 where
   -- The compiler keeps pointer values in i64 until the final Wasm32
   -- conversion. Wide integers also cross calls and support comparisons.
   const64 : ℕ → Instruction
-  add64 shl64 or64 eq64 ne64 extend_i32_u wrap_i64 : Instruction
+  add64 shl64 shr_u64 or64 eq64 ne64 extend_i32_u wrap_i64 : Instruction
   load8 store8 : (offset : ℕ) → Instruction
   load16_with store16_with : WordAlignment → (offset : ℕ) → Instruction
   load32_with store32_with : WordAlignment → (offset : ℕ) → Instruction
   load64_with store64_with : WordAlignment → (offset : ℕ) → Instruction
+  -- Partial i64 accesses used to pack and unpack aggregate tails.
+  load64_8 store64_8 : (offset : ℕ) → Instruction
+  load64_16 store64_16 load64_32 store64_32 : WordAlignment → (offset : ℕ) → Instruction
+
+-- The validated machine stores raw bits. Zero extension and low-byte
+-- stores have the same effect at both operand widths. Keep the original
+-- opcode for encoding and share this form for execution and replay.
+abbrev pub memory_op : Instruction → Instruction
+memory_op (load64_8 n) = load8 n
+memory_op (load64_16 hint n) = load16_with hint n
+memory_op (load64_32 hint n) = load32_with hint n
+memory_op (store64_8 n) = store8 n
+memory_op (store64_16 hint n) = store16_with hint n
+memory_op (store64_32 hint n) = store32_with hint n
+memory_op op = op
 
 abbrev pub load32 : ℕ → Instruction
 load32 = load32_with align4
@@ -91,8 +106,10 @@ Code = List Instruction
 
 pub data Function : Type 0 where
   defined : (params zeros : ℕ) (result : Bool) → Code → Function
-  defined_typed : (params : List LocalType) (locals : List (ℕ × LocalType))
-      (result : Option LocalType) → Code → Function
+  defined_typed :
+      (params : List LocalType) (locals : List (ℕ × LocalType)) (result : Option LocalType)
+      → Code
+      → Function
   exit_host : Function
 
 -- Keep the compact i32 form used by scalar proofs. All functions have
@@ -102,8 +119,7 @@ Signature = List LocalType × Option LocalType
 
 abbrev pub signature : Function → Option Signature
 signature exit_host = none
-signature (defined n _ result _) =
-    some (repeat n i32_local, cond result (some i32_local) none)
+signature (defined n _ result _) = some (repeat n i32_local, cond result (some i32_local) none)
 signature (defined_typed params _ result _) = some (params, result)
 
 abbrev pub defined_locals : ℕ → List (ℕ × LocalType) → Bool → Code → Function
@@ -131,12 +147,13 @@ opcode (local_set n) = 33 ∷ leb 4 128 n
 opcode (local_tee n) = 34 ∷ leb 4 128 n
 opcode (global_get n) = 35 ∷ leb 4 128 n
 opcode (global_set n) = 36 ∷ leb 4 128 n
-opcode (const64 n) = 66 ∷ cond (ltb n 9223372036854775808)
-  (leb 9 64 n) (negative 9 (18446744073709551615 - n))
+opcode (const64 n) =
+    66 ∷ cond (ltb n 9223372036854775808) (leb 9 64 n) (negative 9 (18446744073709551615 - n))
 opcode eq64 = [ 81 ]
 opcode ne64 = [ 82 ]
 opcode add64 = [ 124 ]
 opcode shl64 = [ 134 ]
+opcode shr_u64 = [ 136 ]
 opcode or64 = [ 132 ]
 opcode extend_i32_u = [ 173 ]
 opcode wrap_i64 = [ 167 ]
@@ -148,6 +165,12 @@ opcode (store32_with hint n) = 54 ∷ exponent hint ∷ leb 4 128 n
 opcode (store8 n) = 58 ∷ 0 ∷ leb 4 128 n
 opcode (load64_with hint n) = 41 ∷ exponent hint ∷ leb 4 128 n
 opcode (store64_with hint n) = 55 ∷ exponent hint ∷ leb 4 128 n
+opcode (load64_8 n) = 49 ∷ 0 ∷ leb 4 128 n
+opcode (load64_16 hint n) = 51 ∷ exponent hint ∷ leb 4 128 n
+opcode (load64_32 hint n) = 53 ∷ exponent hint ∷ leb 4 128 n
+opcode (store64_8 n) = 60 ∷ 0 ∷ leb 4 128 n
+opcode (store64_16 hint n) = 61 ∷ exponent hint ∷ leb 4 128 n
+opcode (store64_32 hint n) = 62 ∷ exponent hint ∷ leb 4 128 n
 opcode (const n) = 65 ∷ cond (ltb n 2147483648) (leb 4 64 n) (negative 4 (4294967295 - n))
 opcode eqz = [ 69 ]
 opcode eq = [ 70 ]
@@ -171,7 +194,8 @@ abbrev pub bodies : Image → List Bytes
 bodies [] = []
 bodies (exit_host ∷ rest) = bodies rest
 bodies (defined _ n _ body ∷ rest) = sized (locals n ++ encode body) ∷ bodies rest
-bodies (defined_typed _ groups _ body ∷ rest) = sized (typed_locals groups ++ encode body) ∷ bodies rest
+bodies (defined_typed _ groups _ body ∷ rest) =
+    sized (typed_locals groups ++ encode body) ∷ bodies rest
 
 abbrev concatenate : List Bytes → Bytes
 concatenate [] = []

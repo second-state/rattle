@@ -15,6 +15,7 @@ use RattleWasm.Entry
 from RattleWasm.Invariant use MemoryRelation
 from RattleWasm.Machine use Frame, Image, State as Wasm, Store, active, run, step
 from RattleWasm.Packed use Table
+from RattleWasm.Placement use Bases
 from RattleWasm.Replay use Continuation, first, prefix, replay
 from RattleWasm.ReplayMir use Separated
 from RattleWasm.Serial use Turn
@@ -58,12 +59,12 @@ mod _ {p : Program} {code : Image} (head : State) (target : Wasm) where
   productive _ _ _ (segment memory tick d tail) = progress memory tick d tail
 
 -- Neither a failed prefix nor a failed second replay witnesses a cycle.
-abbrev pub Repeats : Program → Table → Image → ℕ → List ℕ → Option State → Wasm → Type 0
+abbrev pub Repeats : Program → Table → Image → ℕ → Bases → Option State → Wasm → Type 0
 Repeats _ _ _ _ _ none _ = ⊥
 Repeats p entries code n bases (some m) s = replay p entries code (suc n) false bases m s ≡ some m
 
 mod _ (entries : Table) (main stack : ℕ) (code : Image) (start ticks n : ℕ)
-    (bases more : List ℕ) where
+    (bases more : Bases) where
   abbrev src : Source
   src = source entries main stack
 

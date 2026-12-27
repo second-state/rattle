@@ -23,7 +23,7 @@ from RattleWasm.CallSite use context
 from RattleWasm.Checks use dynamic_function, dynamic_payload
 from RattleWasm.Command use initial, source
 use RattleWasm.Entry
-from RattleWasm.Placement use infer
+from RattleWasm.Placement use infer, supplied
 from RattleWasm.PointerOffset use pointer_offset
 from RattleWasm.Replay use replay
 from RattleWasm.Simulation use last
@@ -113,7 +113,7 @@ array_replay :
     replay
       (source entries 0 64).program
       entries dynamic_image 101 false
-      [ 1072 ]
+      (supplied [ 1072 ])
       (Entry.initial 0)
       (initial dynamic_image 3 64)
     ≡ some (last 42)
@@ -121,10 +121,10 @@ array_replay = simp (pure-bind, root-bind, root-node)
 
 inferred :
     let entries = [ (0, dynamic_payload) ] in
-    infer
+    replay
       (source entries 0 64).program
-      entries dynamic_image 101
+      entries dynamic_image 101 false infer
       (Entry.initial 0)
       (initial dynamic_image 3 64)
-    ≡ [ 1072 ]
+    ≡ some (last 42)
 inferred = simp (pure-bind, root-bind, root-node)

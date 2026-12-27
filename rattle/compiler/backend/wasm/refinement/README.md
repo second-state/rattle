@@ -212,14 +212,15 @@ python3 -B tests/wasm/replay.py tests/wasm/replay_tree.rt --expect 42
 python3 -B tests/wasm/replay.py tests/wasm/replay_tree.rt --stack-size 48 --overflow
 python3 -B tests/wasm/replay.py tests/wasm/replay_loop.rt --cycle 26 2
 python3 -B tests/wasm/replay.py tests/wasm/replay_scaled.rt --expect 42
+python3 -B tests/wasm/replay.py tests/wasm/replay_copy.rt --expect 42
 ```
 
 [The driver](../../../../tests/wasm/replay.py) accepts a single `.rt` file with a closed `u8` entry. Choose an expected exit byte, a guest stack overflow or a [repeating execution](#proving-silent-divergence). The defaults are 64 bytes of stack and `--fuel 512`. The driver stages a fresh projection, checks it with AnTT, compares the complete Wasm file with an ordinary build, then runs the module in all three WasmEdge modes. It keeps generated files in a temporary directory. The scope of `./wasm.sh verify-mir` is unchanged.
 
 - [Machine.antt](src/Machine.antt) computes the number of steps to the first inactive state within the budget. `within` proves that this count is bounded and `same_end` proves that the machine reaches the same state at the full budget. Both finite claims require a terminal outcome. For [the recursive sample](../../../../tests/wasm/replay_tree.rt), `--fuel 146` falls one step short and the proof fails.
-- [Placement.antt](src/Placement.antt) proposes stack addresses by looking ahead up to 16 instructions for the prologue's stack-pointer update. It rounds each address up to the requested alignment and skips overlapping live slots in allocation order. This heuristic targets ascending frame layouts and can miss valid placements. Replay independently checks its proposals. For finite claims the driver supplies no branch choices, loaded values, callees, synchronization points or allocation addresses.
+- [Placement.antt](src/Placement.antt) proposes an address at each stack allocation during replay. It looks ahead up to 16 instructions for the prologue's stack-pointer update, rounds the address up to the requested alignment and skips overlapping live slots in allocation order. This heuristic targets ascending frame layouts and can miss valid placements. Replay checks inferred and explicitly supplied addresses against the same MIR operations and Wasm accesses. Explicit lists must be consumed exactly.
 - [ReplayMir.antt](src/ReplayMir.antt) uses the real MIR entry, continuations, silent loop choices and world operations. Every successful step is a scheduled move of the awake thread. The world checks memory access history and the proof preserves disjointness of live blocks.
-- [ReplayEvent.antt](src/ReplayEvent.antt) checks call depth, projected target, parameter types, arguments in operand-stack order, result type and return values. For each load or store it checks the direction, width and effective address including the instruction offset. A delay before the next MIR move cannot cross a call, return or memory instruction. The initial move admits no delay.
+- [ReplayEvent.antt](src/ReplayEvent.antt) checks call depth, projected target, parameter types, arguments in operand-stack order, result type and return values. For each load or store it checks the direction, width and effective address including the instruction offset. A delay before the next MIR move can include the remaining parts of the current memory access. It cannot skip an unrelated access, call or return. The initial move admits no delay.
 - At each synchronization point the proof checks the page bound, every live block's bounds and absence of holes, and all initialized bytes. `prefix` extends a proof of the remaining execution through an accepted prefix, absorbing a finite delay into the preceding segment. `prepend` specializes this rule to successful simulation paths. `prove` gives bounded progress and a fair MIR explanation for every successful exit at any fuel.
 - The certificate checks every packed function against the compiler's MIR semantics and re-encodes the complete module, including inactive functions. The test checks the step immediately before termination and compares the result with WasmEdge interpreter, JIT and AOT.
 
@@ -235,6 +236,14 @@ python3 -B tests/wasm/replay.py tests/wasm/replay_scaled.rt --expect 42
 Each branching module includes both arms. One uses a loaded word as the argument of a recursive call. The other calls a separate function. Both paths reload a live caller byte after the call. A further test allocates a byte and a word in every recursive frame and reads the saved byte after each child returns. The tests cross builds with different computed indices or recursive arguments, shift an all-zero array, overlap allocations and edit an unused function. All of these changes preserve the sample exit and must fail the corresponding proof.
 
 Replay covers a concrete run of each closed command. The general theorem is conditional on successful replay and a matching machine outcome. It assumes the ordinary `proc_exit` layout and projected function order. Missing or extra placements, unsupported operations and exhausted fuel before termination cannot establish the certificate. Universal bounds for arbitrary recursion, arbitrary raw pointers and effects remain open.
+
+### Copying an aggregate across live blocks
+
+The compiler's [memory lowering](../src/memory.rt) moves the bytes of a small aggregate in increasing address order. Each part uses the largest width that fits, chosen from 8, 4, 2 and 1 bytes. Partial i64 loads zero-extend the value. Partial stores write only the low bytes after the compiler shifts the desired part into position.
+
+Replay schedules one complete MIR request at the first matching instruction. It records the next address, direction and remaining byte count until the last part. The prefix cannot end with a partial transfer. This preserves one access in the MIR history while permitting intermediate Wasm states with a partially updated memory. The next synchronization checks all live bytes.
+
+[The copy example](../../../../tests/wasm/replay_copy.rt) modifies the last byte of a 15-byte array, copies it into an adjacent block at an odd address, overwrites the first byte and reads the last. Both the load and store require all four widths. A separate 16-byte zero initializer tests three edits to the second store. Repeating offset 0, writing only four bytes or dropping both operands all leave memory and exit 42 unchanged. WasmEdge confirms the exit in all three modes. Replay rejects each edit.
 
 ### Passing wide values across calls
 

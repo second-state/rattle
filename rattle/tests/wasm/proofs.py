@@ -126,10 +126,10 @@ def main():
                   "(a * b) % 18446744073709551616", "dynamic_execution")
     reject_change("machine", "Module", "negative 9 (18446744073709551615 - n)",
                   "negative 8 (18446744073709551615 - n)", "wide_signed_encoding")
-    reject_change("machine", "ReplayEvent", "store64_with _ n ∷ _ ↦ eqb width 8",
-                  "store64_with _ n ∷ _ ↦ eqb width 4", "array_replay", diagnostic="NoProofFound")
-    reject_change("machine", "ReplayEvent", "read_at f p.address size",
-                  "write_at f p.address size", "array_replay", diagnostic="NoProofFound")
+    reject_change("machine", "ReplayEvent", "store64_with _ n) = writing 8",
+                  "store64_with _ n) = writing 4", "array_replay", diagnostic="NoProofFound")
+    reject_change("machine", "ReplayEvent", "load8 n) = reading 1 n",
+                  "load8 n) = writing 1 n", "array_replay", diagnostic="NoProofFound")
     reject_change("machine", "Placement", "floor code 16 (active st f back)",
                   "floor code 0 (active st f back)", "inferred", diagnostic="NoProofFound")
     reject_change("machine", "Trap", "run code 7 (active st f back)",

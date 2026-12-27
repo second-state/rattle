@@ -158,7 +158,7 @@ SIMPLE = {
     "i32.add": "add", "i32.sub": "sub", "i32.mul": "mul", "i32.and": "and32", "i32.lt_u": "lt_u",
     "i64.eq": "eq64", "i64.ne": "ne64",
     "i32.eq": "eq", "i32.eqz": "eqz", "i32.ne": "ne", "i64.add": "add64", "i64.or": "or64",
-    "i64.shl": "shl64", "i64.extend_i32_u": "extend_i32_u", "i32.wrap_i64": "wrap_i64",
+    "i64.shl": "shl64", "i64.shr_u": "shr_u64", "i64.extend_i32_u": "extend_i32_u", "i32.wrap_i64": "wrap_i64",
 }
 INDEXED = {
     "call": "call", "br": "br", "br_if": "br_if", "local.get": "local_get",
@@ -169,6 +169,9 @@ MEMORY = {
     "i32.load8_u": ("load8", 1), "i32.store8": ("store8", 1),
     "i32.load16_u": ("load16_with", 2), "i32.store16": ("store16_with", 2),
     "i32.load": ("load32_with", 4), "i32.store": ("store32_with", 4),
+    "i64.load8_u": ("load64_8", 1), "i64.store8": ("store64_8", 1),
+    "i64.load16_u": ("load64_16", 2), "i64.store16": ("store64_16", 2),
+    "i64.load32_u": ("load64_32", 4), "i64.store32": ("store64_32", 4),
     "i64.load": ("load64_with", 8), "i64.store": ("store64_with", 8),
 }
 
@@ -474,8 +477,9 @@ from RattleWasm.Module use
     const64, defined, defined_typed, eq64, ne64, discard, end_block, eq, eqz, exit_host, extend_i32_u,
     global_get, global_set, i32_local, i64_local, if_then, load8, load32_with, load64_with,
     local_get, local_set, local_tee, loop, lt_u, mul, ne, nop, load16_with, store16_with, or64, otherwise, return, shl64,
+    shr_u64, load64_8, load64_16, load64_32, store64_8, store64_16, store64_32,
     store8, store32_with, store64_with, sub, unreachable, wrap_i64
-from RattleWasm.Placement use infer
+from RattleWasm.Placement use Bases, infer, supplied
 from RattleWasm.Replay use prove, replay
 from RattleWasm.Simulation use last
 from RattleWasm.Status use expected
@@ -495,10 +499,7 @@ def replay_input(module, table, stack, budget, *, overflow=False, override=None,
     span = "duration - 7" if overflow else "duration"
     if at is not None:
         span = str(at)
-    placements = f"""infer (source entries {main} {stack}).program entries program ticks
-    (Entry.initial {main}) (initial program {entry} {stack})"""
-    if override is not None:
-        placements = reference.literal(override)
+    placements = "infer" if override is None else f"supplied {reference.literal(override)}"
     return entry, main, REPLAY_IMPORTS + reference.alignment(table) + f"""
 abbrev program : Image
 program = [ {', '.join(functions)} ]
@@ -528,7 +529,7 @@ stable = same_end program {budget} (initial program {entry} {stack})
 abbrev ticks : ℕ
 ticks = {span}
 
-abbrev bases : List ℕ
+abbrev bases : Bases
 bases = {placements}
 """
 
@@ -609,7 +610,7 @@ checked :
     let entry = initial program {entry} {stack} in
     let p = (source entries {main} {stack}).program in
     let result = replay p entries program ticks false bases (Entry.initial {main}) entry in
-    Cycle.Repeats p entries program {period - 1} [] result (run program ticks entry)
+    Cycle.Repeats p entries program {period - 1} infer result (run program ticks entry)
 unfolding RattleTrees.Tree.iterate
 checked = simp (pure-bind, root-bind, root-node, root-generate, Cycle.shadow, Cycle.shadow_across)
 
@@ -620,7 +621,7 @@ observed = refl
 
 certificate : DivergenceCertificate bytes entries {main} {stack} program {entry} labels
 certificate = certify_divergence aligned encoded
-    (Cycle.prove entries {main} {stack} program {entry} ticks {period - 1} bases [] checked observed)
+    (Cycle.prove entries {main} {stack} program {entry} ticks {period - 1} bases infer checked observed)
 
 sample : Verified bytes entries {main} {stack} program {entry} labels
     × ((fuel : ℕ) → Active (run program fuel (initial program {entry} {stack})))
@@ -807,6 +808,35 @@ fn main() -> u8 {
                 raise ValueError(f"{label} width change affected function IDs")
             verify_replay(theory, other, table, 64, 42)
             reject_replay(theory, replay_claim(other, original, 64, 42), f"mismatched {label} width")
+
+
+def check_aggregates(theory):
+    with tempfile.TemporaryDirectory() as work:
+        folder = Path(work)
+        # A nonzero copy between live blocks uses 8, 4, 2 and 1 bytes,
+        # including a destination whose address is odd.
+        copied = Path(__file__).with_name("replay_copy.rt").read_text()
+        module, table = build(folder, copied, 64, name="copied", functions=1)
+        verify_replay(theory, module, table, 64, 42)
+
+        scaled = Path(__file__).with_name("replay_scaled.rt").read_text()
+        text = scaled.replace("[0u32; 2]", "[0u32; 4]").replace("pick(0, 42)", "pick(2, 42)")
+        module, table = build(folder, text, 64, name="split", functions=2)
+        verify_replay(theory, module, table, 64, 42)
+        # The second store writes zeros over zero-initialized memory.
+        # All three edits preserve both the exit byte and the memory image.
+        original = module.read_bytes()
+        second = bytes.fromhex("37 02 08")  # i64.store offset=8 align=4
+        if original.count(second) != 1:
+            raise ValueError("ambiguous second aggregate store")
+        for label, replacement in [("misdirected", "37 02 00"),  # offset=0
+                                   ("short", "3e 02 08"),  # i64.store32
+                                   ("missing", "1a 1a 01")]:  # drop, drop, nop
+            edited = folder / f"{label}.wasm"
+            edited.write_bytes(original.replace(second, bytes.fromhex(replacement)))
+            check_modes(edited, 42, trap=False)
+            reject_replay(theory, replay_claim(edited, table, 64, 42),
+                          f"a {label} second aggregate store")
 
 
 def check_cycles(theory):
@@ -1537,6 +1567,7 @@ def check_frame_chains(theory):
 
 
 def main(theory):
+    check_aggregates(theory)
     check_widths(theory)
     check_replays(theory)
     check_overflows(theory)

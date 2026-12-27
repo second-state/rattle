@@ -2,14 +2,16 @@
 
 -- Small steps of an instantiated i32/i64 module. Arguments are in source
 -- order in locals. Operand and control stacks have the top at the head.
-from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌≤◌
 from RattleLanguage.Options use is_some
-from RattleWasm.Memory use Memory, byte, half, fits, put, put_half, put_word, put_word64, word, word64
+from RattleWasm.Memory use
+    Memory, byte, fits, half, put, put_half, put_word, put_word64, word, word64
 from RattleWasm.Module use
-    Instruction, add, add64, and32, block, br, br_if, call, const, const64, discard, end_block, eq, eqz, global_get,
-    global_set, if_then, load32_with, load8, local_get, local_set, local_tee, loop, lt_u, mul, ne,
-    nop, or64, otherwise, return, shl64, store32_with, store64_with, store8, sub, unreachable,
-    extend_i32_u, wrap_i64, load64_with, load16_with, store16_with, defined_typed, local_count, eq64, ne64
+    Instruction, add, add64, and32, block, br, br_if, call, const, const64, defined_typed, discard,
+    end_block, eq, eq64, eqz, extend_i32_u, global_get, global_set, if_then, load16_with,
+    load32_with, load64_with, load8, local_count, local_get, local_set, local_tee, loop, lt_u,
+    memory_op, mul, ne, ne64, nop, or64, otherwise, return, shl64, shr_u64, store16_with,
+    store32_with, store64_with, store8, sub, unreachable, wrap_i64
 pub from RattleWasm.Module use Code, Function, Image, defined, exit_host
 from native.Bool use eqb, leb, ltb
 from native.List use drop, get_elem?, length, set, take
@@ -129,8 +131,8 @@ invoke store f callers (some (defined_typed types groups result code)) =
     let params = length types in
     let locals = reverse (take params f.stack) ++ zeroes (local_count groups) in
     let outer = record f { stack = drop params f.stack } in
-    cond (leb params (length f.stack)) (active store (frame code locals (is_some result)) (outer ∷ callers))
-      invalid
+    cond (leb params (length f.stack))
+      (active store (frame code locals (is_some result)) (outer ∷ callers)) invalid
 invoke store f _ (some exit_host) = elim f.stack [ [] ↦ invalid | x ∷ _ ↦ stopped store (exited x) ]
 invoke _ _ _ none = invalid
 
@@ -174,8 +176,8 @@ mod _ (image : Image) (store : Store) (f : Frame) (callers : List Frame) where
   dispatch mul (b ∷ a ∷ xs) = push (((a * b) % 4294967296) ∷ xs)
   dispatch and32 (b ∷ a ∷ xs) = push (bit_and a b ∷ xs)
   dispatch add64 (b ∷ a ∷ xs) = push (((a + b) % 18446744073709551616) ∷ xs)
-  dispatch shl64 (b ∷ a ∷ xs) =
-      push (((a * (2 ^ (b % 64))) % 18446744073709551616) ∷ xs)
+  dispatch shl64 (b ∷ a ∷ xs) = push (((a * (2 ^ (b % 64))) % 18446744073709551616) ∷ xs)
+  dispatch shr_u64 (b ∷ a ∷ xs) = push ((a / (2 ^ (b % 64))) ∷ xs)
   dispatch or64 (b ∷ a ∷ xs) = push (bit_or a b ∷ xs)
   dispatch extend_i32_u (a ∷ xs) = push ((a % 4294967296) ∷ xs)
   dispatch wrap_i64 (a ∷ xs) = push ((a % 4294967296) ∷ xs)
@@ -214,7 +216,7 @@ mod _ (image : Image) (store : Store) (f : Frame) (callers : List Frame) where
 abbrev next : Image → Store → Frame → List Frame → Code → State
 next _ store f callers [] = elim f.labels [ [] ↦ finish store callers f | _ ∷ _ ↦ invalid ]
 next image store f callers (op ∷ rest) =
-    dispatch image store (record f { code = rest }) callers op f.stack
+    dispatch image store (record f { code = rest }) callers (memory_op op) f.stack
 
 -- A command starts by invoking the exported [] → [] function.
 abbrev pub launch : Image → Store → ℕ → State
@@ -248,12 +250,10 @@ run_after image (suc n) more s =
 -- full budget and still needs an independent terminal observation.
 abbrev pub elapsed : Image → ℕ → State → ℕ
 elapsed _ zero _ = 0
-elapsed code (suc n) (active st f back) =
-    suc (elapsed code n (step code (active st f back)))
+elapsed code (suc n) (active st f back) = suc (elapsed code n (step code (active st f back)))
 elapsed _ (suc _) _ = 0
 
-pub within : (code : Image) (fuel : ℕ) (s : State)
-    → elapsed code fuel s ≤ fuel
+pub within : (code : Image) (fuel : ℕ) (s : State) → elapsed code fuel s ≤ fuel
 within _ zero _ = omega
 within code (suc n) (active st f back) = omega (within code n (step code (active st f back)))
 within _ (suc _) _ = omega
@@ -262,8 +262,8 @@ pub steady : (image : Image) (n : ℕ) (s : State) → step image s ≡ s → ru
 steady _ zero _ _ = refl
 steady image (suc n) s same = rw same (steady image n s same)
 
-pub same_end : (code : Image) (fuel : ℕ) (s : State)
-    → run code (elapsed code fuel s) s ≡ run code fuel s
+pub same_end :
+    (code : Image) (fuel : ℕ) (s : State) → run code (elapsed code fuel s) s ≡ run code fuel s
 same_end _ zero _ = refl
 same_end code (suc n) (active st f back) = same_end code n (step code (active st f back))
 same_end code (suc n) (stopped st how) = sym (steady code n (stopped st how) refl)

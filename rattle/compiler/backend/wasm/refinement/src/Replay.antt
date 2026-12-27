@@ -8,7 +8,9 @@ from RattleLanguage.Options use all, bind, only_if
 from RattleLanguage.Proofs.Options use All, all_at, bind_found, only_if_found
 from RattleLanguage.Value use Byte, byte, uninit
 from RattleMachine.Machine use State, halted, running
+from RattleMachine.Thread use at_node
 from RattleMemory.Memory use Block
+from RattleTrees.Node use choose, fault, op, ret
 from RattleWasm.Command use ExecutionOf, initial, source, starts
 from RattleWasm.Divergence use Progress, progress
 use RattleWasm.Entry
@@ -18,7 +20,8 @@ from RattleWasm.LinearMemory use BlockImage, ByteImage
 from RattleWasm.Machine use Frame, Image, State as Wasm, Store, active, run, step
 from RattleWasm.Memory use Memory, fits
 from RattleWasm.Packed use Table
-from RattleWasm.ReplayEvent use Action, decide, move, reject, wait
+from RattleWasm.Placement use Bases, infer, propose, supplied
+from RattleWasm.ReplayEvent use Action, Transfer, decide, idle, move, reject, wait
 from RattleWasm.ReplayMir use Advances, Separated, advance, advances
 from RattleWasm.Serial use Turn, move as scheduled
 from RattleWasm.Simulation use Path, allowed, completed, last, segment, simulate_path
@@ -88,28 +91,52 @@ image_at (running ts w) (active st f back) apart ok =
 image_at _ (active _ _ _) _ bad = absurd (false≢true bad)
 image_at _ _ _ bad = absurd (false≢true bad)
 
-abbrev action : Table → Image → List ℕ → State → Wasm → Action
-action entries code bases (running [ t ] _) (active _ f back) = decide entries code t f back bases
-action _ _ _ (halted _ _) _ = wait
-action _ _ _ _ _ = reject
+abbrev action : Table → Image → Bases → State → Wasm → Transfer → Action
+action entries code bases (running [ t ] w) (active st f back) pending =
+    decide entries code t f back bases (propose code (active st f back) w.memory t) pending
+action _ _ _ (halted _ _) _ idle = wait idle
+action _ _ _ _ _ _ = reject
 
 abbrev Next : Type 0
-Next = List ℕ → State → Option State
+Next = Transfer → Bases → State → Option State
 
-abbrev follow : Program → Bool → List ℕ → State → Wasm → Next → Action → Option State
-follow _ true bases m _ next wait = next bases m
-follow p _ _ m (active st _ _) next (move base rest) =
-    bind (only_if (sync m st.memory) tt) λ _. bind (advance p base m) (next rest)
+abbrev follow : Program → Bool → Bases → State → Wasm → Next → Action → Option State
+follow _ true bases m _ next (wait pending) = next pending bases m
+follow p _ _ m (active st _ _) next (move base rest pending) =
+    bind (only_if (sync m st.memory) tt) λ _. bind (advance p base m) (next pending rest)
 follow _ _ _ _ _ _ _ = none
+
+-- Expose the next node once before passing the state to the event,
+-- allocation and memory checks. Otherwise each copy of an unresolved
+-- tree root needs the same sequence of rewrites.
+abbrev expose : State → (State → Option State) → Option State
+expose (running [ at_node (op o k) ks ] w) next = next (running [ at_node (op o k) ks ] w)
+expose (running [ at_node (ret v) ks ] w) next = next (running [ at_node (ret v) ks ] w)
+expose (running [ at_node (choose a k) ks ] w) next = next (running [ at_node (choose a k) ks ] w)
+expose (running [ at_node fault ks ] w) next = next (running [ at_node fault ks ] w)
+expose m next = next m
+
+exposed : (m : State) (next : State → Option State) → expose m next ≡ next m
+exposed (running [ at_node (op _ _) _ ] _) _ = refl
+exposed (running [ at_node (ret _) _ ] _) _ = refl
+exposed (running [ at_node (choose _ _) _ ] _) _ = refl
+exposed (running [ at_node fault _ ] _) _ = refl
+exposed _ _ = refl
 
 -- Only a previous segment can pay for a delay. At the initial state the
 -- first Wasm step must coincide with the first real MIR scheduling step.
-abbrev pub replay : Program → Table → Image → ℕ → Bool → List ℕ → State → Wasm → Option State
-replay _ _ _ zero _ [] m _ = some m
-replay _ _ _ zero _ (_ ∷ _) _ _ = none
-replay p entries code (suc n) delay bases m s =
-    let next : Next = λ bs a. replay p entries code n true bs a (step code s) in
-    follow p delay bases m s next (action entries code bases m s)
+abbrev replay_from :
+    Program → Table → Image → ℕ → Bool → Transfer → Bases → State → Wasm → Option State
+replay_from _ _ _ zero _ idle infer m _ = some m
+replay_from _ _ _ zero _ idle (supplied []) m _ = some m
+replay_from _ _ _ zero _ _ _ _ _ = none
+replay_from p entries code (suc n) delay pending bases m s = expose m λ current.
+    let plan = action entries code bases current s pending in
+    let next : Next = λ left bs a. replay_from p entries code n true left bs a (step code s) in
+    follow p delay bases current s next plan
+
+abbrev pub replay : Program → Table → Image → ℕ → Bool → Bases → State → Wasm → Option State
+replay p entries code n delay = replay_from p entries code n delay idle
 
 -- A continuation describes the remainder after a finite checked prefix.
 -- Closing it under a synchronized step works for both normal and refused
@@ -151,59 +178,75 @@ mod _ {p : Program} {code : Image} (c : Continuation p code) where
 
   -- One delayed Wasm instruction increases the delay by one. A scheduling
   -- step discharges the delay of the tail and restores the memory relation.
-  mod _ (bases : List ℕ) (m end : State) where
+  mod _ (bases : Bases) (m end : State) where
     extend : (s : Wasm) (delay : Bool) (next : Next) (a : Action)
         → Separated m
         → follow p delay bases m s next a ≡ some end
-        → ((bs : List ℕ) (x : State)
+        → ((left : Transfer) (bs : Bases) (x : State)
             → Separated x
-            → next bs x ≡ some end
+            → next left bs x ≡ some end
             → Pending true x (step code s))
         → Begun delay m s
-    extend s true next wait apart ok tail = let more = tail bases m apart ok in (suc more.0, more.1)
-    extend (active st f back) delay next (move base rest) apart ok tail =
+    extend s true next (wait pending) apart ok tail =
+        let more = tail pending bases m apart ok in (suc more.0, more.1)
+    extend (active st f back) delay next (move base rest pending) apart ok tail =
         let check = sync m st.memory in
-        let guard = bind_found (only_if check tt) (λ _. bind (advance p base m) (next rest)) ok in
+        let guard =
+          bind_found (only_if check tt) (λ _. bind (advance p base m) (next pending rest)) ok in
         let good = (only_if_found check tt guard.1).0 in
-        let result = bind_found (advance p base m) (next rest) guard.2 in
+        let result = bind_found (advance p base m) (next pending rest) guard.2 in
         let proof = subst (Advances p m) result.1 (advances p base m) in
-        let more = tail rest result.0 (proof.1 apart) result.2 in
+        let more = tail pending rest result.0 (proof.1 apart) result.2 in
         begin {after = result.0} delay (image_at m (active st f back) apart good) proof.0 more.0
           more.1
     extend _ _ _ _ _ bad _ = absurd (none-ne-some end bad)
 
   -- Prepend an arbitrary replayed prefix to a proof of the remaining run.
+  continue :
+      (entries : Table) (ticks : ℕ) (delay : Bool) (pending : Transfer) (bases : Bases) (m : State)
+      (s : Wasm) (end : State)
+      → Separated m
+      → replay_from p entries code ticks delay pending bases m s ≡ some end
+      → (Separated end → c.holds end (run code ticks s))
+      → Pending delay m s
+  continue _ zero delay idle infer m s end apart same tail =
+      here delay
+        (rw (some-injective m end same) (tail (subst Separated (some-injective m end same) apart)))
+  continue _ zero delay idle (supplied []) m s end apart same tail =
+      here delay
+        (rw (some-injective m end same) (tail (subst Separated (some-injective m end same) apart)))
+  continue _ zero _ _ _ _ _ end _ bad _ = absurd (none-ne-some end bad)
+  continue entries (suc n) delay pending bases m s end apart ok tail =
+      let later = step code s in
+      let plan = action entries code bases m s pending in
+      join delay (
+        extend bases m end s delay (λ left bs x. replay_from p entries code n true left bs x later)
+          plan apart (rw (exposed m _) at ok)
+          λ left bs x d accepted. continue entries n true left bs x later end d accepted tail)
+
   pub prefix :
-      (entries : Table) (ticks : ℕ) (delay : Bool) (bases : List ℕ) (m : State) (s : Wasm)
+      (entries : Table) (ticks : ℕ) (delay : Bool) (bases : Bases) (m : State) (s : Wasm)
       (end : State)
       → Separated m
       → replay p entries code ticks delay bases m s ≡ some end
       → (Separated end → c.holds end (run code ticks s))
       → Pending delay m s
-  prefix _ zero delay [] m s end apart same tail =
-      here delay
-        (rw (some-injective m end same) (tail (subst Separated (some-injective m end same) apart)))
-  prefix _ zero _ (_ ∷ _) _ _ end _ bad _ = absurd (none-ne-some end bad)
-  prefix entries (suc n) delay bases m s end apart ok tail =
-      let later = step code s in
-      join delay (
-        extend bases m end s delay (λ bs x. replay p entries code n true bs x later)
-          (action entries code bases m s) apart ok
-          λ bs x d accepted. prefix entries n true bs x later end d accepted tail)
+  prefix entries n delay = continue entries n delay idle
 
-  pub first : (entries : Table) (n : ℕ) (bases : List ℕ) (m : State) (s : Wasm) (end : State)
+  pub first : (entries : Table) (n : ℕ) (bases : Bases) (m : State) (s : Wasm) (end : State)
       → Separated m
       → replay p entries code (suc n) false bases m s ≡ some end
       → (Separated end → c.holds end (run code (suc n) s))
       → Progress p code c.holds m s
   first entries n bases m s end apart ok tail =
       let later = step code s in
-      extend bases m end s false (λ bs x. replay p entries code n true bs x later)
-        (action entries code bases m s) apart ok
-        λ bs x d accepted. prefix entries n true bs x later end d accepted tail
+      let plan = action entries code bases m s idle in
+      extend bases m end s false (λ left bs x. replay_from p entries code n true left bs x later)
+        plan apart (rw (exposed m _) at ok)
+        λ left bs x d accepted. continue entries n true left bs x later end d accepted tail
 
 pub prepend :
-    (p : Program) (entries : Table) (code : Image) (ticks : ℕ) (bases : List ℕ) (m : State)
+    (p : Program) (entries : Table) (code : Image) (ticks : ℕ) (bases : Bases) (m : State)
     (s : Wasm) (end : State)
     → Separated m
     → replay p entries code ticks false bases m s ≡ some end
@@ -218,7 +261,7 @@ gives : (top n : ℕ) → Gives (some (expected top n)) n
 gives _ zero = refl
 gives _ (suc _) = refl
 
-pub prove : (entries : Table) (main stack : ℕ) (code : Image) (start n ticks : ℕ) (bases : List ℕ)
+pub prove : (entries : Table) (main stack : ℕ) (code : Image) (start n ticks : ℕ) (bases : Bases)
     → n < 256
     → let src = source entries main stack in
       let entry = initial code start stack in
