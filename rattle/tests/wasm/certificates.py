@@ -125,6 +125,9 @@ def exercise_replay(folder):
          {"exit_status": 42, "stack": 512, "fuel": 2365}),
         ("tests/wasm/replay_partial.rt", ["--stack-size", "512"], "exited", ["--expect", "42", "--fuel", "1641"],
          {"exit_status": 42, "stack": 512, "fuel": 1641}),
+        ("tests/wasm/replay_capacity.rt", ["--stack-size", "512"], "exited",
+         ["--expect", "42", "--refused-map", "4294901761", "--refused-map", "4294967296", "--fuel", "116"],
+         {"exit_status": 42, "stack": 512, "fuel": 116, "refused_map_bytes": [4294901761, 4294967296]}),
         ("tests/wasm/replay_copy.rt", [], "exited", ["--expect", "42"],
          {"exit_status": 42, "stack": 8388608, "fuel": 512}),
     ]:
@@ -137,6 +140,12 @@ def exercise_replay(folder):
         original = evidence.read_bytes()
         report = json.loads(original)
         theorem = "Loaded.Verified" if "projected_statics" in fields else "Verified"
+        if "refused_map_bytes" in fields:
+            theorem = "Loaded.Refusals"
+            build("recheck-mir", source, module, *stack, "--expect", "42", "--refused-map", "4294901760",
+                  error="above the runtime limit")
+            build("recheck-mir", source, module, *stack, "--expect", "42", "--refused-map", "4294901761",
+                  error="TypeMismatch: in `measured`")
         if (report["scope"] != "execution-replay-v1" or report["outcome"] != outcome
                 or not report["mir_execution_checked"] or report["source_contracts_checked"]
                 or report["wasm_sha256"] != hashlib.sha256(body).hexdigest()

@@ -2,26 +2,31 @@
 
 -- Check static declarations with the same compiler formats as functions.
 -- Two rejected parsers cannot establish successful initialization.
-from Prim.Native.Nat use ℕ, ◌+◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
 from Rattle.encoding.specs.File use read_all
 from Rattle.mir.specs.Formats.PackedPackedDeclaration use format
 from Rattle.mir.specs.Items use static_of
 from Rattle.mir.types use item-Declaration as Declaration
+from RattleBehavior.Behavior use Source
 from RattleLanguage.Options use only_if, traverse
 from RattleLanguage.Syntax use Static
 from RattleMemory.Result use done
 from RattleWasm.Data use load, separate, valid
 from RattleWasm.File use with_data
+use RattleWasm.Machine
 from RattleWasm.Memory use empty
 from RattleWasm.Module use Bytes, Image, Segments
 from RattleWasm.Observation use Refines
 from RattleWasm.Packed use Table
+use RattleWasm.Refusal
 from RattleWasm.Replay use sync
+from RattleWasm.Simulation use Exits
 from RattleWasm.Statics use attach, blocks, decoded, entry, first, initial, src
 from RattleWasmReference use Aligned, same_source, source
 from native.Bool use eqb
+from native.List use get_elem?
 from std.Bool use true
-from std.List use List
+from std.List use List, []
 from std.Option use Option, none, some
 from std.Path use subst, ◌≡◌
 
@@ -36,7 +41,7 @@ declarations = traverse read
 
 mod _ (bytes : Bytes) (entries rows : Table) (main stack : ℕ) (items : List Static) (code : Image)
     (root pages : ℕ) (segments : Segments) (labels : List Bytes) where
-  pub record Verified : Type 0 where
+  pub record Checked (claim : Source → Type 0) : Type 0 where
     pub emitted : with_data code root stack pages segments labels ≡ some bytes
     pub aligned : Aligned entries
     pub packed : decoded rows ≡ some items
@@ -45,13 +50,10 @@ mod _ (bytes : Bytes) (entries rows : Table) (main stack : ℕ) (items : List St
     pub apart : separate (blocks entries main stack items) ≡ true
     pub fits : valid (1024 + stack) pages segments ≡ true
     pub agrees : sync (first entries main stack items) (load (empty pages) segments) ≡ true
-    pub behavior :
-        Refines
-          (attach items (source entries main stack))
-          code
-          (entry code root stack pages segments)
+    pub behavior : claim (attach items (source entries main stack))
 
-  pub verify :
+  abbrev Verification : (Source → Type 0) → Type 0
+  Verification claim =
       with_data code root stack pages segments labels ≡ some bytes
       → Aligned entries
       → decoded rows ≡ some items
@@ -60,9 +62,11 @@ mod _ (bytes : Bytes) (entries rows : Table) (main stack : ℕ) (items : List St
       → separate (blocks entries main stack items) ≡ true
       → valid (1024 + stack) pages segments ≡ true
       → sync (first entries main stack items) (load (empty pages) segments) ≡ true
-      → Refines (src entries main stack items) code (entry code root stack pages segments)
-      → Verified
-  verify emitted aligned packed declared initialized apart fits agrees behavior = record {
+      → claim (src entries main stack items)
+      → Checked claim
+
+  certify : (claim : Source → Type 0) → Verification claim
+  certify claim emitted aligned packed declared initialized apart fits agrees behavior = record {
     initialized = initialized;
     apart = apart;
     emitted = emitted;
@@ -72,6 +76,29 @@ mod _ (bytes : Bytes) (entries rows : Table) (main stack : ℕ) (items : List St
     fits = fits;
     agrees = agrees;
     behavior =
-        subst (λ base. Refines (attach items base) code (entry code root stack pages segments))
-          (same_source entries main stack aligned) behavior;
+        subst (λ base. claim (attach items base)) (same_source entries main stack aligned) behavior;
   }
+
+  abbrev launched : Machine.State
+  launched = entry code root stack pages segments
+
+  abbrev pub Verified : Type 0
+  Verified = Checked λ src. Refines src code launched
+
+  pub verify : Verification λ src. Refines src code launched
+  verify = certify _
+
+  abbrev capacity : ℕ → Source → Type 0
+  capacity index src = Refusal.Refines src code index launched
+
+  pub record Refusals (index ticks n : ℕ) (sizes : List ℕ) : Type 0 where
+    pub file : Checked (capacity index)
+    pub named : get_elem? labels index ≡ some Refusal.allocator
+    pub typed : Refusal.typed code index ≡ true
+    pub byte_code : n < 256
+    pub reaches : Exits (Machine.run code ticks launched) n
+    pub measured :
+        Refusal.meter code index launched (Refusal.settled []) ticks ≡ Refusal.settled sizes
+
+  pub verify_refusals : (index : ℕ) → Verification (capacity index)
+  verify_refusals index = certify (capacity index)

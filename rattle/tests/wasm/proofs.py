@@ -120,7 +120,7 @@ def main():
                                       "RattleWasm.Placement", "RattleWasm.Serial", "RattleWasm.Divergence",
                                       "RattleWasm.Recursion", "RattleWasm.Descend",
                                       "RattleWasm.Summary", "RattleWasm.SummaryCall", "RattleWasm.SummaryGuard",
-                                      "RattleWasm.Cycle", "RattleWasm.Observation"}
+                                      "RattleWasm.Cycle", "RattleWasm.Observation", "RattleWasm.Refusal"}
     report = check(THEORY / "src", required, ROOT / "build/wasm/proofs/refinement.json")
     print(f"AnTT accepted {report['sums']['admitted']} declarations without holes or axioms.")
     check_reference()
@@ -175,6 +175,10 @@ def main():
                   "overflowed", "unmarked_trap")
     reject_change("machine", "Observation", "clock (suc n) = why.clock n",
                   "clock (suc n) = 0", "explains")
+    reject_change("machine", "Refusal", "ltb 4294901760 size",
+                  "leb 4294901760 size", "within_capacity")
+    reject_change("machine", "Refusal", "memory_grow ∷ _ ↦ record m { clean = false }",
+                  "memory_grow ∷ _ ↦ m", "host_growth")
     reject_change("machine", "WideWord",
                   "wide_zero_effect = wide_word_effect (empty 1) 0 42",
                   "wide_zero_effect = wide_word_effect (empty 1) 0 43", "wide_zero_effect")

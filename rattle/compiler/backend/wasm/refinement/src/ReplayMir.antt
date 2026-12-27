@@ -23,7 +23,8 @@ from RattleMemory.Proofs.Memory use Disjoint, IfDone, if_done-bind, stays_disjoi
 from RattleMemory.Result use Result, assumed, done, ◌>>=◌
 from RattleTrees.Node use choose, fin, op, ret
 from RattleTrees.Tree use root
-from RattleWasm.Serial use Batch, Turn, append, one, turn
+from RattleWasm.Serial use
+    Admits, BatchFor, TraceMode, TurnFor, append, one, recorded, silent_only, turn
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr
@@ -37,13 +38,17 @@ abbrev pub Separated : State → Type 0
 Separated (running _ w) = Disjoint w.memory
 Separated (halted _ _) = Unit
 
-abbrev pub Advances : Program → State → Option State → Type 0
-Advances p m (some next) = Turn p m next × (Separated m → Separated next)
-Advances _ _ none = Unit
+abbrev pub Advances : TraceMode → Program → State → Option State → Type 0
+Advances mode p m (some next) = TurnFor mode p m next × (Separated m → Separated next)
+Advances _ _ _ none = Unit
+
+abbrev destination : ℕ → Option ℕ
+destination zero = none
+destination (suc n) = some (suc n)
 
 abbrev placement : (o : MemoryOp) → ℕ → MemoryChoice o
 placement (allocate_stack _ _) base = base
-placement (map_pages _) base = some base
+placement (map_pages _) base = destination base
 placement _ _ = tt
 
 abbrev resume : {A : Type 0} → (A → Computation) → List Caller → Result (A × World) → Option State
@@ -93,29 +98,28 @@ remap_preserves p w ptr size wanted (some address) prior =
           if_done-bind _ (assumed mapped.0) _ λ moved _.
             after_plain p mapped.1 (store moved wanted 1 loaded.0) tt _ fresh λ _ kept. kept
 
-mod _ (p : Program) (w : World) (request : Request) (c : RequestChoice request) where
+mod _ (mode : TraceMode) (p : Program) (w : World) (request : Request)
+    (c : RequestChoice request) where
   performed :
       passed_over w request c ≡ []
       → (Disjoint w.memory
           → IfDone (perform p.declarations.target 0 request c w) λ pair. Disjoint pair.1.memory)
-      → (k : RequestAnswer request → Computation) (ks : List Caller) → w.trace ≡ []
+      → (k : RequestAnswer request → Computation) (ks : List Caller) → Admits mode w
       → is_asleep w 0 ≡ false
-      → Advances p
+      → Advances mode p
           (running [ at_node (op (inl (on_world request)) k) ks ] w)
           (resume k ks (perform p.declarations.target 0 request c w))
-  performed fair keeps k ks empty awake = go (perform p.declarations.target 0 request c w) refl
+  performed fair keeps k ks allowed awake = go (perform p.declarations.target 0 request c w) refl
     where
       go : (r : Result (RequestAnswer request × World))
           → perform p.declarations.target 0 request c w ≡ r
-          → Advances p (running [ at_node (op (inl (on_world request)) k) ks ] w) (resume k ks r)
+          → Advances mode p
+              (running [ at_node (op (inl (on_world request)) k) ks ] w)
+              (resume k ks r)
       go (done (answer, after)) ok =
-          (turn empty awake (performs request k ks c answer after ok) fair,
+          (turn allowed awake (performs request k ks c answer after ok) fair,
             λ prior. subst (λ r. IfDone r λ pair. Disjoint pair.1.memory) ok (keeps prior))
       go _ _ = tt
-
-abbrev destination : ℕ → Option ℕ
-destination zero = none
-destination (suc n) = some (suc n)
 
 mod _ (p : Program) (base : ℕ) (w : World) where
   abbrev dispatch : Thread → Option State
@@ -132,58 +136,66 @@ mod _ (p : Program) (base : ℕ) (w : World) where
   dispatch (at_node (ret v) []) = some (halted (returned v) w.trace)
   dispatch _ = none
 
-  sound : (t : Thread)
-      → w.trace ≡ []
+  sound : (mode : TraceMode) (t : Thread)
+      → Admits mode w
       → is_asleep w 0 ≡ false
-      → Advances p (running [ t ] w) (dispatch t)
-  sound (at_node (op (inr fn) k) ks) empty awake =
-      (turn empty awake (moves (calls fn k ks)) refl, λ d. d)
-  sound (at_node (op (inl (reserve room)) k) ks) empty awake =
-      (turn empty awake (moves (reserves room k ks)) refl, λ d. d)
-  sound (at_node (op (inl (on_world (plain o))) k) ks) empty awake =
-      performed p w (plain o) (placement o base) refl (preserves p w o (placement o base)) k ks
-        empty awake
-  sound (at_node (op (inl (on_world (remap_pages ptr size wanted))) k) ks) empty awake =
-      performed p w (remap_pages ptr size wanted) (destination base) refl
-        (remap_preserves p w ptr size wanted (destination base)) k ks empty awake
-  sound (at_node (choose (fin zero) k) ks) empty awake =
-      (turn empty awake (moves (chooses (fin 0) k ks (0, silent))) refl, λ d. d)
-  sound (at_node (ret v) (k ∷ ks)) empty awake =
-      (turn empty awake (moves (returns v k ks)) refl, λ d. d)
-  sound (at_node (ret v) []) empty awake =
-      (turn empty awake (halts (at_node (ret v) []) (returned v) refl) refl, λ _. tt)
-  sound _ _ _ = tt
+      → Advances mode p (running [ t ] w) (dispatch t)
+  sound mode (at_node (op (inr fn) k) ks) allowed awake =
+      (turn allowed awake (moves (calls fn k ks)) refl, λ d. d)
+  sound mode (at_node (op (inl (reserve room)) k) ks) allowed awake =
+      (turn allowed awake (moves (reserves room k ks)) refl, λ d. d)
+  sound mode (at_node (op (inl (on_world (plain o))) k) ks) allowed awake =
+      performed mode p w (plain o) (placement o base) refl (preserves p w o (placement o base)) k ks
+        allowed awake
+  sound mode (at_node (op (inl (on_world (remap_pages ptr size wanted))) k) ks) allowed awake =
+      performed mode p w (remap_pages ptr size wanted) (destination base) refl
+        (remap_preserves p w ptr size wanted (destination base)) k ks allowed awake
+  sound mode (at_node (choose (fin zero) k) ks) allowed awake =
+      (turn allowed awake (moves (chooses (fin 0) k ks (0, silent))) refl, λ d. d)
+  sound mode (at_node (ret v) (k ∷ ks)) allowed awake =
+      (turn allowed awake (moves (returns v k ks)) refl, λ d. d)
+  sound mode (at_node (ret v) []) allowed awake =
+      (turn allowed awake (halts (at_node (ret v) []) (returned v) refl) refl, λ _. tt)
+  sound _ _ _ _ = tt
 
-abbrev blocked : World → Bool
-blocked w = elim w.trace [ [] ↦ is_asleep w 0 | _ ∷ _ ↦ true ]
+abbrev blocked : TraceMode → World → Bool
+blocked silent_only w = elim w.trace [ [] ↦ is_asleep w 0 | _ ∷ _ ↦ true ]
+blocked recorded w = is_asleep w 0
 
-abbrev pub advance : Program → ℕ → State → Option State
-advance p base (running [ t ] w) = cond (blocked w) none (dispatch p base w t)
-advance _ _ _ = none
+permitted : (mode : TraceMode) (w : World)
+    → blocked mode w ≡ false
+    → Admits mode w × (is_asleep w 0 ≡ false)
+permitted silent_only _ ok = (grind_qf only ok, grind_qf only ok)
+permitted recorded _ ok = (tt, ok)
 
-pub advances : (p : Program) (base : ℕ) (m : State) → Advances p m (advance p base m)
-advances p base (running [ t ] w) = check (blocked w) refl
+abbrev pub advance : TraceMode → Program → ℕ → State → Option State
+advance mode p base (running [ t ] w) = cond (blocked mode w) none (dispatch p base w t)
+advance _ _ _ _ = none
+
+pub advances : (mode : TraceMode) (p : Program) (base : ℕ) (m : State)
+    → Advances mode p m (advance mode p base m)
+advances mode p base (running [ t ] w) = check (blocked mode w) refl
   where
     check : (b : Bool)
-        → blocked w ≡ b
-        → Advances p (running [ t ] w) (cond b none (dispatch p base w t))
+        → blocked mode w ≡ b
+        → Advances mode p (running [ t ] w) (cond b none (dispatch p base w t))
     check true _ = tt
-    check false good = sound p base w t (grind_qf only good) (grind_qf only good)
-advances _ _ _ = tt
+    check false good = let ok = permitted mode w good in sound p base w mode t ok.0 ok.1
+advances _ _ _ _ = tt
 
--- Every policy must produce a nonempty sequence of real turns. Keeping
--- all fairness evidence lets us use the same policy for infinite runs.
-pub record Policy (p : Program) : Type 0 where
+-- Every policy must produce a nonempty sequence of real turns. Only
+-- the silent policy supplies the empty traces required by fair_batches.
+pub record PolicyFor (mode : TraceMode) (p : Program) : Type 0 where
   pub take : ℕ → State → Option State
   pub sound : (base : ℕ) (m after : State)
       → take base m ≡ some after
-      → Batch p m after × (Separated m → Separated after)
+      → BatchFor mode p m after × (Separated m → Separated after)
 
-abbrev pub single_turn : (p : Program) → Policy p
-single_turn p = record {
-  take = advance p;
+abbrev pub single_turn : (mode : TraceMode) (p : Program) → PolicyFor mode p
+single_turn mode p = record {
+  take = advance mode p;
   sound = λ base m after ok.
-      let tick = subst (Advances p m) ok (advances p base m) in (one tick.0, tick.1);
+      let tick = subst (Advances mode p m) ok (advances mode p base m) in (one tick.0, tick.1);
 }
 
 -- A static address can disappear into a Wasm memory offset. Spend the
@@ -194,20 +206,20 @@ lookup (running [ at_node (op (inl (reserve for_tables)) _) _ ] _) = true
 lookup (running [ at_node (op (inl (on_world (plain (find_static _)))) _) _ ] _) = true
 lookup _ = false
 
-mod _ (p : Program) where
+mod _ (mode : TraceMode) (p : Program) where
   abbrev resolve : ℕ → State → Option State
   resolve zero m = some m
-  resolve (suc n) m = cond (lookup m) (bind (advance p 0 m) (resolve n)) (some m)
+  resolve (suc n) m = cond (lookup m) (bind (advance mode p 0 m) (resolve n)) (some m)
 
   abbrev Preserved : State → State → Type 0
-  Preserved m end = Batch p m end × (Separated m → Separated end)
+  Preserved m end = BatchFor mode p m end × (Separated m → Separated end)
 
   extend : (first m end : State) (base : ℕ)
       → Preserved first m
-      → advance p base m ≡ some end
+      → advance mode p base m ≡ some end
       → Preserved first end
   extend first m end base prior ok =
-      let tick = (single_turn p).sound base m end ok in
+      let tick = (single_turn mode p).sound base m end ok in
       (append prior.0 tick.0, λ apart. tick.1 (prior.1 apart))
 
   pub resolves : (n : ℕ) (first m end : State)
@@ -218,25 +230,31 @@ mod _ (p : Program) where
   resolves (suc n) first m end prior ok = go (lookup m) ok λ x. resolves n first x end
     where
       go : (b : Bool)
-          → cond b (bind (advance p 0 m) (resolve n)) (some m) ≡ some end
+          → cond b (bind (advance mode p 0 m) (resolve n)) (some m) ≡ some end
           → ((x : State) → Preserved first x → resolve n x ≡ some end → Preserved first end)
           → Preserved first end
       go false same _ = subst (Preserved first) (some-injective m end same) prior
       go true more rec =
-          let next = bind_found (advance p 0 m) (resolve n) more in
+          let next = bind_found (advance mode p 0 m) (resolve n) more in
           rec next.0 (extend first m next.0 0 prior next.1) next.2
 
-  abbrev pub lookups : ℕ → Policy p
+  abbrev pub lookups : ℕ → PolicyFor mode p
   lookups n = record {
-    take = λ base m. bind (advance p base m) (resolve n);
+    take = λ base m. bind (advance mode p base m) (resolve n);
     sound = λ base m end ok.
-        let first = bind_found (advance p base m) (resolve n) ok in
-        let tick = (single_turn p).sound base m first.0 first.1 in
+        let first = bind_found (advance mode p base m) (resolve n) ok in
+        let tick = (single_turn mode p).sound base m first.0 first.1 in
         resolves n m first.0 end tick first.2;
   }
+
+abbrev pub Policy : Program → Type 0
+Policy = PolicyFor silent_only
 
 -- Table reservations and static lookups need not have their own
 -- instructions. This applies even to a command with no static data,
 -- e.g. when array types occur before a runtime call.
 abbrev pub serial : (p : Program) → Policy p
-serial p = lookups p 32
+serial p = lookups silent_only p 32
+
+abbrev pub tracing : (p : Program) → PolicyFor recorded p
+tracing p = lookups recorded p 32

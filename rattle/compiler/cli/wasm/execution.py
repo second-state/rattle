@@ -195,8 +195,15 @@ from std.Path use refl, subst, sym, ◌≡◌
 """
 
 
-def image_input(module, table, *, binary=None):
-    entry, functions, symbols, _, bodies, wat = disassemble(module)
+def image_input(module, table, *, binary=None, watch_maps=False):
+    entry, functions, symbols, names, bodies, wat = disassemble(module)
+    mapper = ""
+    if watch_maps:
+        matches = re.findall(r"func\[(\d+)\] .*?<wasi::pages::map>$", names, re.MULTILINE)
+        if len(matches) != 1:
+            raise ValueError("expected one wasi::pages::map function")
+        mapper = f"abbrev page_mapper : ℕ\npage_mapper = {int(matches[0])}\n"
+
     main = next(iter(table))
     return entry, main, bodies, wat, REPLAY_IMPORTS + reference.alignment(table) + f"""
 abbrev program : Image
@@ -207,7 +214,7 @@ bytes = {reference.literal(module.read_bytes() if binary is None else binary)}
 
 abbrev labels : List Bytes
 labels = [ {symbols} ]
-"""
+{mapper}"""
 
 
 def command_input(module, table, stack, *, binary=None):
@@ -301,8 +308,8 @@ def wat_bytes(text):
     return bytes(result)
 
 
-def static_input(module, table, statics, stack, *, binary=None):
-    entry, main, bodies, wat, header = image_input(module, table, binary=binary)
+def static_input(module, table, statics, stack, *, binary=None, watch_maps=False):
+    entry, main, bodies, wat, header = image_input(module, table, binary=binary, watch_maps=watch_maps)
     memory = re.findall(r"^  \(memory \(;0;\) (\d+)\)", wat, re.MULTILINE)
     if len(memory) != 1:
         raise ValueError("expected one memory32")
@@ -327,7 +334,7 @@ use RattleWasm.Statics
 use RattleWasmReference.Loaded
 """ + header + f"""
 abbrev rows : Table
-rows = [ {', '.join(rows)} ]
+rows = {reference.literal(rows)}
 
 abbrev segments : Segments
 segments = {reference.literal(segments)}
@@ -366,6 +373,64 @@ launch = Statics.entry program {entry} {stack} {pages} segments
     return entry, main, bodies, common, pages, loaded
 
 
+def duration_input(budget):
+    return f"""
+abbrev duration : ℕ
+duration = elapsed program {budget} launch
+
+bounded : duration ≤ {budget}
+bounded = within program {budget} launch
+
+stable : run program duration launch ≡ run program {budget} launch
+stable = same_end program {budget} launch
+
+"""
+
+
+def refusal_claim(module, table, stack, expected, sizes, *, statics=None, budget=512, binary=None):
+    entry, main, _, header, pages, loaded = static_input(
+        module, table, statics or {}, stack, binary=binary, watch_maps=True)
+    args = f"entries {main} {stack} items"
+    return """use RattleWasm.Refusal
+from RattleWasm.ReplayMir use tracing
+""" + header + duration_input(budget) + f"""
+abbrev ticks : ℕ
+ticks = duration
+
+abbrev sizes : List ℕ
+sizes = {reference.literal(sizes)}
+
+checked : replay_with (tracing (Statics.src {args}).program) entries program ticks false infer
+    (Statics.first {args}) launch ≡ some (Refusal.last {expected} sizes)
+unfolding RattleTrees.Tree.iterate
+checked = simp (pure-bind, root-bind, root-node, root-generate)
+
+before_exit : outcome (run program (duration - 1) launch) ≡ none
+before_exit = refl
+
+observed : outcome (run program ticks launch) ≡ some (expected {1024 + stack} {expected})
+observed = refl
+
+measured : Refusal.meter program page_mapper launch (Refusal.settled []) ticks ≡ Refusal.settled sizes
+measured = refl
+
+certificate : Refusal.Execution (Statics.src {args}) program page_mapper launch ticks {expected} sizes
+certificate = Refusal.prove {args} program {entry} {pages} segments page_mapper ticks {expected}
+    sizes omega initialized apart checked observed measured
+
+sample : Loaded.Refusals {loaded} page_mapper ticks {expected} sizes
+sample = record {{
+    file = Loaded.verify_refusals {loaded} page_mapper encoded aligned packed declared initialized apart fits agrees
+        certificate.refines;
+    named = refl;
+    typed = refl;
+    byte_code = certificate.byte_code;
+    reaches = certificate.reaches;
+    measured = certificate.measured;
+}}
+"""
+
+
 def static_sample(loaded, result):
     return f"""
 sample : Loaded.Verified {loaded}
@@ -381,17 +446,7 @@ def static_claim(module, table, statics, stack, expected, *, cycle=None, budget=
         budget = cycle[0]
     entry, main, _, header, pages, loaded = static_input(module, table, statics, stack, binary=binary)
     args = f"entries {main} {stack} items"
-    common = header + f"""
-abbrev duration : ℕ
-duration = elapsed program {budget} launch
-
-bounded : duration ≤ {budget}
-bounded = within program {budget} launch
-
-stable : run program duration launch ≡ run program {budget} launch
-stable = same_end program {budget} launch
-
-"""
+    common = header + duration_input(budget)
     proof = f"""(Statics.src {args}) (Statics.policy {args}) entries program (Statics.first {args}) launch"""
     start = f"""(Statics.starts {args} initialized) (Data.disjoint (Statics.blocks {args}) apart)"""
     replay = f"replay_with (Statics.policy {args}) entries program ticks false infer (Statics.first {args}) launch"
@@ -686,12 +741,19 @@ def parse_outcome(parser, argv=None):
     parser.add_argument("--fuel", type=int, default=512, help="Wasm instruction budget (default 512)")
     parser.add_argument("--summarize", action="store_true",
                         help="use proved descending calls during exit or overflow replay")
+    parser.add_argument("--refused-map", type=int, action="append", metavar="BYTES",
+                        help="expect an oversized map_pages refusal in call order (repeatable)")
     outcome = parser.add_mutually_exclusive_group(required=True)
     outcome.add_argument("--expect", type=int, help="expected exit byte")
     outcome.add_argument("--overflow", action="store_true", help="expect a refused guest stack frame")
     outcome.add_argument("--cycle", type=int, nargs=2, metavar=("PREFIX", "PERIOD"),
                          help="prove silent divergence from a repeating pair of states (Wasm steps)")
     args = parser.parse_args(argv)
+    if args.refused_map:
+        if args.expect is None or args.summarize:
+            parser.error("--refused-map requires --expect without --summarize")
+        if any(not 0xffff0000 < n < 2**64 for n in args.refused_map):
+            parser.error("--refused-map requires a u64 size above the runtime limit of 4294901760")
     if args.summarize and args.cycle:
         parser.error("--summarize requires --expect or --overflow")
     if args.cycle and (args.cycle[0] < 0 or args.cycle[1] <= 0 or sum(args.cycle) > args.fuel):
@@ -722,7 +784,15 @@ def certify(candidate, module, stack, options):
         modules.update(STATIC_MODULES)
         required.update(STATIC_CHECKS)
         details["projected_statics"] = len(statics)
-    if args.summarize:
+    if args.refused_map:
+        claim = refusal_claim(candidate, table, stack, expected, args.refused_map,
+                              statics=statics, budget=args.fuel, binary=module)
+        modules.update(STATIC_MODULES)
+        required.update(STATIC_CHECKS)
+        modules.add("RattleWasm.Refusal")
+        required.add("measured")
+        details["refused_map_bytes"] = args.refused_map
+    elif args.summarize:
         claim, helpers = summary_claim(candidate, table, stack, expected, statics=statics,
                                        budget=args.fuel, binary=module)
         modules.update(SUMMARY_MODULES)

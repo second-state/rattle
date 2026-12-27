@@ -21,7 +21,7 @@ from RattleWasm.Machine use
     Image, State as Wasm, Store, active, exited as host_exit, invalid, returned, run, step, stopped,
     trapped
 from RattleWasm.Simulation use Exits, host, success
-from RattleWasm.Termination use terminal_status
+from RattleWasm.Termination use counted, terminal_status
 from RattleWasm.Trap use Overflow, OverflowFrom, did_trap, guard
 from native.Decide use ℕ_discrete
 from std.Bool use Bool, cond, false, false≢true, true, ◌||◌
@@ -83,10 +83,11 @@ mod _ (f : ℕ → ℕ) (monotone : (n : ℕ) → f n ≤ f (suc n)) where
   ]
 
 -- Compose the two clocks while preserving the original fair MIR run.
-sample : {src : Source} {code : Image} {entry : Wasm}
-    → Allows src (λ _ _. false) (behavior code entry)
-    → Refines src code entry
-sample {src} ok observed view = ∥∥₁_map ok λ why.
+pub sample_of : {src : Source} {whole : Behavior}
+    → Allows src (λ _ _. false) whole
+    → (observed : Behavior) → Samples whole observed
+    → Allows src (λ _ _. false) observed
+sample_of {src} ok observed view = ∥∥₁_map ok λ why.
     let increasing = later why.clock why.never_goes_back in
     record {
       run = why.run;
@@ -102,6 +103,11 @@ sample {src} ok observed view = ∥∥₁_map ok λ why.
           subst (Explains src why.run (why.clock (view.clock n))) (view.reads n)
             (why.explains (view.clock n));
     }
+
+sample : {src : Source} {code : Image} {entry : Wasm}
+    → Allows src (λ _ _. false) (behavior code entry)
+    → Refines src code entry
+sample ok = sample_of ok
 
 -- Undefined static initialization starts faulted. It cannot be the
 -- initial state of an explanation, since no step can leave it.
@@ -122,11 +128,11 @@ mod _ (src : Source) (r : Run src.program) where
   stays (suc n) bad =
       absorbing (subst (λ m. Step src.program m (r.state (suc n))) (stays n bad) (r.step n))
 
-  starts_live : (n : ℕ) (st : Status) (events : List Event)
+  starts_live : (n : ℕ) (st : Status) (events : List Event) (refused : (ℕ → Bool) → ℕ)
       → Shows (r.state n) st events
       → StartsIn src (r.state 0)
-      → Explains src r 0 (terminal_status running [] 0)
-  starts_live n st events shown (places, ok) =
+      → Explains src r 0 (counted running [] refused 0)
+  starts_live n st events refused shown (places, ok) =
       let loaded = as_loaded src.config src.program in
       let info = shape (initial_memory loaded places) ok in
       rw info.2 (subst (Shows (executing info.0 info.1) running) (ap calls_in info.3) is_running,
@@ -141,40 +147,33 @@ mod _ (src : Source) (r : Run src.program) where
             (subst (λ m. Shows m st events) (stays n (sym (some-injective _ _ bad))) shown))
       shape _ bad = absurd (none-ne-some (r.state 0) bad)
 
-mod _ (src : Source) (code : Image) (s : Wasm) (flag : Bool) where
-  abbrev tail : Behavior
-  tail = watch code (step code s) (flag || guard s)
+-- Spend one Wasm step at the initial MIR snapshot, then reuse the
+-- entire fair run for the tail. A reported refusal is an upper bound.
+mod _ (src : Source) (body : Behavior) (refused : (ℕ → Bool) → ℕ)
+    (live : body 0 ≡ counted running [] refused 0)
+    (why : Explanation src (λ _ _. false) λ n. body (suc n)) where
+  abbrev clock : ℕ → ℕ
+  clock zero = 0
+  clock (suc n) = why.clock n
 
-  -- Spend one Wasm step at the initial MIR snapshot, then reuse the
-  -- entire fair run for the tail. This delays its clock by one tick.
-  mod _ (active_now : Active s) (why : Explanation src (λ _ _. false) tail) where
-    abbrev clock : ℕ → ℕ
-    clock zero = 0
-    clock (suc n) = why.clock n
+  explains : (n : ℕ) → Explains src why.run (clock n) (body n)
+  explains zero =
+      rw live (starts_live src why.run (why.clock 0) _ _ refused (why.explains 0).0 why.starts)
+  explains (suc n) = why.explains n
 
-    explains : (n : ℕ) → Explains src why.run (clock n) (watch code s flag n)
-    explains zero =
-        rw (live s active_now)
-          (starts_live src why.run (why.clock 0) _ _ (why.explains 0).0 why.starts)
-      where
-        live : (current : Wasm) → Active current → status current flag ≡ running
-        live (active _ _ _) _ = refl
-        live _ bad = absurd bad
-    explains (suc n) = why.explains n
-
-    delay : Explanation src (λ _ _. false) (watch code s flag)
-    delay = record {
-      run = why.run;
-      starts = why.starts;
-      is_fair = why.is_fair;
-      clock = clock;
-      never_goes_back = λ n. elim n as (λ k. clock k ≤ clock (suc k)) [
-        | zero ↦ omega
-        | suc k ↦ why.never_goes_back k
-      ];
-      never_stops = λ t. (suc (why.never_stops t).0, (why.never_stops t).1);
-      explains = explains;
-    }
+  pub delay : Explanation src (λ _ _. false) body
+  delay = record {
+    run = why.run;
+    starts = why.starts;
+    is_fair = why.is_fair;
+    clock = clock;
+    never_goes_back = λ n. elim n as (λ k. clock k ≤ clock (suc k)) [
+      | zero ↦ omega
+      | suc k ↦ why.never_goes_back k
+    ];
+    never_stops = λ t. (suc (why.never_stops t).0, (why.never_stops t).1);
+    explains = explains;
+  }
 
 -- A terminal observation cannot change after the machine has stopped.
 data Ends : Wasm → Bool → Status → Type 0 where
@@ -212,7 +211,7 @@ finite _ _ (active _ _ _) _ zero _ (exit bad) _ = elim bad [ ]
 finite src code (active store f back) flag (suc n) st end why =
     let s = active store f back in
     ∥∥₁_map (finite src code (step code s) (flag || guard s) n st end why)
-      (delay src code s flag tt)
+      (delay src (watch code s flag) (λ _. 0) refl)
 finite src code (stopped store outcome) flag n st end why =
     let s = stopped store outcome in
     subst (Allows src λ _ _. false) (sym (inactive code s flag n st refl grind_qf end)) why

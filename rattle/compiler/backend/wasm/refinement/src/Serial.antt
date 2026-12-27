@@ -1,7 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- One actual turn of a single thread, without observable events or
--- skipped writes. These facts give fairness even for an infinite run.
+-- One actual turn of a single thread without skipped writes.
 from Prim.Native.Nat use suc, zero, ℕ
 from RattleBehavior.Behavior use
     Allows, Explains, Shows, Source, StartsIn, is_running, running as live
@@ -18,17 +17,30 @@ from std.List use [], ◌∷◌
 from std.Option use some
 from std.Path use ap, refl, subst, ◌≡◌
 
-pub data Turn (p : Program) : State → State → Type 0 where
+-- Infinite silent simulations require every scheduled world to have
+-- an empty trace. Finite paths may instead account for the final trace.
+pub data TraceMode : Type 0 where
+  silent_only recorded : TraceMode
+
+abbrev pub Admits : TraceMode → World → Type 0
+Admits silent_only w = w.trace ≡ []
+Admits recorded _ = Unit
+
+pub data TurnFor (mode : TraceMode) (p : Program) : State → State → Type 0 where
   turn : {t : Thread} {w : World} {after : State}
-      → w.trace ≡ []
+      → Admits mode w
       → (awake : is_asleep w 0 ≡ false) (action : StepBy p [ t ] w 0 t after)
       → missed_writes (schedules [ t ] w 0 t refl awake action) ≡ []
-      → Turn p (running [ t ] w) after
+      → TurnFor mode p (running [ t ] w) after
 
-mod _ {p : Program} where
-  pub move : {m after : State} → Turn p m after → Move p m after
+mod _ {mode : TraceMode} {p : Program} where
+  pub move : {m after : State} → TurnFor mode p m after → Move p m after
   move (turn _ awake action _) = schedule awake action
 
+abbrev pub Turn : Program → State → State → Type 0
+Turn = TurnFor silent_only
+
+mod _ {p : Program} where
   abbrev step : {m after : State} → Turn p m after → Step p m after
   step (turn _ awake action _) = schedules _ _ 0 _ refl awake action
 
@@ -80,20 +92,23 @@ mod _ (src : Source) (A : Type 0) (first : A) (state : A → State) (next : A �
     explains = explains;
   } ∣₁
 
--- A synchronization point can consume several silent turns. Keep the
+-- A synchronization point can consume several turns. Keep the
 -- individual actions, including their evidence about missed writes.
-pub data Batch (p : Program) : State → State → Type 0 where
-  one : {a b : State} → Turn p a b → Batch p a b
-  cons : {a b c : State} → Turn p a b → Batch p b c → Batch p a c
+pub data BatchFor (mode : TraceMode) (p : Program) : State → State → Type 0 where
+  one : {a b : State} → TurnFor mode p a b → BatchFor mode p a b
+  cons : {a b c : State} → TurnFor mode p a b → BatchFor mode p b c → BatchFor mode p a c
 
-mod _ {p : Program} where
-  pub append : {a b c : State} → Batch p a b → Batch p b c → Batch p a c
+mod _ {mode : TraceMode} {p : Program} where
+  pub append : {a b c : State} → BatchFor mode p a b → BatchFor mode p b c → BatchFor mode p a c
   append (one first) rest = cons first rest
   append (cons first tail) rest = cons first (append tail rest)
 
-  pub moves : {a b : State} → Batch p a b → Move p a b
+  pub moves : {a b : State} → BatchFor mode p a b → Move p a b
   moves (one t) = move t
   moves (cons t more) = compose (move t) (moves more)
+
+abbrev pub Batch : Program → State → State → Type 0
+Batch = BatchFor silent_only
 
 -- Flatten an infinite succession of nonempty batches into an actual
 -- MIR run. Each transition of the cursor spends exactly one Turn.

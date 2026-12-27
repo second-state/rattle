@@ -19,7 +19,7 @@ from RattleWasm.Packed use Table
 from RattleWasm.Placement use Bases, infer
 from RattleWasm.Replay use Continuation, Pending, conclude_from, gives, prefix, replay_with
 from RattleWasm.ReplayMir use Policy, Separated, serial
-from RattleWasm.Serial use moves
+from RattleWasm.Serial use moves, silent_only
 from RattleWasm.Simulation use Exits, Move, Path, completed, host, last, segment, success
 from RattleWasm.Status use expected
 use RattleWasm.Trap
@@ -112,7 +112,7 @@ mod _ {p : Program} {code : Image} (target : Target p code) where
         get delay result
       where
         get : (b : Bool)
-            → Pending {p = p} {code = code}
+            → Pending {mode = silent_only} {p = p} {code = code}
                 (record { holds = λ _ _. Separated end; extend = λ _ _ _ a. a })
                 b m s
             → Separated end

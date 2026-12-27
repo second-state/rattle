@@ -9,19 +9,23 @@ from RattleMachine.Machine use State
 from RattleWasm.Invariant use MemoryRelation, Relation
 from RattleWasm.Machine use
     Frame, Image, State as Wasm, Store, active, invalid, run, steady, step, stopped
-from RattleWasm.Serial use Batch, fair_batches, moves
+from RattleWasm.Serial use Batch, BatchFor, TraceMode, fair_batches, moves, silent_only
 from RattleWasm.Simulation use Next, Simulation, follow
 from RattleWasm.Termination use terminal_status
 from std.Bool use false
 from std.List use List, []
 from std.Path use refl, subst
 
-pub data Progress (p : Program) (code : Image) (inv : Relation) : State → Wasm → Type 0 where
+pub data ProgressFor (mode : TraceMode) (p : Program) (code : Image) (inv : Relation)
+    : State → Wasm → Type 0 where
   progress : {m after : State} {st : Store} {f : Frame} {back : List Frame}
       → MemoryRelation m (active st f back)
-      → Batch p m after
+      → BatchFor mode p m after
       → (d : ℕ) → inv after (run code d (step code (active st f back)))
-      → Progress p code inv m (active st f back)
+      → ProgressFor mode p code inv m (active st f back)
+
+abbrev pub Progress : Program → Image → Relation → State → Wasm → Type 0
+Progress = ProgressFor silent_only
 
 abbrev pub Active : Wasm → Type 0
 Active (active _ _ _) = Unit

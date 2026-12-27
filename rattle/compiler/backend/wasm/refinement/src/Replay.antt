@@ -13,7 +13,7 @@ from RattleMachine.Thread use at_node
 from RattleMemory.Memory use Block
 from RattleTrees.Node use choose, fault, op, ret
 from RattleWasm.Command use ExecutionFrom, ExecutionOf, initial, source, starts
-from RattleWasm.Divergence use Progress, progress
+from RattleWasm.Divergence use ProgressFor, progress
 use RattleWasm.Entry
 from RattleWasm.Execution use Gives, exit_of, outcome
 from RattleWasm.Invariant use MemoryRelation, Relation
@@ -23,8 +23,8 @@ from RattleWasm.Memory use Memory, fits
 from RattleWasm.Packed use Table
 from RattleWasm.Placement use Bases, infer, propose, supplied
 from RattleWasm.ReplayEvent use Action, Transfer, decide, idle, move, reject, wait
-from RattleWasm.ReplayMir use Policy, Separated, serial
-from RattleWasm.Serial use Batch, moves
+from RattleWasm.ReplayMir use Policy, PolicyFor, Separated, serial
+from RattleWasm.Serial use BatchFor, TraceMode, moves, silent_only
 from RattleWasm.Simulation use Path, allowed, completed, last, segment, simulate_path
 from RattleWasm.Status use expected
 from native.Bool use all_below, eqb, leb, of_all_below
@@ -137,7 +137,15 @@ forced _ _ = refl
 
 -- Only a previous segment can pay for a delay. At the initial state the
 -- first Wasm step must coincide with the first real MIR scheduling step.
-abbrev walk : {p : Program} → Policy p → Table → Image → ℕ → Bool → Wasm → Cursor → Option State
+abbrev walk : {mode : TraceMode} {p : Program}
+    → PolicyFor mode p
+    → Table
+    → Image
+    → ℕ
+    → Bool
+    → Wasm
+    → Cursor
+    → Option State
 walk _ _ _ zero _ _ (cursor idle infer m) = some m
 walk _ _ _ zero _ _ (cursor idle (supplied []) m) = some m
 walk _ _ _ zero _ _ _ = none
@@ -146,8 +154,8 @@ walk policy entries code (suc n) delay st (cursor pending bases m) = force st λ
       follow policy.take delay bases current s (action entries code n bases current s pending) in
     bind tick (walk policy entries code n true (step code s))
 
-abbrev replay_from : {p : Program}
-    → Policy p
+abbrev replay_from : {mode : TraceMode} {p : Program}
+    → PolicyFor mode p
     → Table
     → Image
     → ℕ
@@ -160,8 +168,16 @@ abbrev replay_from : {p : Program}
 replay_from policy entries code n delay pending bases m s =
     walk policy entries code n delay s (cursor pending bases m)
 
-abbrev pub replay_with :
-    {p : Program} → Policy p → Table → Image → ℕ → Bool → Bases → State → Wasm → Option State
+abbrev pub replay_with : {mode : TraceMode} {p : Program}
+    → PolicyFor mode p
+    → Table
+    → Image
+    → ℕ
+    → Bool
+    → Bases
+    → State
+    → Wasm
+    → Option State
 replay_with policy entries code n delay = replay_from policy entries code n delay idle
 
 abbrev pub replay : Program → Table → Image → ℕ → Bool → Bases → State → Wasm → Option State
@@ -170,15 +186,18 @@ replay p = replay_with (serial p)
 -- A continuation describes the remainder after a finite checked prefix.
 -- Closing it under a synchronized step works for both normal and refused
 -- frame reservations without treating a trap as an ordinary return.
-pub record Continuation (p : Program) (code : Image) : Type 1 where
+pub record ContinuationFor (mode : TraceMode) (p : Program) (code : Image) : Type 1 where
   pub holds : Relation
   pub extend : {m after : State} {st : Store} {f : Frame} {back : List Frame}
       → MemoryRelation m (active st f back)
-      → Batch p m after
+      → BatchFor mode p m after
       → (d : ℕ) → holds after (run code d (step code (active st f back)))
       → holds m (active st f back)
 
-mod _ {p : Program} {code : Image} (c : Continuation p code) where
+abbrev pub Continuation : Program → Image → Type 1
+Continuation = ContinuationFor silent_only
+
+mod _ {mode : TraceMode} {p : Program} {code : Image} (c : ContinuationFor mode p code) where
   abbrev pub Pending : Bool → State → Wasm → Type 0
   Pending true m s = (d : ℕ) × c.holds m (run code d s)
   Pending false m s = c.holds m s
@@ -191,11 +210,11 @@ mod _ {p : Program} {code : Image} (c : Continuation p code) where
   -- continuation would also allow an empty path to witness a cycle.
   abbrev Begun : Bool → Relation
   Begun true = Pending true
-  Begun false = Progress p code c.holds
+  Begun false = ProgressFor mode p code c.holds
 
   begin : {m after : State} {st : Store} {f : Frame} {back : List Frame} (delay : Bool)
       → MemoryRelation m (active st f back)
-      → Batch p m after
+      → BatchFor mode p m after
       → (d : ℕ) → c.holds after (run code d (step code (active st f back)))
       → Begun delay m (active st f back)
   begin false memory tick d tail = progress memory tick d tail
@@ -205,7 +224,7 @@ mod _ {p : Program} {code : Image} (c : Continuation p code) where
   join true later = later
   join false (progress memory tick d tail) = c.extend memory tick d tail
 
-  mod _ (policy : Policy p) where
+  mod _ (policy : PolicyFor mode p) where
     -- One delayed Wasm instruction increases the delay by one. A scheduling
     -- step discharges the delay of the tail and restores the memory relation.
     mod _ (bases : Bases) (m end : State) where
@@ -270,7 +289,7 @@ mod _ {p : Program} {code : Image} (c : Continuation p code) where
         → Separated m
         → replay_with policy entries code (suc n) false bases m s ≡ some end
         → (Separated end → c.holds end (run code (suc n) s))
-        → Progress p code c.holds m s
+        → ProgressFor mode p code c.holds m s
     first entries n bases m s end apart ok tail =
         let later = step code s in
         let plan = action entries code n bases m s idle in

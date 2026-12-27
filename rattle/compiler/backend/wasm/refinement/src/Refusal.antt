@@ -1,0 +1,281 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Observe capacity refusals at the memory32 allocator boundary.
+-- Read the argument before the call and wait through nested helpers.
+-- A successful return, trap or unfinished call cannot add a refusal.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleBehavior.Behavior use
+    Allows, Behavior, Source, StartsIn, exited, has_returned, refusals_in
+from RattleDenotation.Platform use Event, calls_in, map_refused
+from RattleDenotation.Program use Program
+from RattleIntegers.Integer use pos
+from RattleLanguage.Syntax use Static, u8
+from RattleLanguage.Value use int
+from RattleMachine.Machine use State, Steps, halted, no_steps, returned
+from RattleMemory.Result use done as loaded_memory
+from RattleWasm.Data use disjoint, separate
+from RattleWasm.Execution use exit_of, outcome
+from RattleWasm.Invariant use MemoryRelation
+from RattleWasm.Machine use
+    Frame, Image, State as Wasm, Store, active, frame, invalid, run, steady, step, stopped
+from RattleWasm.Memory use empty
+from RattleWasm.Module use Bytes, Segments, call, i64_local, memory_grow, return, signature
+from RattleWasm.Observation use Samples, delay, sample_of, status
+from RattleWasm.Packed use Table
+from RattleWasm.Placement use Bases, infer
+from RattleWasm.Replay use ContinuationFor, gives, prefix, replay_with
+from RattleWasm.ReplayMir use Separated, tracing
+from RattleWasm.Serial use moves, recorded
+from RattleWasm.Simulation use Exits, Move, host, prepend, success
+from RattleWasm.Statics use blocks, entry, first, initial, src, starts
+from RattleWasm.Status use expected
+from RattleWasm.Termination use counted, finish_counted
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ∥∥₁_map
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub allocator : Bytes
+allocator = [ 119, 97, 115, 105, 58, 58, 112, 97, 103, 101, 115, 58, 58, 109, 97, 112 ]
+
+abbrev pub typed : Image → ℕ → Bool
+typed code index = elim (get_elem? code index) [
+  | some fn ↦ elim (signature fn) [ some ([ i64_local ], [ i64_local ]) ↦ true | _ ↦ false ]
+  | none ↦ false
+]
+
+pub record Meter : Type 0 where
+  pub pending : Option (ℕ × ℕ)
+  pub sizes : List ℕ
+  pub clean : Bool
+
+abbrev pub settled : List ℕ → Meter
+settled sizes = record { pending = none; sizes = sizes; clean = true }
+
+-- Reject an implicit return or branch that drops below the call being
+-- watched. A later call at the same depth cannot supply its result.
+abbrev still_inside : Meter → ℕ → Bool
+still_inside m actual = elim m.pending [ some (depth, _) ↦ leb depth actual | none ↦ true ]
+
+-- The runtime reserves the last 64 KiB of memory32. A larger
+-- request must fail before asking the host to grow memory. Reject
+-- executions with a grow because they require host usage accounting.
+abbrev observe : ℕ → Wasm → Meter → Meter
+observe index (active st f back) m =
+    cond (still_inside m (length back))
+      (elim f.code [
+        | memory_grow ∷ _ ↦ record m { clean = false }
+        | call i ∷ _ ↦
+            cond (eqb i index)
+              (elim m.pending [
+                | none ↦ elim f.stack [
+                  | size ∷ _ ↦ record m { pending = some (suc (length back), size) }
+                  | [] ↦ record m { clean = false }
+                ]
+                | some _ ↦ record m { clean = false }
+              ])
+              m
+        | return ∷ _ ↦ elim m.pending [
+          | some (depth, size) ↦
+              cond (eqb depth (length back))
+                (elim f.stack [
+                  | zero ∷ _ ↦ record m {
+                    pending = none;
+                    sizes = m.sizes ++ [ size ];
+                    clean = m.clean && ltb 4294901760 size;
+                  }
+                  | _ ↦ record m { clean = false }
+                ])
+                m
+          | none ↦ m
+        ]
+        | _ ↦ m
+      ])
+      (record m { clean = false })
+observe _ _ m = m
+
+-- Check both sides of the capacity boundary and isolate nested returns.
+abbrev caller : Frame
+caller = frame [] [] false
+
+abbrev result : Wasm
+result =
+    active (record { globals = []; memory = empty 1 })
+      (record (frame [ return ] [] true) { stack = [ 0 ] }) [ caller ]
+
+abbrev waiting : ℕ → ℕ → Meter
+waiting depth size = record { pending = some (depth, size); sizes = []; clean = true }
+
+capacity : observe 3 result (waiting 1 4294901761) ≡ settled [ 4294901761 ]
+capacity = refl
+
+within_capacity : (observe 3 result (waiting 1 4294901760)).clean ≡ false
+within_capacity = refl
+
+nested : observe 3 result (waiting 0 4294901761) ≡ waiting 0 4294901761
+nested = refl
+
+lost_return : (observe 3 result (waiting 2 4294901761)).clean ≡ false
+lost_return = refl
+
+host_growth :
+    let grow =
+      active
+        (record { globals = []; memory = empty 1 })
+        (record (frame [ memory_grow ] [] true) { stack = [ 1 ] })
+        [] in
+    (observe 3 grow (settled [])).clean ≡ false
+host_growth = refl
+
+abbrev pub events : List ℕ → List Event
+events = map map_refused
+
+abbrev credit : List ℕ → (ℕ → Bool) → ℕ
+credit sizes test = refusals_in test (λ _. false) (events sizes)
+
+covered : (sizes : List ℕ) (maps spawns : ℕ → Bool)
+    → refusals_in maps spawns (events sizes) ≤ credit sizes maps
+covered [] _ _ = omega
+covered (_ ∷ rest) maps spawns = omega (covered rest maps spawns)
+
+quiet : (sizes : List ℕ) → calls_in (events sizes) ≡ []
+quiet [] = refl
+quiet (_ ∷ rest) = quiet rest
+
+mod _ (code : Image) (index : ℕ) where
+  abbrev pub meter : Wasm → Meter → ℕ → Meter
+  meter _ m zero = m
+  meter s m (suc n) = meter (step code s) (observe index s m) n
+
+  abbrev watch : Wasm → Meter → Behavior
+  watch s m n = counted (status (run code n s) false) [] (credit (meter s m n).sizes) n
+
+  abbrev pub behavior : Wasm → Behavior
+  behavior s = watch s (settled [])
+
+  frozen :
+      (s : Wasm) (m : Meter) → step code s ≡ s → observe index s m ≡ m → (n : ℕ) → meter s m n ≡ m
+  frozen _ _ _ _ zero = refl
+  frozen s m same kept (suc n) = rw (same, kept) (frozen s m same kept n)
+
+  ended : {s : Wasm} {n : ℕ} → Exits s n → status s false ≡ exited n
+  ended success = refl
+  ended host = refl
+
+  finish : (s : Wasm) (m : Meter) (ticks n : ℕ)
+      → step code s ≡ s
+      → observe index s m ≡ m
+      → Exits (run code ticks s) n
+      → watch s m ≡ counted (exited n) [] (credit (meter s m ticks).sizes)
+  finish s m ticks n same kept end =
+      let terminal = sym (ap (λ t. status t false) (steady code ticks s same)) ∙ ended end in
+      fun_ext λ k.
+        rw (steady code k s same, terminal, frozen s m same kept k, frozen s m same kept ticks) refl
+
+  finite : (src : Source) (s : Wasm) (m : Meter) (ticks n : ℕ)
+      → Exits (run code ticks s) n
+      → Allows src (λ _ _. false) (counted (exited n) [] (credit (meter s m ticks).sizes))
+      → Allows src (λ _ _. false) (watch s m)
+  finite _ (active _ _ _) _ zero _ bad _ = elim bad [ ]
+  finite src (active st f back) m (suc k) n end allowed =
+      let s = active st f back in
+      ∥∥₁_map (finite src (step code s) (observe index s m) k n end allowed)
+        (delay src (watch s m) (credit m.sizes) refl)
+  finite src (stopped st out) m k n end allowed =
+      subst (Allows src λ _ _. false) (sym (finish (stopped st out) m k n refl refl end)) allowed
+  finite src invalid m k n end allowed =
+      subst (Allows src λ _ _. false) (sym (finish invalid m k n refl refl end)) allowed
+
+abbrev pub last : ℕ → List ℕ → State
+last n sizes = halted (returned (int u8 (pos n))) (events sizes)
+
+-- A trace-bearing path retains the same live memory obligations as a
+-- silent path. Its terminal state must have exactly the observed events.
+pub data Path (p : Program) (code : Image) (n : ℕ) (sizes : List ℕ) : State → Wasm → Type 0 where
+  done : {s : Wasm} → Exits s n → Path p code n sizes (last n sizes) s
+  segment : {m after : State} {st : Store} {f : Frame} {back : List Frame}
+      → MemoryRelation m (active st f back)
+      → Move p m after
+      → (d : ℕ) → Path p code n sizes after (run code d (step code (active st f back)))
+      → Path p code n sizes m (active st f back)
+
+steps : {p : Program} {code : Image} {n : ℕ} {sizes : List ℕ} {m : State} {s : Wasm}
+    → Path p code n sizes m s
+    → Steps p m (last n sizes)
+steps (done _) = no_steps _
+steps (segment _ move _ more) = prepend move (steps more)
+
+abbrev pub Refines : Source → Image → ℕ → Wasm → Type 0
+Refines src code index s =
+    (observed : Behavior)
+    → Samples (behavior code index s) observed
+    → Allows src (λ _ _. false) observed
+
+pub record Execution (src : Source) (code : Image) (index : ℕ) (s : Wasm) (ticks n : ℕ)
+    (sizes : List ℕ) : Type 1 where
+  pub byte_code : n < 256
+  pub reaches : Exits (run code ticks s) n
+  pub measured : meter code index s (settled []) ticks ≡ settled sizes
+  pub path : (m : State) × StartsIn src m × Path src.program code n sizes m s
+  pub refines : Refines src code index s
+
+pub prove_from :
+    (src : Source) (entries : Table) (code : Image) (index : ℕ) (s : Wasm) (m : State) (ticks n : ℕ)
+    (sizes : List ℕ) (bases : Bases)
+    → n < 256
+    → StartsIn src m
+    → Separated m
+    → replay_with (tracing src.program) entries code ticks false bases m s ≡ some (last n sizes)
+    → Exits (run code ticks s) n
+    → meter code index s (settled []) ticks ≡ settled sizes
+    → Execution src code index s ticks n sizes
+prove_from src entries code index s m ticks n sizes bases bound started apart checked exit
+      measured =
+    let rule : ContinuationFor recorded src.program code = record {
+      holds = Path src.program code n sizes;
+      extend = λ mem turns. segment mem (moves turns);
+    } in
+    let path =
+      prefix rule (tracing src.program) entries ticks false bases m s (last n sizes) apart checked
+        λ _. done exit in
+    let shown =
+      finish_counted src m started (returned (int u8 (pos n))) (exited n) (events sizes)
+        has_returned (credit sizes) (covered sizes) (steps path) in
+    let allowed =
+      finite code index src s (settled []) ticks n exit (rw measured (rw (quiet sizes) at shown)) in
+    record {
+      byte_code = bound;
+      reaches = exit;
+      measured = measured;
+      path = (m, started, path);
+      refines = sample_of allowed;
+    }
+
+-- Use the same loader for commands with or without projected statics.
+pub prove :
+    (entries : Table) (main stack : ℕ) (items : List Static) (code : Image) (root pages : ℕ)
+    (segments : Segments) (index ticks n : ℕ) (sizes : List ℕ)
+    → n < 256
+    → initial entries main stack items ≡ loaded_memory (blocks entries main stack items)
+    → separate (blocks entries main stack items) ≡ true
+    → let source = src entries main stack items in
+      let s = entry code root stack pages segments in
+      replay_with
+          (tracing source.program)
+          entries code ticks false infer
+          (first entries main stack items)
+          s
+        ≡ some (last n sizes)
+      → outcome (run code ticks s) ≡ some (expected (1024 + stack) n)
+      → meter code index s (settled []) ticks ≡ settled sizes
+      → Execution source code index s ticks n sizes
+prove entries main stack items code root pages segments index ticks n sizes bound loaded apart
+      checked observed measured =
+    let s = entry code root stack pages segments in
+    prove_from (src entries main stack items) entries code index s (first entries main stack items)
+      ticks n sizes infer bound (starts entries main stack items loaded)
+      (disjoint (blocks entries main stack items) apart) checked
+      (exit_of (run code ticks s) n (rw observed (gives (1024 + stack) n))) measured

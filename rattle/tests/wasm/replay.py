@@ -29,7 +29,10 @@ def main():
         table, statics = machine.compile_tables(source, module, stack)
         theory = reference.prepare(Path(project))
         expected = "overflow" if args.overflow else args.expect
-        if args.summarize:
+        if args.refused_map:
+            machine.verify_refusals(theory, module, table, stack, expected, args.refused_map,
+                                    budget=args.fuel, source=source, statics=statics)
+        elif args.summarize:
             machine.verify_summaries(theory, module, table, stack, expected, args.fuel,
                                      source=source, statics=statics)
         elif statics:

@@ -14,7 +14,7 @@ from finish import mode_commands, run_modes
 sys.path.insert(0, str(ROOT / "compiler/cli/wasm"))
 from checker import SCALAR, check
 from execution import (STATIC_CHECKS, STATIC_MODULES, SUMMARY_MODULES, cycle_claim, disassemble,
-                       overflow_claim, projected_tables, projection, replay_claim, static_claim,
+                       overflow_claim, projected_tables, projection, refusal_claim, replay_claim, static_claim,
                        summary_claim, validate_claim)
 import reference
 
@@ -941,6 +941,61 @@ def check_partial_release(theory):
                       "access to a reused page through a hole in a live block")
 
 
+def verify_refusals(theory, module, table, stack, expected, sizes, *, budget, source, statics=None, timeline=""):
+    claim = refusal_claim(module, table, stack, expected, sizes, budget=budget, statics=statics)
+    required = STATIC_CHECKS | {"before_exit", "measured"}
+    if timeline:
+        required.add("timeline")
+        claim = "from native.Bool use eqb\n" + claim + timeline
+    check_claim(theory, module, stack, claim, STATIC_MODULES | {"RattleWasm.Refusal"}, required, source)
+    check_modes(module, expected, trap=False)
+    print(f"AnTT and WasmEdge agree for {source.stem}, exit {expected}. Checked map refusals {sizes}.")
+    return claim
+
+
+def check_refusals(theory):
+    source = ROOT / "tests/wasm/replay_capacity.rt"
+    with tempfile.TemporaryDirectory() as work:
+        module = Path(work) / "capacity.wasm"
+        table = compile_projected(source, module, 512)
+        sizes = [4294901761, 4294967296]
+        # Refusals count at the matching return, in units of 4 KiB.
+        timeline = """
+timeline :
+    let seen = Refusal.behavior program page_mapper launch in
+    (duration ≡ 116)
+    × ((seen 36).ledger.refused_maps (λ _. true) ≡ 0)
+    × ((seen 37).ledger.refused_maps (λ _. true) ≡ 1)
+    × ((seen 73).ledger.refused_maps (λ _. true) ≡ 1)
+    × ((seen 74).ledger.refused_maps (λ _. true) ≡ 2)
+    × ((seen 116).ledger.refused_maps (λ n. eqb n 4294905856) ≡ 1)
+    × ((seen 117).ledger.refused_maps (λ n. eqb n 4294967296) ≡ 1)
+timeline = (refl, refl, refl, refl, refl, refl, refl)
+"""
+        claim = verify_refusals(theory, module, table, 512, 42, sizes, budget=116,
+                                source=source, timeline=timeline)
+        reject_replay(theory, replay_claim(module, table, 512, 42),
+                      "a silent execution that omits both map refusals")
+        # Mutate each side independently. An incorrect raw size can round to
+        # exactly the same ledger entry and leave the exit status unchanged.
+        wrong = reference.literal([sizes[0] + 1, sizes[1]])
+        reject_replay(theory, claim.replace("Refusal.last 42 sizes", f"Refusal.last 42 {wrong}"),
+                      "a different unrounded refusal size in MIR")
+        reversed_sizes = reference.literal(sizes[::-1])
+        (theory / "Lib.antt").write_text(
+            claim.replace("≡ Refusal.settled sizes", f"≡ Refusal.settled {reversed_sizes}"))
+        reference.expect_failure(theory, "measured", "certificate", "sample")
+        print("AnTT rejected a reordering of the two runtime refusals.")
+        # A request read from the data segment uses the same accounting rule.
+        loaded = Path(work) / "loaded.rt"
+        loaded.write_text(source.read_text().replace("fn main()", "static SIZE: usize = 4294901761;\n\nfn main()")
+                          .replace("map_pages(4294901761)", "map_pages(SIZE)"))
+        table, statics = compile_tables(loaded, module, 512)
+        if len(statics) != 1:
+            raise SystemExit("missing static request size")
+        verify_refusals(theory, module, table, 512, 42, sizes, budget=118, source=loaded, statics=statics)
+
+
 def check_remapping(theory):
     for name, steps, bases in [
             ("remap", 1077, [65536, 65536]),
@@ -980,6 +1035,7 @@ def check_remapping(theory):
 
 
 def check_replays(theory):
+    check_refusals(theory)
     check_mappings(theory)
     check_partial_release(theory)
     check_remapping(theory)

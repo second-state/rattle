@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use core::operations;
+
+fn main() -> u8 {
+    unsafe {
+        // The last 64 KiB of memory32 are reserved by the runtime.
+        let p = operations::map_pages(4294901761);
+        let q = operations::map_pages(4294967296);
+        if p as usize == 0 && q as usize == 0 { 42 } else { 1 }
+    }
+}

@@ -142,7 +142,9 @@ def verify(mode, crate, candidate, output, *inputs, replay=()):
             raise ValueError("outside the compiler's stack range")
         verdict, text, details, summary = execution.certify(candidate, module, stack, replay)
         details["scope"] = "execution-replay-v1"
-        host = "Single-threaded pure command, WASI proc_exit and normal _start return"
+        host = ("Single-threaded command with memory32 capacity refusals, no memory.grow, WASI proc_exit"
+                if "refused_map_bytes" in details else
+                "Single-threaded pure command, WASI proc_exit and normal _start return")
     else:
         verdict, text, details, host, summary = specialized(
             mode, crate, candidate.parent, module, requested, stack)

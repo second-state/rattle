@@ -66,6 +66,7 @@ pub mod Serial
 pub mod Divergence
 pub mod Cycle
 pub mod Observation
+pub mod Refusal
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
 from RattleBehavior.Behavior use Allows, Shows, Status as ExitStatus, crashed, exited, has_returned
 from RattleDenotation.Platform use Event, calls_in

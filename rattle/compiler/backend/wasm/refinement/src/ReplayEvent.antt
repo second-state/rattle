@@ -188,10 +188,10 @@ part f writes address remaining on_match pending =
       cond (eqb width remaining) idle (copying writes (address + width) (remaining - width)) in
     cond matches (on_match rest) (cond (quiet f.code) (wait pending) reject)
 
--- A successful page request is implemented by a complete runtime call.
+-- A page request is implemented by a complete runtime call.
 -- Wait inside the callee, including its nested calls and private memory
 -- accesses. The budget counts every instruction. Only a return at the
--- original call depth can provide the address for the MIR allocation.
+-- original call depth can give the MIR allocation an address or a refusal.
 abbrev begin_map : Image → Frame → ℕ → Action
 begin_map code f size = elim f.code [
   | call i ∷ _ ↦ elim (get_elem? code i) [
@@ -243,7 +243,7 @@ located _ _ = reject
 abbrev end_map : Frame → Bases → Action
 end_map f bases = elim f.code [
   | return ∷ _ ↦ elim f.stack [
-    | address ∷ _ ↦ cond (eqb address 0) reject (located bases address)
+    | address ∷ _ ↦ located bases address
     | [] ↦ reject
   ]
   | _ ↦ wait mapping

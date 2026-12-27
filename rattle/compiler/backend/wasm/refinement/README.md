@@ -35,7 +35,7 @@ The machine assumes a validated, instantiated module with i32 or i64 parameters 
 1. Supply an initial MIR state satisfying `StartsIn` and an invariant relating it to the launched Wasm state.
 2. At every live synchronization point, advance both sides. A `Move` consists of one or more genuine single-thread MIR scheduling steps. Wasm takes one step plus a finite delay. Every intervening step decreases the remaining delay. `Pending` requires the memory image where the delay ends. Intermediate instructions may temporarily change memory.
 3. For any fuel, `explains` gives a reachable MIR state and a pending synchronization or a matching terminal state. Invalid states, traps and stray results at command exit are excluded by this pure relation.
-4. For a normal return or host exit, `allowed` constructs a fair MIR run explaining the same status and empty observable trace. [Termination.antt](src/Termination.antt) also handles the finite trace of the single-write example. It requires evidence that memory and thread requests were never refused.
+4. For a normal return or host exit, `allowed` constructs a fair MIR run explaining the same status and empty observable trace. [Termination.antt](src/Termination.antt) also handles the finite trace of the single-write example. Its `finish_as` rule requires evidence that memory and thread requests were never refused. The more general `finish_counted` rule accepts a ledger covering all refusals.
 
 The [constant entry](src/Mir.antt) instantiates this relation at call, frame reservation, return and halt. Its [certificate](src/Lib.antt) also proves that the model reaches its expected outcome within 40 steps. A conditional result about exits alone would allow an infinite loop.
 
@@ -119,7 +119,7 @@ A pointer witness rules out overlap with any hole across the entire access. [Poi
 
 The compiler lowers `remap_pages` to an `(i64, i64, i64) → i64` call. Replay checks the pointer and both byte counts before the allocator rounds them. Moving can overwrite the old block before returning. [Placement.antt](src/Placement.antt) therefore looks ahead within the remaining budget to propose the result at call entry. Replay then executes every instruction and checks the actual result at the matching return depth.
 
-[ReplayMir.antt](src/ReplayMir.antt) schedules the compound MIR request once. On success the world reads the old bytes, releases the old mapping, maps the new block and writes the retained bytes. The proof carries disjointness through each operation. Bytes gained on growth are uninitialized in MIR. A zero result selects the refusal branch, which leaves the original world intact and emits no event. A refused initial `map_pages` request emits an event and still requires a separate rule.
+[ReplayMir.antt](src/ReplayMir.antt) schedules the compound MIR request once. On success the world reads the old bytes, releases the old mapping, maps the new block and writes the retained bytes. The proof carries disjointness through each operation. Bytes gained on growth are uninitialized in MIR. A zero result selects the refusal branch, which leaves the original world intact and emits no event. A refused initial `map_pages` request emits an event and uses a [separate rule](#checking-memory32-capacity-refusals).
 
 | Compiled example | Checked result with a 512-byte stack | First exit step |
 |---|---|---:|
@@ -128,6 +128,24 @@ The compiler lowers `remap_pages` to an `(i64, i64, i64) → i64` call. Replay c
 | [Refusal](../../../../tests/wasm/replay_refused.rt) | A 4 GiB request returns zero and the old pointer still reads 42 | 1,057 |
 
 [Memory.antt](src/Memory.antt) defines `memory.copy` using the original contents for both directions of overlap. [Machine.antt](src/Machine.antt) checks both ranges before writing, even for an empty copy. Tests reject a stale pointer after shrinkage, a one-byte error in the new size and a copy that loses the byte at offset 24. All three still produce exit 42 in WasmEdge.
+
+### Checking memory32 capacity refusals
+
+The [capacity example](../../../../tests/wasm/replay_capacity.rt) requests one byte above the runtime limit of 4,294,901,760 bytes, then 4 GiB. Both calls return null. The command exits with 42 when it observes both failures.
+
+```sh
+./wasm.sh verify-mir tests/wasm/replay_capacity.rt build/capacity.wasm --stack-size 512 \
+  --expect 42 --refused-map 4294901761 --refused-map 4294967296 --fuel 116
+./wasm.sh recheck-mir tests/wasm/replay_capacity.rt build/capacity.wasm --stack-size 512 \
+  --expect 42 --refused-map 4294901761 --refused-map 4294967296 --fuel 116
+```
+
+Supply one `--refused-map` for each request in execution order, using the original byte count. The report stores these counts in `refused_map_bytes`. This form supports direct exit replay, including requests loaded from statics. It requires every observed call to `wasi::pages::map` to return zero for an oversized request. Executions that reach `memory.grow`, mix successful and failed mappings, use call summaries, overflow or diverge remain outside this rule.
+
+- [Refusal.antt](src/Refusal.antt) observes the Wasm machine independently of MIR replay. It reads the operand at the named allocator call and waits for an explicit return at that depth. A nested return cannot supply the result. Losing the frame or ending with a pending request fails the check. [Loaded.antt](reference/src/Loaded.antt) checks the function name and signature at this index, file encoding, initial memory and compiler declarations.
+- [ReplayMir.antt](src/ReplayMir.antt) runs with a policy that permits nonempty histories. The MIR world must produce exactly the same sequence of `map_refused` events. The silent policy remains mandatory for the silent divergence proof.
+- Refusals enter the observable ledger on return, at steps 37 and 74 in this example. [The MIR budget](../../refinement/behavior/src/Budget.antt) rounds sizes to 4 KiB pages and excludes requests outside its address limit. The raw counts are checked before rounding. No host memory growth is requested on this path. These counts describe guest allocator refusals and make no claim about host exhaustion.
+- `Refusal.Refines` derives one fair MIR explanation for every nondecreasing unbounded sampling of the Wasm behavior. The ledger bounds the number of MIR refusals at each snapshot. Running observations may use MIR time zero. By the terminal observation at step 116 the full MIR trace and the independent meter agree. Tests reject a missing event, reversed order and a changed size with identical rounding.
 
 ### Counted loops and a complete function call
 
@@ -143,7 +161,7 @@ The [machine test](../../../../tests/wasm/machine.py) passes `--project-mir main
 
 [Packed.antt](src/Packed.antt) decodes these bytes into the function table used by the MIR machine. The test proposes the three helper IDs in discovery order. AnTT checks every lookup, including the IDs embedded in the calls, the entry, type terms, parameters, result, all local types and the complete nested bodies. The injective layout for `count` maps MIR local 0 to Wasm local 0, return local 1 to slot 7 and locals 2 through 7 to slots 1 through 6. The unused scratch locals remain uninitialized. Wasm slot 8 holds the saved stack pointer.
 
-After the function rows, the projection prints each directly referenced static once as `["static", id, payload]` in discovery order. The limits are 32 functions and 32 statics with at most 4096 payload bytes per item. The decoder accepts a scalar subset with direct calls, `Entry::Start`, no generic parameters and at most 16 nested body levels including the outermost body. It also accepts the array and const terms, strict or wrapping scalar addition, the `repeat` intrinsic and the `Element` projection used by the dynamic-index fixture. For memory operations it accepts `with_storage`, `store`, `address_of` and `load` on direct dereferences or that one computed element form. Unsupported tags, malformed lengths and trailing bytes fail the lookup.
+After the function rows, the projection prints each directly referenced static once as `["static", id, payload]` in discovery order. The limits are 32 functions and 32 statics with at most 4096 payload bytes per item. The decoder accepts a scalar subset with direct calls, `Entry::Start`, no generic parameters and at most 16 nested body levels including the outermost body. It also accepts the array and const terms, strict or wrapping scalar addition, the `repeat`, `expose_provenance`, `map_pages`, `unmap_pages` and `remap_pages` intrinsics and the `Element` projection used by the dynamic-index fixture. For memory operations it accepts `with_storage`, `store`, `address_of` and `load` on direct dereferences or that one computed element form. Unsupported tags, malformed lengths and trailing bytes fail the lookup.
 
 ### Checking against the compiler's MIR semantics
 
@@ -572,7 +590,8 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] Replay whole-block release and reuse at the same address with fresh provenance.
 - [x] [Replay remapping](#resizing-and-moving-a-mapping) with and without relocation, including refusal.
 - [x] [Release part of a mapping](#releasing-part-of-a-mapping) and preserve the original provenance of remaining pages through reuse.
-- [ ] Cover observable mapping failures and the higher-level heap allocator.
+- [x] [Account for observable capacity refusals](#checking-memory32-capacity-refusals) before host growth, including multiple requests and static operands.
+- [ ] Relate actual host growth requests to the MIR usage budget, cover mixed outcomes and verify the higher-level heap allocator.
 - [x] [Observe the whole pure execution](#observing-the-full-execution) through one fair MIR run for every nondecreasing, unbounded sampling of the Wasm machine.
 - [x] [Prove silent divergence](#proving-silent-divergence) for productive serial invariants, including replayed cycles with branching, calls and live memory.
 - [ ] Define how other traps, resource refusals, observable infinite executions and scheduling relate to MIR. Restrict claims to supported programs until the serial scheduler can justify the required progress properties.
