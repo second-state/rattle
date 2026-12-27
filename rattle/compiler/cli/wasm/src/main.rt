@@ -4,7 +4,7 @@
 //! `wasm MIR...` takes the options of `link`, and writes a module that runs the crate's `main`.
 //! Each `--export PATH` among them makes a function of the crate one that the host can call by its name.
 //! With an export, the crate needs no `main`.
-//! `wasm --project-mir PATH` prints packed functions, statics, named types and impls.
+//! `wasm --project-mir PATH` prints packed functions, statics with addresses, named types and impls.
 //! `wasm-witness` also prints the MIR projection for the external checker. Neither step proves it.
 
 #![targets("x86_64-linux")]
@@ -135,7 +135,7 @@ fn write_module(
         None
     };
     let main = if has_main { Some(main) } else { None };
-    let module = wasm::compile(&units, main, &found, &options).map_err(|message| {
+    let (module, addresses) = wasm::compile_with_addresses(&units, main, &found, &options).map_err(|message| {
         // A crate without a `main` has no allocator unless it names one.
         let advice = if has_main { "" } else { messages::allocator_advice("alloc::alloc::") };
         if message.ends_with("in `alloc::alloc::resize`") || message.contains("in `alloc::alloc::take") {
@@ -156,7 +156,12 @@ fn write_module(
             println!("[\"impl\", {id}, {bytes:?}]");
         }
         for (id, bytes) in projection.statics {
-            println!("[\"static\", {id}, {bytes:?}]");
+            if let Some(address) = addresses.get(&ItemId::from_bits(id)) {
+                println!("[\"static\", {id}, {bytes:?}, {address}]");
+            } else {
+                // A folded branch may never have asked for this object.
+                println!("[\"static\", {id}, {bytes:?}]");
+            }
         }
     }
     Ok(())

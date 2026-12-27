@@ -35,7 +35,7 @@ from RattleWasm.ReplayEvent use Action, Transfer, idle, move, reject, wait
 from RattleWasm.ReplayMir use Separated, tracing
 from RattleWasm.Serial use moves, recorded
 from RattleWasm.Simulation use Exits, Move, host, success
-from RattleWasm.Statics use blocks, entry, first, initial, src, starts
+from RattleWasm.Statics use Locations, blocks, entry, first, initial, src, starts
 from RattleWasm.Status use expected
 from RattleWasm.Timeline use Covers, Schedule, allowed, batch, next, pause, stop
 from native.Bool use eqb, leb, ltb
@@ -473,18 +473,19 @@ prove_from mode src entries code index s m ticks n sizes total bound started apa
 
 -- Use the same loader for commands with or without projected statics.
 pub prove :
-    (mode : Basis) (entries : Table) (main stack : ℕ) (items : List Item) (code : Image)
-    (root pages : ℕ) (segments : Segments) (index : Hooks) (ticks n : ℕ) (sizes : List ℕ)
-    (total : ℕ)
+    (mode : Basis) (entries : Table) (main stack : ℕ) (items : List Item) (locations : Locations)
+    (code : Image) (root pages : ℕ) (segments : Segments) (index : Hooks) (ticks n : ℕ)
+    (sizes : List ℕ) (total : ℕ)
     → n < 256
-    → initial entries main stack items ≡ loaded_memory (blocks entries main stack items)
-    → separate (blocks entries main stack items) ≡ true
+    → initial entries main stack items locations
+      ≡ loaded_memory (blocks entries main stack items locations)
+    → separate (blocks entries main stack items locations) ≡ true
     → let source = src entries main stack items in
       let s = entry code root stack pages segments in
       replay_with
           (tracing source.program)
           entries code ticks false infer
-          (first entries main stack items)
+          (first entries main stack items locations)
           s
         ≡ some (last n sizes)
       → outcome (run code ticks s) ≡ some (expected (1024 + stack) n)
@@ -492,13 +493,14 @@ pub prove :
       → audit mode source entries code index ticks s
           (settled [])
           idle 0
-          (first entries main stack items)
+          (first entries main stack items locations)
         ≡ some (last n sizes)
       → Execution mode source code index s ticks n sizes total
-prove mode entries main stack items code root pages segments index ticks n sizes total bound loaded
-      apart checked observed measured audited =
+prove mode entries main stack items locations code root pages segments index ticks n sizes total
+      bound loaded apart checked observed measured audited =
     let s = entry code root stack pages segments in
     prove_from mode (src entries main stack items) entries code index s
-      (first entries main stack items) ticks n sizes total bound
-      (starts entries main stack items loaded) (disjoint (blocks entries main stack items) apart)
-      checked (exit_of (run code ticks s) n (rw observed (gives (1024 + stack) n))) measured audited
+      (first entries main stack items locations) ticks n sizes total bound
+      (starts entries main stack items locations loaded)
+      (disjoint (blocks entries main stack items locations) apart) checked
+      (exit_of (run code ticks s) n (rw observed (gives (1024 + stack) n))) measured audited

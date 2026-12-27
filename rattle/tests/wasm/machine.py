@@ -929,7 +929,44 @@ def check_recursion(theory):
         print("AnTT rejected a changed MIR or Wasm decrement even on the inactive branch.")
 
 
+def check_static_addresses(theory):
+    # main discovers left before right, but the backend processes its
+    # pending functions in reverse. The u8 precedes the aligned u32.
+    with tempfile.TemporaryDirectory() as work:
+        source = ROOT / "tests/wasm/replay_static_calls.rt"
+        module = Path(work) / "calls.wasm"
+        table, rows = compile_tables(source, module, 512)
+        if list(rows.locations.values()) != [1540, 1536]:
+            raise SystemExit("expected reverse static discovery order")
+        verify_statics(theory, module, table, rows, 512, 42, budget=58, source=source)
+
+        # The legacy format carries no placement hints. The inferred
+        # declaration order must fail the initial image comparison here.
+        claim = static_claim(module, table, dict(rows), 512, 42)
+        (theory / "Lib.antt").write_text(claim.split("abbrev launch : State")[0])
+        reference.expect_failure(theory, "agrees")
+
+        first = next(iter(rows.locations))
+        for base in [1536, 1538, 1024]:
+            rows.locations[first] = base
+            claim = static_claim(module, table, rows, 512, 42)
+            (theory / "Lib.antt").write_text(claim.split("apart : Data.separate")[0])
+            reference.expect_failure(theory, "initialized")
+        print("AnTT refused overlapping, misaligned and below-stack-top static placements.")
+
+        for base in [True, -1, 2**32, None, "1540"]:
+            try:
+                projected_tables(json.dumps([1, [0] * 4]) + "\n" +
+                                 json.dumps(["static", first, list(rows[first]), base]))
+            except ValueError as error:
+                if "invalid static address" not in str(error):
+                    raise
+            else:
+                raise SystemExit("invalid static address accepted")
+
+
 def check_initializers(theory):
+    check_static_addresses(theory)
     with tempfile.TemporaryDirectory() as work:
         module = Path(work) / "loaded.wasm"
         for name, ticks, count in [

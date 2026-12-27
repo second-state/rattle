@@ -39,6 +39,7 @@ pub use literal_write::literal_write;
 use mir::{IntTy, Ty};
 use module::{Defined, Module, PAGE};
 use program::Program;
+use std::collections::HashMap;
 pub use write_all::write_all;
 
 pub struct Options {
@@ -154,6 +155,17 @@ pub fn compile(
     exports: &[Export],
     options: &Options,
 ) -> Result<Vec<u8>, String> {
+    compile_with_addresses(units, main, exports, options).map(|(bytes, _)| bytes)
+}
+
+/// The same compilation with the memory32 addresses assigned to statics.
+/// The replay checker uses these as placement hints for the MIR loader.
+pub fn compile_with_addresses(
+    units: &[Unit],
+    main: Option<ItemId>,
+    exports: &[Export],
+    options: &Options,
+) -> Result<(Vec<u8>, HashMap<ItemId, u32>), String> {
     let (program, items) = (
         Program::new(units),
         program::items_of(units, options.limits),
@@ -254,7 +266,7 @@ pub fn compile(
         least_memory: memory_end.div_ceil(PAGE) as u32,
         stack_pointer: stack_top as u32,
     };
-    Ok(module.encode())
+    Ok((module.encode(), std::mem::take(&mut shared.static_addresses)))
 }
 
 const MOST_STACK_BYTES: u64 = 1 << 30;

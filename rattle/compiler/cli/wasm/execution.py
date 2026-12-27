@@ -148,14 +148,27 @@ def disassemble(module):
 DECLARATION_TAGS = {"type": 0, "impl": 1, "static": 3}
 
 
+class Declarations(dict):
+    """Keep placement hints separate from the bytes checked by both MIR parsers."""
+
+    def __init__(self):
+        super().__init__()
+        self.locations = {}
+
+
 def projected_tables(output):
     """Only numeric data from the compiler can enter a proof."""
-    functions, declarations = {}, {}
+    functions, declarations = {}, Declarations()
     counts = dict.fromkeys(DECLARATION_TAGS, 0)
     for line in output.splitlines():
         row = json.loads(line)
         if not isinstance(row, list):
             raise ValueError("invalid MIR projection row")
+        address = None
+        if len(row) == 4 and row[0] == "static":
+            address = row.pop()
+            if type(address) is not int or not 0 <= address < 2**32:
+                raise ValueError("invalid static address")
         if len(row) == 3 and isinstance(row[0], str) and row[0] in DECLARATION_TAGS:
             table = declarations
             kind, key, payload = row
@@ -176,6 +189,8 @@ def projected_tables(output):
         if kind and (len(payload) < 5 or payload[4] != DECLARATION_TAGS[kind]):
             raise ValueError("unexpected packed declaration tag")
         table[key] = bytes(payload)
+        if address is not None:
+            declarations.locations[key] = address
     if not 1 <= len(functions) <= 32:
         raise ValueError("expected 1 to 32 projected MIR functions")
     return functions, declarations
@@ -350,7 +365,8 @@ def static_input(module, table, declarations, stack, *, binary=None, watch_maps=
         segments.append(f"({int(address) % (1 << 32)}, {reference.literal(payload)})")
     rows = [f"({key}, {reference.literal(data)})" for key, data in declarations.items()]
     args = f"entries {main} {stack} items"
-    loaded = f"bytes entries rows {main} {stack} items program {entry} {pages} segments labels"
+    locations = [f"({key}, {base})" for key, base in getattr(declarations, "locations", {}).items()]
+    loaded = f"bytes entries rows {main} {stack} items locations program {entry} {pages} segments labels"
     common = """use Rattle.mir.specs.Constants
 from RattleWasm.Packed use Item
 from RattleMemory.Result use done
@@ -365,6 +381,9 @@ use RattleWasmReference.Loaded
 """ + header + f"""
 abbrev rows : Table
 rows = {reference.literal(rows)}
+
+abbrev locations : Statics.Locations
+locations = {reference.literal(locations)}
 
 abbrev segments : Segments
 segments = {reference.literal(segments)}
@@ -387,16 +406,16 @@ declared : Loaded.declarations rows ≡ some items
     Parser.i64 Parser.option Parser.pair Grammar.type_definition Grammar.repr
 declared = refl
 
-initialized : Statics.initial {args} ≡ done (Statics.blocks {args})
+initialized : Statics.initial {args} locations ≡ done (Statics.blocks {args} locations)
 initialized = refl
 
-apart : Data.separate (Statics.blocks {args}) ≡ true
+apart : Data.separate (Statics.blocks {args} locations) ≡ true
 apart = refl
 
 fits : Data.valid {1024 + stack} {pages} segments ≡ true
 fits = refl
 
-agrees : sync (Statics.first {args}) (Data.load (empty {pages}) segments) ≡ true
+agrees : sync (Statics.first {args} locations) (Data.load (empty {pages}) segments) ≡ true
 agrees = refl
 
 abbrev launch : State
@@ -432,7 +451,7 @@ def mapping_check(args, expected, growth):
     for _ in cuts:
         proof = f"({tactic},\n        {proof})"
     return f"""ReplayRange.checked (tracing (Statics.src {args}).program) entries program ticks false infer
-    (Statics.first {args}) launch (Refusal.last {expected} sizes) {reference.literal(cuts)}
+    (Statics.first {args} locations) launch (Refusal.last {expected} sizes) {reference.literal(cuts)}
     {proof}"""
 
 
@@ -455,7 +474,7 @@ abbrev sizes : List ℕ
 sizes = {reference.literal(sizes)}
 
 checked : replay_with (tracing (Statics.src {args}).program) entries program ticks false infer
-    (Statics.first {args}) launch ≡ some (Refusal.last {expected} sizes)
+    (Statics.first {args} locations) launch ≡ some (Refusal.last {expected} sizes)
 unfolding RattleTrees.Tree.iterate
 checked = {mapping_check(args, expected, growth)}
 
@@ -469,12 +488,12 @@ measured : Refusal.meter program page_mapper launch (Refusal.settled []) ticks �
 measured = refl
 
 audited : Refusal.audit {basis} (Statics.src {args}) entries program page_mapper ticks launch
-    (Refusal.settled []) idle 0 (Statics.first {args}) ≡ some (Refusal.last {expected} sizes)
+    (Refusal.settled []) idle 0 (Statics.first {args} locations) ≡ some (Refusal.last {expected} sizes)
 unfolding RattleTrees.Tree.iterate
 audited = simp (pure-bind, root-bind, root-node, root-generate) steps 32000000
 
 certificate : Refusal.Execution {basis} (Statics.src {args}) program page_mapper launch ticks {expected} sizes {growth}
-certificate = Refusal.prove {basis} {args} program {entry} {pages} segments page_mapper ticks {expected}
+certificate = Refusal.prove {basis} {args} locations program {entry} {pages} segments page_mapper ticks {expected}
     sizes {growth} omega initialized apart checked observed measured audited
 
 sample : Loaded.Refusals {loaded} {basis} page_mapper ticks {expected} sizes {growth}
@@ -506,9 +525,9 @@ def static_claim(module, table, declarations, stack, expected, *, cycle=None, bu
     entry, main, _, header, pages, loaded = static_input(module, table, declarations, stack, binary=binary)
     args = f"entries {main} {stack} items"
     common = header + duration_input(budget)
-    proof = f"""(Statics.src {args}) (Statics.policy {args}) entries program (Statics.first {args}) launch"""
-    start = f"""(Statics.starts {args} initialized) (Data.disjoint (Statics.blocks {args}) apart)"""
-    replay = f"replay_with (Statics.policy {args}) entries program ticks false infer (Statics.first {args}) launch"
+    proof = f"""(Statics.src {args}) (Statics.policy {args}) entries program (Statics.first {args} locations) launch"""
+    start = f"""(Statics.starts {args} locations initialized) (Data.disjoint (Statics.blocks {args} locations) apart)"""
+    replay = f"replay_with (Statics.policy {args}) entries program ticks false infer (Statics.first {args} locations) launch"
     if cycle:
         prefix, period = cycle
         result = "diverges"
@@ -547,7 +566,7 @@ before_trap = refl
 observed : outcome (run program duration launch) ≡ some trap
 observed = refl
 
-certificate : Trap.OverflowFrom (Statics.src {args}) (Statics.first {args}) program launch ticks
+certificate : Trap.OverflowFrom (Statics.src {args}) (Statics.first {args} locations) program launch ticks
 certificate = Trap.prove_from {proof} ticks infer {start} checked
 """
     else:
@@ -567,7 +586,7 @@ observed : outcome (run program duration launch) ≡ some (expected {1024 + stac
 observed = refl
 
 certificate : ExecutionFrom (Statics.src {args}) {stack} program launch duration
-certificate = (Statics.prove {args} program {entry} {pages} segments {expected} duration
+certificate = (Statics.prove {args} locations program {entry} {pages} segments {expected} duration
     omega initialized apart checked observed).0
 """
     return claim + static_sample(loaded, result)
@@ -583,9 +602,9 @@ def summary_claim(module, table, stack, expected, *, budget=512, binary=None, st
         entry, main, bodies, header, _, loaded = static_input(module, table, statics, stack, binary=binary)
         args = f"entries {main} {stack} items"
         src = f"(Statics.src {args})"
-        first = f"(Statics.first {args})"
+        first = f"(Statics.first {args} locations)"
         policy = f"(Statics.policy {args})"
-        began = f"(Statics.starts {args} initialized) (Data.disjoint (Statics.blocks {args}) apart)"
+        began = f"(Statics.starts {args} locations initialized) (Data.disjoint (Statics.blocks {args} locations) apart)"
         check = f"Summary.check_with {policy} entries plan false {first} launch"
         result = "certificate"
         sample = static_sample(loaded, "overflow_from" if overflow else "returns_from")

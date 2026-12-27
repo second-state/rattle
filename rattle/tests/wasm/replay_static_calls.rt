@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: Apache-2.0
+
+static LEFT: u32 = 23;
+static RIGHT: u8 = 19;
+
+fn left() -> u8 {
+    LEFT as u8
+}
+
+fn right() -> u8 {
+    RIGHT
+}
+
+fn main() -> u8 {
+    left() + right()
+}

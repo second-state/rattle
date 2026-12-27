@@ -21,7 +21,7 @@ from RattleWasm.PageBudget use Basis
 use RattleWasm.Refusal
 from RattleWasm.Replay use sync
 from RattleWasm.Simulation use Exits
-from RattleWasm.Statics use attach, blocks, decoded, entry, first, initial, src
+from RattleWasm.Statics use Locations, attach, blocks, decoded, entry, first, initial, src
 from RattleWasmReference use Aligned, same_source, source
 from native.Bool use eqb
 from std.Bool use true
@@ -40,17 +40,21 @@ read row = elim (read_all format row.1) [
 abbrev pub declarations : Table → Option (List Item)
 declarations = traverse read
 
-mod _ (bytes : Bytes) (entries rows : Table) (main stack : ℕ) (items : List Item) (code : Image)
-    (root pages : ℕ) (segments : Segments) (labels : List Bytes) where
+mod _ (bytes : Bytes) (entries rows : Table) (main stack : ℕ) (items : List Item)
+    (locations : Locations) (code : Image) (root pages : ℕ) (segments : Segments)
+    (labels : List Bytes) where
   pub record Checked (claim : Source → Type 0) : Type 0 where
     pub emitted : with_data code root stack pages segments labels ≡ some bytes
     pub aligned : Aligned entries
     pub packed : decoded rows ≡ some items
     pub declared : declarations rows ≡ some items
-    pub initialized : initial entries main stack items ≡ done (blocks entries main stack items)
-    pub apart : separate (blocks entries main stack items) ≡ true
+    pub initialized :
+        initial entries main stack items locations
+        ≡ done (blocks entries main stack items locations)
+    pub apart : separate (blocks entries main stack items locations) ≡ true
     pub fits : valid (1024 + stack) pages segments ≡ true
-    pub agrees : sync (first entries main stack items) (load (empty pages) segments) ≡ true
+    pub agrees :
+        sync (first entries main stack items locations) (load (empty pages) segments) ≡ true
     pub behavior : claim (attach items (source entries main stack))
 
   abbrev Verification : (Source → Type 0) → Type 0
@@ -59,10 +63,11 @@ mod _ (bytes : Bytes) (entries rows : Table) (main stack : ℕ) (items : List It
       → Aligned entries
       → decoded rows ≡ some items
       → declarations rows ≡ some items
-      → initial entries main stack items ≡ done (blocks entries main stack items)
-      → separate (blocks entries main stack items) ≡ true
+      → initial entries main stack items locations
+        ≡ done (blocks entries main stack items locations)
+      → separate (blocks entries main stack items locations) ≡ true
       → valid (1024 + stack) pages segments ≡ true
-      → sync (first entries main stack items) (load (empty pages) segments) ≡ true
+      → sync (first entries main stack items locations) (load (empty pages) segments) ≡ true
       → claim (src entries main stack items)
       → Checked claim
 

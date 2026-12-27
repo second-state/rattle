@@ -30,7 +30,7 @@ from RattleWasm.ReplayMir use Policy, serial
 from RattleWasm.Simulation use last
 from RattleWasm.Status use expected
 from RattleWasm.Unary use store
-from native.Bool use eqb
+from native.Bool use eqb, leb
 from std.Bool use cond, false, true
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
@@ -81,6 +81,17 @@ addresses p at (item ∷ more) id =
           cond (eqb id item.id) base (addresses p (base + l.size) more id)
     ]
 
+-- Explicit bases can account for runtime objects between statics. A
+-- below-stack hint becomes a null placement, which MIR cannot allocate.
+-- Without a hint, use the aligned layout in declaration order.
+abbrev pub Locations : Type 0
+Locations = List (ℕ × ℕ)
+
+abbrev locate : ℕ → Locations → (ℕ → ℕ) → ℕ → ℕ
+locate _ [] fallback id = fallback id
+locate top ((key, base) ∷ more) fallback id =
+    cond (eqb key id) (cond (leb top base) base 0) (locate top more fallback id)
+
 abbrev pub entry : Image → ℕ → ℕ → ℕ → Segments → Wasm
 entry code root stack pages segments =
     launch code (store (1024 + stack) 1024 [] (load (empty pages) segments)) root
@@ -92,34 +103,36 @@ mod _ (entries : Table) (main stack : ℕ) (items : List Item) where
   abbrev pub policy : Policy src.program
   policy = serial src.program
 
-  abbrev places : Placement x86_64
-  places = record {
-    of_static = addresses src.program (1024 + stack) (globals items);
-    of_nans = λ _. 0;
-    of_function = λ _ _. (0, omega);
-    of_table = λ _ _. (0, omega);
-  }
+  mod _ (locations : Locations) where
+    abbrev places : Placement x86_64
+    places = record {
+      of_static =
+          locate (1024 + stack) locations (addresses src.program (1024 + stack) (globals items));
+      of_nans = λ _. 0;
+      of_function = λ _ _. (0, omega);
+      of_table = λ _ _. (0, omega);
+    }
 
-  abbrev pub initial : Result Memory
-  initial = initial_memory src.program places
+    abbrev pub initial : Result Memory
+    initial = initial_memory src.program places
 
-  abbrev pub blocks : Memory
-  blocks = elim initial [ done mem ↦ mem | _ ↦ [] ]
+    abbrev pub blocks : Memory
+    blocks = elim initial [ done mem ↦ mem | _ ↦ [] ]
 
-  abbrev pub first : State
-  first = running [ new_thread (entry_call main) ] (record world { memory = blocks })
+    abbrev pub first : State
+    first = running [ new_thread (entry_call main) ] (record world { memory = blocks })
 
-  pub starts : initial ≡ done blocks → StartsIn src first
-  starts ok = (places, rw ok refl)
+    pub starts : initial ≡ done blocks → StartsIn src first
+    starts ok = (places, rw ok refl)
 
-  pub prove : (code : Image) (root pages : ℕ) (segments : Segments) (n ticks : ℕ)
-      → n < 256
-      → initial ≡ done blocks
-      → separate blocks ≡ true
-      → let s = entry code root stack pages segments in
-        replay_with policy entries code ticks false infer first s ≡ some (last n)
-        → outcome (run code ticks s) ≡ some (expected (1024 + stack) n)
-        → (exec : ExecutionFrom src stack code s ticks) × (exec.code ≡ n)
-  prove code root pages segments n ticks bound loaded apart =
-      prove_from src policy entries stack code (entry code root stack pages segments) first n ticks
-        infer bound (starts loaded) (disjoint blocks apart)
+    pub prove : (code : Image) (root pages : ℕ) (segments : Segments) (n ticks : ℕ)
+        → n < 256
+        → initial ≡ done blocks
+        → separate blocks ≡ true
+        → let s = entry code root stack pages segments in
+          replay_with policy entries code ticks false infer first s ≡ some (last n)
+          → outcome (run code ticks s) ≡ some (expected (1024 + stack) n)
+          → (exec : ExecutionFrom src stack code s ticks) × (exec.code ≡ n)
+    prove code root pages segments n ticks bound loaded apart =
+        prove_from src policy entries stack code (entry code root stack pages segments) first n
+          ticks infer bound (starts loaded) (disjoint blocks apart)

@@ -141,7 +141,7 @@ pub(crate) struct Generator<'a> {
     used_methods: HashMap<ItemId, Vec<u32>>,
     watchers: HashMap<ItemId, Vec<u32>>,
 
-    static_addresses: HashMap<ItemId, u32>,
+    pub(crate) static_addresses: HashMap<ItemId, u32>,
     unwritten_statics: Vec<ItemId>,
     /// Where all thread locals are, one after another, and how many bytes they take.
     thread_locals: Option<(u32, u32)>,
