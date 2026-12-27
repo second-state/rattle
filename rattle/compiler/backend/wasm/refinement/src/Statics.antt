@@ -26,7 +26,7 @@ from RattleWasm.Module use Segments
 from RattleWasm.Packed use Table, decode_static
 from RattleWasm.Placement use infer
 from RattleWasm.Replay use prove_from, replay_with
-from RattleWasm.ReplayMir use Policy, lookups
+from RattleWasm.ReplayMir use Policy, serial
 from RattleWasm.Simulation use last
 from RattleWasm.Status use expected
 from RattleWasm.Unary use store
@@ -67,7 +67,7 @@ mod _ (entries : Table) (main stack : ℕ) (items : List Static) where
   src = attach items (source entries main stack)
 
   abbrev pub policy : Policy src.program
-  policy = lookups src.program 32
+  policy = serial src.program
 
   abbrev places : Placement x86_64
   places = record {

@@ -127,13 +127,23 @@ exposed (running [ at_node (choose _ _) _ ] _) _ = refl
 exposed (running [ at_node fault _ ] _) _ = refl
 exposed _ _ = refl
 
+-- Evaluate the current Wasm state once before rewriting a suspended MIR
+-- node. Otherwise each use of the state may replay every earlier step.
+abbrev force : Wasm → (Wasm → Option State) → Option State
+force (active st f back) next = next (active st f back)
+force s next = next s
+
+forced : (s : Wasm) (next : Wasm → Option State) → force s next ≡ next s
+forced (active _ _ _) _ = refl
+forced _ _ = refl
+
 -- Only a previous segment can pay for a delay. At the initial state the
 -- first Wasm step must coincide with the first real MIR scheduling step.
 abbrev walk : {p : Program} → Policy p → Table → Image → ℕ → Bool → Wasm → Cursor → Option State
 walk _ _ _ zero _ _ (cursor idle infer m) = some m
 walk _ _ _ zero _ _ (cursor idle (supplied []) m) = some m
 walk _ _ _ zero _ _ _ = none
-walk policy entries code (suc n) delay s (cursor pending bases m) =
+walk policy entries code (suc n) delay st (cursor pending bases m) = force st λ s.
     let tick = expose m λ current.
       follow policy.take delay bases current s (action entries code bases current s pending) in
     bind tick (walk policy entries code n true (step code s))
@@ -246,7 +256,7 @@ mod _ {p : Program} {code : Image} (c : Continuation p code) where
         let plan = action entries code bases m s pending in
         join delay (
           extend bases m end s delay (walk policy entries code n true later) plan apart
-            (rw (exposed m _) at ok)
+            (rw (forced s _, exposed m _) at ok)
             λ left bs x d accepted. continue entries n true left bs x later end d accepted tail)
 
     pub prefix :
@@ -267,7 +277,7 @@ mod _ {p : Program} {code : Image} (c : Continuation p code) where
         let later = step code s in
         let plan = action entries code bases m s idle in
         extend bases m end s false (walk policy entries code n true later) plan apart
-          (rw (exposed m _) at ok)
+          (rw (forced s _, exposed m _) at ok)
           λ left bs x d accepted. continue entries n true left bs x later end d accepted tail
 
 pub prepend :

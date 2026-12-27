@@ -4,7 +4,7 @@
 -- taken nor the number of recursive calls is supplied by the witness.
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
 from RattleDenotation.Operations use call as invoke, on_world, plain
-from RattleLanguage.MemoryOp use allocate_stack, load, map_pages, store
+from RattleLanguage.MemoryOp use allocate_stack, load, map_pages, store, unmap_pages
 from RattleLanguage.Syntax use Ty, u16, u32, u64, u8
 from RattleLanguage.Types use Concrete, scalar
 from RattleLanguage.Value use Value, bool, int, ptr, to_bits, unit
@@ -129,7 +129,7 @@ access _ _ _ _ _ = false
 -- lowest address. The MIR world performs the whole request once. The
 -- rest of the copy must finish before the next synchronization point.
 pub data Transfer : Type 0 where
-  idle mapping : Transfer
+  idle mapping releasing : Transfer
   copying : (writes : Bool) (address remaining : ℕ) → Transfer
 
 abbrev chunk : ℕ → ℕ
@@ -202,6 +202,23 @@ begin_map code f size = elim f.code [
   | _ ↦ cond (quiet f.code) (wait idle) reject
 ]
 
+-- The runtime writes free-list metadata over the released block.
+-- Schedule the MIR release at the call, while the old bytes still agree.
+abbrev begin_unmap : Image → Frame → Bases → ℕ → ℕ → Action
+begin_unmap code f bases address size = elim f.code [
+  | call i ∷ _ ↦ elim (get_elem? code i) [
+    | some fn ↦ elim (signature fn) [
+      | some ([ i64_local, i64_local ], []) ↦ elim f.stack [
+        | n ∷ base ∷ _ ↦ cond (eqb n size && eqb base address) (move 0 bases releasing) reject
+        | _ ↦ reject
+      ]
+      | _ ↦ reject
+    ]
+    | none ↦ reject
+  ]
+  | _ ↦ cond (quiet f.code) (wait idle) reject
+]
+
 abbrev located : Bases → ℕ → Action
 located infer address = move address infer idle
 located (supplied (base ∷ rest)) address =
@@ -220,11 +237,14 @@ end_map f bases = elim f.code [
 abbrev decide_next : Table → Image → Thread → Frame → Bases → List ℕ → Transfer → Action
 decide_next _ code (at_node (op (inl (on_world (plain (map_pages size)))) _) _) f _ _ idle =
     begin_map code f size
+decide_next _ code (at_node (op (inl (on_world (plain (unmap_pages pointer size)))) _) _) f bases _
+      idle =
+    begin_unmap code f bases pointer.address size
 decide_next entries code t f bases proposal idle =
     cond (ready entries code t f) (placed t bases proposal) (cond (quiet f.code) (wait idle) reject)
 decide_next _ _ _ f bases _ (copying writes address size) =
     part f writes address size (move 0 bases) idle
-decide_next _ _ _ _ _ _ mapping = reject
+decide_next _ _ _ _ _ _ _ = reject
 
 abbrev pub decide : Table → Image → Thread → Frame → List Frame → Bases → List ℕ → Transfer → Action
 decide entries code (at_node node ks) f back bases proposal pending =
@@ -235,6 +255,10 @@ decide entries code (at_node node ks) f back bases proposal pending =
       | mapping ↦
           cond (eqb actual (suc depth)) (end_map f bases)
             (cond (leb (suc depth) actual) (wait mapping) reject)
+      | releasing ↦
+          cond (eqb actual (suc depth))
+            (elim f.code [ return ∷ _ ↦ wait idle | _ ↦ wait releasing ])
+            (cond (leb (suc depth) actual) (wait releasing) reject)
       | idle ↦
           cond (eqb depth actual) (decide_next entries code t f bases proposal (request t)) reject
       | copying writes address size ↦

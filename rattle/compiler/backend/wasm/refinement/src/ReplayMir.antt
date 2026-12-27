@@ -133,8 +133,8 @@ pub record Policy (p : Program) : Type 0 where
       → take base m ≡ some after
       → Batch p m after × (Separated m → Separated after)
 
-abbrev pub serial : (p : Program) → Policy p
-serial p = record {
+abbrev pub single_turn : (p : Program) → Policy p
+single_turn p = record {
   take = advance p;
   sound = λ base m after ok.
       let tick = subst (Advances p m) ok (advances p base m) in (one tick.0, tick.1);
@@ -161,7 +161,7 @@ mod _ (p : Program) where
       → advance p base m ≡ some end
       → Preserved first end
   extend first m end base prior ok =
-      let tick = (serial p).sound base m end ok in
+      let tick = (single_turn p).sound base m end ok in
       (append prior.0 tick.0, λ apart. tick.1 (prior.1 apart))
 
   pub resolves : (n : ℕ) (first m end : State)
@@ -185,5 +185,12 @@ mod _ (p : Program) where
     take = λ base m. bind (advance p base m) (resolve n);
     sound = λ base m end ok.
         let first = bind_found (advance p base m) (resolve n) ok in
-        let tick = (serial p).sound base m first.0 first.1 in resolves n m first.0 end tick first.2;
+        let tick = (single_turn p).sound base m first.0 first.1 in
+        resolves n m first.0 end tick first.2;
   }
+
+-- Table reservations and static lookups need not have their own
+-- instructions. This applies even to a command with no static data,
+-- e.g. when array types occur before a runtime call.
+abbrev pub serial : (p : Program) → Policy p
+serial p = lookups p 32

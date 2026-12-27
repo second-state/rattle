@@ -252,7 +252,7 @@ def replay_claim(module, table, stack, expected, *, budget=512, override=None, b
 checked : replay (source entries {main} {stack}).program entries program ticks false bases
     (Entry.initial {main}) (initial program {entry} {stack}) ≡ some (last {expected})
 unfolding RattleTrees.Tree.iterate
-checked = simp (pure-bind, root-bind, root-node, root-generate) steps 32000000
+checked = simp (pure-bind, root-bind, root-node, root-generate)
 
 before_exit : outcome (run program (duration - 1) (initial program {entry} {stack})) ≡ none
 before_exit = refl

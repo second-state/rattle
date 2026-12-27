@@ -893,6 +893,34 @@ def check_mappings(theory):
         reference.expect_failure(theory, "observed", "certificate", "sample")
         print("AnTT charged the allocator's instructions to the replay budget.")
 
+    source = ROOT / "tests/wasm/replay_reuse.rt"
+    with tempfile.TemporaryDirectory() as work:
+        module = Path(work) / "reuse.wasm"
+        table = compile_projected(source, module, 512)
+        verify_replay(theory, module, table, 512, 42, budget=2048, exact=1778, source=source)
+        # Pin both allocator results. A different address could also yield zero.
+        same = replay_claim(module, table, 512, 42, budget=2048, override=[65536, 65536])
+        validate_claim(theory, module, same, set(), {"before_exit"})
+        # Use the old pointer in MIR's second array cast. Only its provenance
+        # differs. The address, bytes and complete Wasm execution stay the same.
+        [(main, payload)] = table.items()
+        cast = bytes([0, 6, 0, 0, 2, 0, 7])
+        if payload.count(cast) != 1:
+            raise SystemExit("missing second array cast in the page reuse fixture")
+        stale = {main: payload.replace(cast, bytes([0, 6, 0, 0, 1, 0, 7]))}
+        reject_replay(theory, replay_claim(module, stale, 512, 42, budget=2048),
+                      "the stale pointer at a reused address")
+        # Rounding to 4096 hides the wrong unmap size from WasmEdge.
+        original = module.read_bytes()
+        release = bytes.fromhex("20 00 42 20 10 04")
+        if original.count(release) != 1:
+            raise SystemExit("missing unmap call in the page reuse fixture")
+        other = module.with_name("short-unmap.wasm")
+        other.write_bytes(original.replace(release, bytes.fromhex("20 00 42 1f 10 04")))
+        check_modes(other, 42, trap=False)
+        reject_replay(theory, replay_claim(other, table, 512, 42, budget=2048),
+                      "a one-byte-short release")
+
 
 def check_replays(theory):
     check_mappings(theory)

@@ -90,6 +90,14 @@ These instruction rules cover fresh memory. The [runtime allocator](../../../../
 
 With 512 bytes of stack the first terminal step is 964. Tests reject a budget of 963, a different aligned address and an 8-byte MIR request paired with the same Wasm. Both requests round to the same allocation and produce exit 42. A failed request has an observable refusal event and falls outside pure command replay.
 
+The [reuse example](../../../../tests/wasm/replay_reuse.rt) writes 37 at offset 24, beyond the free list's 16 bytes of metadata. It releases the entire 32-byte block, requests 32 bytes again and adds 42 to the byte at the same offset.
+
+```sh
+./wasm.sh verify-mir tests/wasm/replay_reuse.rt build/reuse.wasm --stack-size 512 --expect 42 --fuel 2048
+```
+
+Replay checks the address and original size at entry to the `unmap_pages` call. It schedules the MIR release while the old bytes still agree, then follows the allocator through the matching return. The allocator can now write free-list metadata over the released bytes. At the second mapping the usual memory check requires zeroed bytes and MIR assigns a new block ID. The test pins both results to 65,536 and checks the exit at step 1,778. Using the old pointer in MIR or passing 31 to the Wasm release still gives the same Wasm result and fails replay. Partial releases that leave holes in a live block remain open.
+
 ### Counted loops and a complete function call
 
 [Countdown.antt](src/Countdown.antt) proves a loop rule by induction on the `u32` local read by a nonzero guard. Supply an invariant, show that the guard's boolean assignment preserves it and prove that the body reestablishes it with the counter decreased by one. The body has a fixed step count and must make MIR scheduling progress. The zero case exits after the guard and break. It extends an incoming MIR move without adding an artificial pause.
@@ -288,7 +296,7 @@ python3 -B tests/wasm/replay.py tests/wasm/replay_static_loop.rt --cycle 9 2
 
 - [Loaded.antt](reference/src/Loaded.antt) parses each packed declaration with the compiler's own format and checks the item ID against the projection. The [independent decoder](src/Packed.antt) must produce the same list of statics. It accepts scalar initializers and arrays of explicit or repeated scalars.
 - [Statics.antt](src/Statics.antt) proposes aligned addresses above the stack using the MIR type layouts. MIR's `initial_memory` checks the placement and builds the initial blocks, including access permissions. [Data.antt](src/Data.antt) applies the actual active segments to zero-filled memory in file order. The proof checks segment bounds, stack separation, block disjointness and every initialized byte before execution. Zero-filled objects may have no segment.
-- [ReplayMir.antt](src/ReplayMir.antt) allows a finite sequence of real MIR turns at a synchronization point. A Wasm load can encode the static address as an offset. Up to 32 consecutive type-table reservations and static lookups can therefore follow a turn without spending another Wasm instruction. Loads, stores, calls and frame reservations retain their own checks. The final theorem relates the entire file to the compiler's MIR semantics with the loaded statics attached.
+- [ReplayMir.antt](src/ReplayMir.antt) allows a finite sequence of real MIR turns at a synchronization point. A Wasm load can encode the static address as an offset. Up to 32 consecutive type-table reservations and static lookups can therefore follow a turn without spending another Wasm instruction. Commands without statics use the same policy because array types may also need table reservations. Loads, stores, calls and frame reservations retain their own checks. The final theorem relates the entire file to the compiler's MIR semantics with the loaded statics attached.
 
 The [recursive example](../../../../tests/wasm/replay_static_tree.rt) reads its depth from a static. At depth 2 the command returns 42 in 125 Wasm steps on a 64-byte stack. With 32 bytes it traps on step 44. Both outcomes use the same initialized states for direct replay and for [proved calls](#composing-replay-with-call-proofs). The [loop example](../../../../tests/wasm/replay_static_loop.rt) reads its condition once and then takes a static address on every iteration. The lookup is present in MIR even though only loop control remains in the Wasm body.
 
@@ -530,7 +538,8 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] [Load static declarations and active data segments](#loading-statics-and-active-data-segments) for ordinary compiled commands and match the initialized memory before replay.
 - [x] [Relate memory growth to fresh MIR mappings](#growing-linear-memory-and-mapping-fresh-pages), including the explicit refusal event.
 - [x] [Replay a successful page mapping](#replaying-a-compiled-page-mapping) through the ordinary compiler and runtime.
-- [ ] Cover released and reused pages, remapping, allocation failures and the higher-level heap allocator.
+- [x] Replay whole-block release and reuse at the same address with fresh provenance.
+- [ ] Cover partial release, remapping, allocation failures and the higher-level heap allocator.
 - [x] [Observe the whole pure execution](#observing-the-full-execution) through one fair MIR run for every nondecreasing, unbounded sampling of the Wasm machine.
 - [x] [Prove silent divergence](#proving-silent-divergence) for productive serial invariants, including replayed cycles with branching, calls and live memory.
 - [ ] Define how other traps, resource refusals, observable infinite executions and scheduling relate to MIR. Restrict claims to supported programs until the serial scheduler can justify the required progress properties.

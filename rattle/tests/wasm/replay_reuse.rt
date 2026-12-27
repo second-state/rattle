@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use core::operations;
+
+fn main() -> u8 {
+    unsafe {
+        let p = operations::map_pages(32);
+        // The free list only uses the first 16 bytes of a run.
+        (*(p as *mut [u8; 32]))[24] = 37;
+        operations::unmap_pages(p, 32);
+        let q = operations::map_pages(32);
+        (*(q as *mut [u8; 32]))[24] + 42
+    }
+}
