@@ -1,0 +1,121 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The shared budget grants 4 KiB guest pages. On memory32, one
+-- operating-system allocation request may reserve a whole Wasm page.
+-- Round only the cumulative mapped-byte ceiling at each observation.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, ◌/◌, ◌≤◌
+from RattleBehavior.Behavior use Allows, Behavior, Explanation, MayAsk, Snapshot, Source, all_asks
+from RattleBehavior.Budget use Resource, Usage, mapped_bytes, new_threads, unmappings, usage
+from RattleMachine.Machine use State, halted, is_asleep, running
+from RattleWasm.Observation use Samples, sample_of
+from std.Bool use false
+from std.Logic use ∥∥₁_map
+from std.Path use ap, fun_ext, refl, subst, ◌≡◌
+
+abbrev pub reserved : ℕ → ℕ
+reserved bytes = (bytes + 65535) / 65536 * 65536
+
+-- The smallest whole 4 KiB guest-page allowance that could fund this
+-- many host bytes under the memory32 ceiling.
+abbrev pub required : ℕ → ℕ
+required zero = 0
+required (suc n) = n / 65536 * 65536 + 4096
+
+pub sound : (actual budget : ℕ) → required actual ≤ budget → actual ≤ reserved budget
+sound zero _ _ = omega
+sound (suc n) budget enough = omega
+
+-- At whole guest-page budgets the test is also necessary. The extra
+-- space is bounded once for the run, independently of the call count.
+pub necessary :
+    (actual pages : ℕ) → actual ≤ reserved (pages * 4096) → required actual ≤ pages * 4096
+necessary zero _ _ = omega
+necessary (suc n) pages enough = omega
+
+pub overhead : (actual : ℕ) → actual ≤ required actual + 61440
+overhead zero = omega
+overhead (suc n) = omega
+
+first : required 65536 ≡ 4096
+first = refl
+
+second : required 131072 ≡ 69632
+second = refl
+
+pub data Basis : Type 0 where
+  exact host_pages : Basis
+
+abbrev pub charge : Basis → ℕ → ℕ
+charge exact n = n
+charge host_pages n = required n
+
+abbrev bill : Basis → Usage → Usage
+bill mode asks mapped_bytes = charge mode (asks mapped_bytes)
+bill _ asks resource = asks resource
+
+abbrev pub assess : Basis → Snapshot → Snapshot
+assess mode item = record item {
+  ledger = record item.ledger { asked = bill mode item.ledger.asked };
+}
+
+-- The raw behavior is retained. The bound concerns actual host requests
+-- and the same fair run and clock explaining the other observations.
+abbrev pub Ceiling : Source → State → Usage → Usage → Type 0
+Ceiling src (running ts w) prior requests =
+    let limit = prior mapped_bytes + all_asks src.config (is_asleep w) ts mapped_bytes in
+    (requests mapped_bytes ≤ reserved limit) × (requests mapped_bytes ≤ limit + 61440)
+Ceiling _ (halted _ _) _ _ = Unit
+
+pub record PageExplanation (src : Source) (observed : Behavior) : Type 0 where
+  pub witness : Explanation src (λ _ _. false) λ t. assess host_pages (observed t)
+  pub within : (t : ℕ)
+      → Ceiling src
+          (witness.run.state (witness.clock t))
+          (usage src.config witness.run (witness.clock t))
+          (observed t).ledger.asked
+
+abbrev pub Permits : Basis → Source → Behavior → Type 0
+Permits exact src observed = Allows src (λ _ _. false) observed
+Permits host_pages src observed = ∥ PageExplanation src observed ∥₁
+
+physical : (src : Source) (m : State) (prior asks : Usage)
+    → MayAsk src.config m prior (bill host_pages asks)
+    → Ceiling src m prior asks
+physical src (running ts w) prior asks ok =
+    let limit = prior mapped_bytes + all_asks src.config (is_asleep w) ts mapped_bytes in
+    (sound (asks mapped_bytes) limit (ok mapped_bytes),
+      omega (overhead (asks mapped_bytes), ok mapped_bytes))
+physical _ (halted _ _) _ _ _ = tt
+
+unchanged : (s : Snapshot) → assess exact s ≡ s
+unchanged s = ap (λ asked. record s { ledger = record s.ledger { asked = asked } }) (fun_ext same)
+  where
+    same : (r : Resource) → bill exact s.ledger.asked r ≡ s.ledger.asked r
+    same mapped_bytes = refl
+    same unmappings = refl
+    same new_threads = refl
+
+restore : (mode : Basis) (src : Source) (observed : Behavior)
+    → Allows src (λ _ _. false) (λ t. assess mode (observed t))
+    → Permits mode src observed
+restore exact src observed ok =
+    subst (Allows src λ _ _. false) (fun_ext λ t. unchanged (observed t)) ok
+restore host_pages src observed ok = ∥∥₁_map ok λ why. record {
+  witness = why;
+  within = λ t.
+      physical src (why.run.state (why.clock t)) (usage src.config why.run (why.clock t))
+        (observed t).ledger.asked (why.explains t).1;
+}
+
+pub sample : {mode : Basis} {src : Source} {body : Behavior}
+    → Allows src (λ _ _. false) (λ t. assess mode (body t))
+    → (observed : Behavior) → Samples body observed
+    → Permits mode src observed
+sample {mode} {src} ok observed view = restore mode src observed (
+    sample_of ok (λ t. assess mode (observed t))
+      (record {
+        clock = view.clock;
+        ordered = view.ordered;
+        unbounded = view.unbounded;
+        reads = λ n. ap (assess mode) (view.reads n);
+      }))

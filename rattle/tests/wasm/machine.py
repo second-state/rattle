@@ -942,18 +942,20 @@ def check_partial_release(theory):
 
 
 def verify_refusals(theory, module, table, stack, expected, sizes, *, budget, source, statics=None,
-                    growth=0, timeline=""):
-    claim = refusal_claim(module, table, stack, expected, sizes, growth=growth, budget=budget, statics=statics)
+                    growth=0, growth_budget="mir", timeline=""):
+    claim = refusal_claim(module, table, stack, expected, sizes, growth=growth, growth_budget=growth_budget,
+                          budget=budget, statics=statics)
     required = STATIC_CHECKS | {"before_exit", "measured", "audited"}
     if timeline:
         required.add("timeline")
         claim = ("from native.Bool use eqb\nfrom RattleBehavior.Budget use mapped_bytes, unmappings\n"
                  + claim + timeline)
-    modules = STATIC_MODULES | {"RattleWasm.Refusal", "RattleWasm.Timeline", "RattleWasm.ReplayRange"}
+    modules = STATIC_MODULES | {"RattleWasm.Refusal", "RattleWasm.Timeline", "RattleWasm.ReplayRange",
+                                "RattleWasm.PageBudget"}
     check_claim(theory, module, stack, claim, modules, required, source)
     check_modes(module, expected, trap=False)
     print(f"AnTT and WasmEdge agree for {source.stem}, exit {expected}. "
-          f"Checked map refusals {sizes} and {growth} bytes of growth requests.")
+          f"Checked map refusals {sizes} and {growth} growth bytes ({growth_budget} budget).")
     return claim
 
 
@@ -1024,6 +1026,18 @@ timeline = (refl, refl, refl, refl, refl, refl, refl, refl)
         table = compile_projected(source, module, 512)
         claim = refusal_claim(module, table, 512, 42, [], growth=65536, budget=964)
         reject_replay(theory, claim, "growth beyond the current MIR allowance", "audited")
+        verify_refusals(theory, module, table, 512, 42, [], growth=65536, growth_budget="wasm",
+                        budget=964, source=source)
+        # Dividing the request by 32 KiB instead of 64 KiB asks the host
+        # for two pages. Only the first is used, so the exit still matches.
+        original = module.read_bytes()
+        before = bytes.fromhex("42 80 80 04 80")
+        if original.count(before) != 1:
+            raise SystemExit("missing host page conversion")
+        module.write_bytes(original.replace(before, bytes.fromhex("42 80 80 02 80")))
+        check_modes(module, 42, trap=False)
+        excessive = refusal_claim(module, table, 512, 42, [], growth=131072, growth_budget="wasm", budget=964)
+        reject_replay(theory, excessive, "a second page beyond the rounded budget", "audited")
 
 
 def check_full_page(theory):
@@ -1044,6 +1058,29 @@ def check_full_page(theory):
         reject_replay(theory, changed, "a different unread byte at offset 65535")
 
 
+def check_remap_growth(theory):
+    source = ROOT / "tests/wasm/replay_extend.rt"
+    with tempfile.TemporaryDirectory() as work:
+        module = Path(work) / "extend.wasm"
+        table = compile_projected(source, module, 512)
+        timeline = """
+timeline :
+    let seen = Refusal.behavior program page_mapper launch in
+    (duration ≡ 2126)
+    × ((seen 344).ledger.asked mapped_bytes ≡ 0)
+    × ((seen 345).ledger.asked mapped_bytes ≡ 65536)
+    × ((seen 1190).ledger.asked mapped_bytes ≡ 65536)
+    × ((seen 1191).ledger.asked mapped_bytes ≡ 131072)
+    × ((seen 2127).ledger.asked mapped_bytes ≡ 131072)
+    × ((seen 2127).ledger.refused_maps (λ _. true) ≡ 0)
+timeline = (refl, refl, refl, refl, refl, refl, refl)
+"""
+        claim = verify_refusals(theory, module, table, 512, 42, [], growth=131072, budget=2126,
+                                source=source, timeline=timeline)
+        wrong = claim.replace("≡ Refusal.complete sizes 131072", "≡ Refusal.complete sizes 65536")
+        reject_replay(theory, wrong, "a growth total omitting the remap request", "measured")
+
+
 def check_remapping(theory):
     for name, steps, bases in [
             ("remap", 1077, [65536, 65536]),
@@ -1056,6 +1093,9 @@ def check_remapping(theory):
             verify_replay(theory, module, table, 512, 42, budget=steps, exact=steps, source=source)
             claim = replay_claim(module, table, 512, 42, budget=steps, override=bases)
             validate_claim(theory, module, claim, set(), {"before_exit"})
+            if name in ("refused", "move"):
+                verify_refusals(theory, module, table, 512, 42, [], growth=65536,
+                                growth_budget="wasm", budget=steps, source=source)
             if name == "refused":
                 continue
             if name == "remap":
@@ -1085,6 +1125,7 @@ def check_remapping(theory):
 def check_replays(theory):
     check_refusals(theory)
     check_full_page(theory)
+    check_remap_growth(theory)
     check_mappings(theory)
     check_partial_release(theory)
     check_remapping(theory)

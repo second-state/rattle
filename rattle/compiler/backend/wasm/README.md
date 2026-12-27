@@ -104,7 +104,7 @@ For [aggregate copies](refinement/README.md#copying-an-aggregate-across-live-blo
 
 The [memory growth rules](refinement/README.md#growing-linear-memory-and-mapping-fresh-pages) relate a fresh region of linear memory to a MIR page mapping and model a refused request. They assume enough host resources up to the memory32 limit. [Page mapping replay](refinement/README.md#replaying-a-compiled-page-mapping) follows the emitted allocator through successful mapping, whole or partial release and reuse. Reusing an address requires zeroed bytes and fresh MIR provenance.
 
-Use `--expect BYTE --growth-bytes BYTES` to [check host growth against the MIR budget](refinement/README.md#checking-host-growth-against-mir-usage). This also works with `--refused-map`. The two sides can differ because Wasm grows in 64 KiB pages and MIR budgets in 4 KiB pages. Ordinary page replay checks memory and control flow without checking that resource bound.
+Use `--expect BYTE --growth-bytes BYTES` to [check cumulative host growth](refinement/README.md#checking-host-growth-against-mir-usage) during mapping and remapping. This also works with `--refused-map`. The default `--growth-budget mir` requires the original MIR budget. With [`--growth-budget wasm`](refinement/README.md#allowing-whole-wasm-pages), the proof rounds the cumulative ceiling up to whole 64 KiB pages and bounds the extra space by 61,440 bytes at every running snapshot. Ordinary page replay checks memory and control flow without checking that resource bound.
 
 [Remapping](refinement/README.md#resizing-and-moving-a-mapping) covers shrinking in place, moving the contents to another address and keeping the original block on refusal. A successful remap gives the result fresh provenance even at the original address.
 

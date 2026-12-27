@@ -202,7 +202,11 @@ def image_input(module, table, *, binary=None, watch_maps=False):
         matches = re.findall(r"func\[(\d+)\] .*?<wasi::pages::map>$", names, re.MULTILINE)
         if len(matches) != 1:
             raise ValueError("expected one wasi::pages::map function")
-        mapper = f"abbrev page_mapper : ℕ\npage_mapper = {int(matches[0])}\n"
+        resize = re.findall(r"func\[(\d+)\] .*?<wasi::pages::remap>$", names, re.MULTILINE)
+        if len(resize) > 1:
+            raise ValueError("ambiguous wasi::pages::remap")
+        optional = f"some {int(resize[0])}" if resize else "none"
+        mapper = f"abbrev page_mapper : Refusal.Hooks\npage_mapper = ({int(matches[0])}, {optional})\n"
 
     main = next(iter(table))
     return entry, main, bodies, wat, REPLAY_IMPORTS + reference.alignment(table) + f"""
@@ -403,11 +407,14 @@ def mapping_check(args, expected, growth):
     {proof}"""
 
 
-def refusal_claim(module, table, stack, expected, sizes, *, growth=0, statics=None, budget=512, binary=None):
+def refusal_claim(module, table, stack, expected, sizes, *, growth=0, growth_budget="mir",
+                  statics=None, budget=512, binary=None):
     entry, main, _, header, pages, loaded = static_input(
         module, table, statics or {}, stack, binary=binary, watch_maps=True)
     args = f"entries {main} {stack} items"
-    return """use RattleWasm.Refusal
+    basis = "PageBudget.host_pages" if growth_budget == "wasm" else "PageBudget.exact"
+    return """use RattleWasm.PageBudget
+use RattleWasm.Refusal
 use RattleWasm.ReplayRange
 from RattleWasm.ReplayMir use tracing
 from RattleWasm.ReplayEvent use idle
@@ -432,20 +439,20 @@ observed = refl
 measured : Refusal.meter program page_mapper launch (Refusal.settled []) ticks ≡ Refusal.complete sizes {growth}
 measured = refl
 
-audited : Refusal.audit (Statics.src {args}) entries program page_mapper ticks launch
+audited : Refusal.audit {basis} (Statics.src {args}) entries program page_mapper ticks launch
     (Refusal.settled []) idle 0 (Statics.first {args}) ≡ some (Refusal.last {expected} sizes)
 unfolding RattleTrees.Tree.iterate
-audited = simp (pure-bind, root-bind, root-node, root-generate)
+audited = simp (pure-bind, root-bind, root-node, root-generate) steps 32000000
 
-certificate : Refusal.Execution (Statics.src {args}) program page_mapper launch ticks {expected} sizes {growth}
-certificate = Refusal.prove {args} program {entry} {pages} segments page_mapper ticks {expected}
+certificate : Refusal.Execution {basis} (Statics.src {args}) program page_mapper launch ticks {expected} sizes {growth}
+certificate = Refusal.prove {basis} {args} program {entry} {pages} segments page_mapper ticks {expected}
     sizes {growth} omega initialized apart checked observed measured audited
 
-sample : Loaded.Refusals {loaded} page_mapper ticks {expected} sizes {growth}
+sample : Loaded.Refusals {loaded} {basis} page_mapper ticks {expected} sizes {growth}
 sample = record {{
-    file = Loaded.verify_refusals {loaded} page_mapper encoded aligned packed declared initialized apart fits agrees
+    file = Loaded.verify_refusals {loaded} {basis} page_mapper encoded aligned packed declared initialized apart fits agrees
         certificate.refines;
-    named = refl;
+    named = (refl, refl);
     typed = refl;
     byte_code = certificate.byte_code;
     reaches = certificate.reaches;
@@ -768,13 +775,18 @@ def parse_outcome(parser, argv=None):
                         help="expect an oversized map_pages refusal in call order (repeatable)")
     parser.add_argument("--growth-bytes", type=int, metavar="BYTES",
                         help="check the cumulative bytes requested by memory.grow against MIR usage")
+    parser.add_argument("--growth-budget", choices=("mir", "wasm"),
+                        help="use the MIR ceiling (default) or round it once to whole Wasm pages")
     outcome = parser.add_mutually_exclusive_group(required=True)
     outcome.add_argument("--expect", type=int, help="expected exit byte")
     outcome.add_argument("--overflow", action="store_true", help="expect a refused guest stack frame")
     outcome.add_argument("--cycle", type=int, nargs=2, metavar=("PREFIX", "PERIOD"),
                          help="prove silent divergence from a repeating pair of states (Wasm steps)")
     args = parser.parse_args(argv)
+    if args.growth_budget and args.growth_bytes is None:
+        parser.error("--growth-budget requires --growth-bytes")
     if args.refused_map or args.growth_bytes is not None:
+        args.growth_budget = args.growth_budget or "mir"
         if args.expect is None or args.summarize:
             parser.error("--refused-map and --growth-bytes require --expect without --summarize")
         args.refused_map = args.refused_map or []
@@ -815,13 +827,16 @@ def certify(candidate, module, stack, options):
         details["projected_statics"] = len(statics)
     if args.growth_bytes is not None:
         claim = refusal_claim(candidate, table, stack, expected, args.refused_map,
-                              growth=args.growth_bytes, statics=statics, budget=args.fuel, binary=module)
+                              growth=args.growth_bytes, growth_budget=args.growth_budget,
+                              statics=statics, budget=args.fuel, binary=module)
         modules.update(STATIC_MODULES)
         required.update(STATIC_CHECKS)
-        modules.update({"RattleWasm.Refusal", "RattleWasm.Timeline", "RattleWasm.ReplayRange"})
+        modules.update({"RattleWasm.Refusal", "RattleWasm.Timeline", "RattleWasm.ReplayRange",
+                        "RattleWasm.PageBudget"})
         required.update({"measured", "audited"})
         details["refused_map_bytes"] = args.refused_map
         details["memory_grow_bytes"] = args.growth_bytes
+        details["growth_budget"] = args.growth_budget
     elif args.summarize:
         claim, helpers = summary_claim(candidate, table, stack, expected, statics=statics,
                                        budget=args.fuel, binary=module)
@@ -856,6 +871,8 @@ def certify(candidate, module, stack, options):
             required.add("before_exit")
         details.update(outcome="exited", exit_status=args.expect)
         summary = f"exit {args.expect}"
+        if args.growth_bytes is not None:
+            summary += f", {args.growth_bytes} growth bytes ({args.growth_budget} budget)"
     theory = reference.prepare(work / "execution")
     verdict = validate_claim(theory, candidate, claim, modules, required)
     return verdict, claim, details, summary

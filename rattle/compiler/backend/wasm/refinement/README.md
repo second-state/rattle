@@ -167,9 +167,28 @@ Supply one `--refused-map` for each refusal in execution order, using the origin
 
 The report records `memory_grow_bytes`, the sum of the actual page operands times 65,536. A growth request counts when the instruction runs, even if it fails. The meter rejects growth outside a pending in-range allocator call. It observes no host unmaps or new threads. The proof still assumes sufficient host resources up to the memory32 limit.
 
+[The remap example](../../../../tests/wasm/replay_extend.rt) extends a 65,536-byte allocation by one byte, releases the new mapping and exits with 42 after 2,126 steps. The first page is requested at step 345. A second page is requested inside `wasi::pages::remap` at step 1,191. Use `--stack-size 512 --expect 42 --growth-bytes 131072 --fuel 2126` to check both requests. The checker verifies the names and signatures of both allocator functions against the encoded file. When a remap calls map internally to relocate a block, growth still counts against the outer operation. A null remap leaves the prior block live and adds no map refusal.
+
 [Timeline.antt](src/Timeline.antt) constructs a clock from actual MIR scheduling steps. It proves that accumulating requests from the front of a finite schedule gives the same usage as [the shared budget](../../refinement/behavior/src/Budget.antt). Each Wasm instruction may spend time at the current MIR state. Each MIR batch advances the clock by its actual turns. The final MIR return waits until the exit instruction. At every running snapshot the requested bytes must fit the previous allowance plus the current awake thread's pending request. A refused map adds no allowance for later growth.
 
-The budget check is stricter than ordinary memory replay. [A 4 KiB mapping](../../../../tests/wasm/replay_pages.rt) returns 42 in all three WasmEdge modes and satisfies the memory relation. The runtime requests a full 64 KiB page. With `--growth-bytes 65536` the independent meter agrees, but the proof of `audited` fails because only 4 KiB is available at that point. The proof never rounds that allowance up to a Wasm page.
+The default `--growth-budget mir` uses the shared `Allows` relation unchanged. [A 4 KiB mapping](../../../../tests/wasm/replay_pages.rt) returns 42 in all three WasmEdge modes and satisfies the memory relation. The runtime requests a full 64 KiB page. With `--growth-bytes 65536` the independent meter agrees, but the proof of `audited` fails because only 4 KiB is available at that point.
+
+### Allowing whole Wasm pages
+
+Use the Wasm-specific budget to verify the same mapping with an explicit allowance for the difference in page sizes.
+
+```sh
+./wasm.sh verify-mir tests/wasm/replay_pages.rt build/pages.wasm --stack-size 512 \
+  --expect 42 --fuel 964 --growth-bytes 65536 --growth-budget wasm
+./wasm.sh recheck-mir tests/wasm/replay_pages.rt build/pages.wasm --stack-size 512 \
+  --expect 42 --fuel 964 --growth-bytes 65536 --growth-budget wasm
+```
+
+[PageBudget.antt](src/PageBudget.antt) proves two bounds on the actual cumulative requests at every running snapshot of the same fair MIR run. If the current MIR allowance is `B` bytes, the host may request at most `ceil(B / 65536) * 65536` bytes and at most `B + 61440` bytes. The rounding applies once to the cumulative allowance. Further calls cannot accumulate additional rounding allowances.
+
+The proof uses `PageExplanation` for this policy. For each nonzero cumulative request it charges the minimum whole number of 4 KiB guest pages that would fund the host pages. Zero costs zero. The charge is sufficient and necessary for a whole guest-page allowance. All other resource counters, refusals and exit observations keep their original meaning. The report records the selected `growth_budget` alongside the raw `memory_grow_bytes`. A certificate for `wasm` does not establish the stricter `mir` bound.
+
+Changing the runtime's page conversion to request two pages for this 4 KiB mapping still gives exit 42. Even with the correct total of 131,072 bytes supplied to the meter, the Wasm budget rejects that execution.
 
 ### Splitting the memory checks
 
@@ -630,7 +649,9 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] [Account for observable capacity refusals](#checking-memory32-capacity-refusals) before host growth, including multiple requests and static operands.
 - [x] [Check host growth against MIR usage](#checking-host-growth-against-mir-usage) at every running snapshot, including successful mappings between refusals.
 - [x] [Combine separate byte range checks](#splitting-the-memory-checks) into a full replay proof for a live Wasm page.
-- [ ] Resolve the 4 KiB and 64 KiB budget difference, cover growth during remapping and verify the higher-level heap allocator.
+- [x] Include growth requests made during remapping in the cumulative host ledger.
+- [x] [Bound the difference between 4 KiB and 64 KiB page budgets](#allowing-whole-wasm-pages) for cumulative host growth.
+- [ ] Verify the higher-level heap allocator.
 - [x] [Observe the whole pure execution](#observing-the-full-execution) through one fair MIR run for every nondecreasing, unbounded sampling of the Wasm machine.
 - [x] [Prove silent divergence](#proving-silent-divergence) for productive serial invariants, including replayed cycles with branching, calls and live memory.
 - [ ] Define how other traps, resource refusals, observable infinite executions and scheduling relate to MIR. Restrict claims to supported programs until the serial scheduler can justify the required progress properties.

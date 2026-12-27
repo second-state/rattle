@@ -128,12 +128,16 @@ def exercise_replay(folder):
         ("tests/wasm/replay_capacity.rt", ["--stack-size", "512"], "exited",
          ["--expect", "42", "--refused-map", "4294901761", "--refused-map", "4294967296", "--fuel", "116"],
          {"exit_status": 42, "stack": 512, "fuel": 116, "refused_map_bytes": [4294901761, 4294967296],
-          "memory_grow_bytes": 0}),
+          "memory_grow_bytes": 0, "growth_budget": "mir"}),
         ("tests/wasm/replay_growth.rt", ["--stack-size", "512"], "exited",
          ["--expect", "42", "--refused-map", "4294901761", "--refused-map", "4294967296",
           "--fuel", "1215", "--growth-bytes", "65536"],
          {"exit_status": 42, "stack": 512, "fuel": 1215, "refused_map_bytes": [4294901761, 4294967296],
-          "memory_grow_bytes": 65536}),
+          "memory_grow_bytes": 65536, "growth_budget": "mir"}),
+        ("tests/wasm/replay_pages.rt", ["--stack-size", "512"], "exited",
+         ["--expect", "42", "--fuel", "964", "--growth-bytes", "65536", "--growth-budget", "wasm"],
+         {"exit_status": 42, "stack": 512, "fuel": 964, "refused_map_bytes": [],
+          "memory_grow_bytes": 65536, "growth_budget": "wasm"}),
         ("tests/wasm/replay_copy.rt", [], "exited", ["--expect", "42"],
          {"exit_status": 42, "stack": 8388608, "fuel": 512}),
     ]:
@@ -148,6 +152,14 @@ def exercise_replay(folder):
         theorem = "Loaded.Verified" if "projected_statics" in fields else "Verified"
         if "refused_map_bytes" in fields:
             theorem = "Loaded.Refusals"
+            basis = "PageBudget.host_pages" if fields["growth_budget"] == "wasm" else "PageBudget.exact"
+            if f"Refusal.Execution {basis} " not in report["certificate"]:
+                raise SystemExit(f"missing growth budget theorem for {source}")
+        if fields.get("growth_budget") == "wasm":
+            build("recheck-mir", source, module, *stack, *options[:-2],
+                  error="NoProofFound: in `audited`")
+            build("verify-mir", source, module, *stack, "--expect", "42", "--growth-budget", "wasm",
+                  error="--growth-budget requires --growth-bytes")
         if source == "tests/wasm/replay_growth.rt":
             build("recheck-mir", source, module, *stack, *options[:-2], "--growth-bytes", "4096",
                   error="nonnegative multiple of 65536")

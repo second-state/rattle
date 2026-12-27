@@ -18,13 +18,13 @@ from RattleWasm.Memory use empty
 from RattleWasm.Module use Bytes, Image, Segments
 from RattleWasm.Observation use Refines
 from RattleWasm.Packed use Table
+from RattleWasm.PageBudget use Basis
 use RattleWasm.Refusal
 from RattleWasm.Replay use sync
 from RattleWasm.Simulation use Exits
 from RattleWasm.Statics use attach, blocks, decoded, entry, first, initial, src
 from RattleWasmReference use Aligned, same_source, source
 from native.Bool use eqb
-from native.List use get_elem?
 from std.Bool use true
 from std.List use List, []
 from std.Option use Option, none, some
@@ -88,17 +88,19 @@ mod _ (bytes : Bytes) (entries rows : Table) (main stack : ℕ) (items : List St
   pub verify : Verification λ src. Refines src code launched
   verify = certify _
 
-  abbrev capacity : ℕ → Source → Type 0
-  capacity index src = Refusal.Refines src code index launched
+  abbrev capacity : Basis → Refusal.Hooks → Source → Type 0
+  capacity basis index src = Refusal.Refines basis src code index launched
 
-  pub record Refusals (index ticks n : ℕ) (sizes : List ℕ) (total : ℕ) : Type 0 where
-    pub file : Checked (capacity index)
-    pub named : get_elem? labels index ≡ some Refusal.allocator
+  pub record Refusals (basis : Basis) (index : Refusal.Hooks) (ticks n : ℕ) (sizes : List ℕ)
+      (total : ℕ) : Type 0 where
+    pub file : Checked (capacity basis index)
+    pub named : Refusal.Named labels index
     pub typed : Refusal.typed code index ≡ true
     pub byte_code : n < 256
     pub reaches : Exits (Machine.run code ticks launched) n
     pub measured :
         Refusal.meter code index launched (Refusal.settled []) ticks ≡ Refusal.complete sizes total
 
-  pub verify_refusals : (index : ℕ) → Verification (capacity index)
-  verify_refusals index = certify (capacity index)
+  pub verify_refusals :
+      (basis : Basis) (index : Refusal.Hooks) → Verification (capacity basis index)
+  verify_refusals basis index = certify (capacity basis index)

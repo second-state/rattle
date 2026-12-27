@@ -121,7 +121,7 @@ def main():
                                       "RattleWasm.Recursion", "RattleWasm.Descend",
                                       "RattleWasm.Summary", "RattleWasm.SummaryCall", "RattleWasm.SummaryGuard",
                                       "RattleWasm.Cycle", "RattleWasm.Observation", "RattleWasm.Refusal",
-                                      "RattleWasm.Timeline", "RattleWasm.ReplayRange"}
+                                      "RattleWasm.Timeline", "RattleWasm.ReplayRange", "RattleWasm.PageBudget"}
     report = check(THEORY / "src", required, ROOT / "build/wasm/proofs/refinement.json")
     print(f"AnTT accepted {report['sums']['admitted']} declarations without holes or axioms.")
     check_reference()
@@ -180,8 +180,13 @@ def main():
                   "leb 4294901760 size", "within_capacity")
     reject_change("machine", "Refusal", "m.charged + delta * 65536",
                   "m.charged + delta * 4096", "host_growth")
+    reject_change("machine", "Refusal", "finish resize_call _ (zero ∷ _) m = record m { pending = none }",
+                  "finish resize_call n (zero ∷ _) m = record m { pending = none; sizes = [ n ] }",
+                  "resize_failure")
     reject_change("machine", "Timeline", "clock = λ n. suc (it.clock n)",
                   "clock = λ n. it.clock n", "push")
+    reject_change("machine", "PageBudget", "n / 65536 * 65536 + 4096",
+                  "n / 65536 * 65536", "first")
     reject_change("machine", "WideWord",
                   "wide_zero_effect = wide_word_effect (empty 1) 0 42",
                   "wide_zero_effect = wide_word_effect (empty 1) 0 43", "wide_zero_effect")

@@ -31,7 +31,8 @@ def main():
         expected = "overflow" if args.overflow else args.expect
         if args.growth_bytes is not None:
             machine.verify_refusals(theory, module, table, stack, expected, args.refused_map,
-                                    growth=args.growth_bytes, budget=args.fuel, source=source, statics=statics)
+                                    growth=args.growth_bytes, growth_budget=args.growth_budget,
+                                    budget=args.fuel, source=source, statics=statics)
         elif args.summarize:
             machine.verify_summaries(theory, module, table, stack, expected, args.fuel,
                                      source=source, statics=statics)
