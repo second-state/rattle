@@ -7,10 +7,10 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
 from RattleDenotation.Program use Program
 from RattleIntegers.Integer use negsuc, pos, ℤ
 from RattleLanguage.Syntax use
-    Arms, BinaryOp, Body, Constant, Constants, Function, FunctionRef, GenericArg, Impl,
+    Arms, BinaryOp, Body, BulkOp, Constant, Constants, Function, FunctionRef, GenericArg, Impl,
     ImplConstant, IntTy, Mode, Operand, Place, Rvalue, Statement, Static, Term, Ty, TypeDefinition,
     UnaryOp, add, addr, address_of, aggregate_constant, align_of, apply_term, arm, array_term,
-    assign, binary, bit_cast, block, call, cast, const_term, constant, construct, copy, deref,
+    assign, binary, bit_cast, block, bulk, call, cast, const_term, constant, construct, copy, deref,
     element_of, eq, exit, expose_provenance, extract, field_of, function, further, impl_term, known,
     load, loop, lt, map_pages, method, mul, named_term, ne, next_constant, no_constants, operand,
     otherwise, part_term, remap_pages, repeat, repeat_constant, return, saturating, saturating_cast,
@@ -199,6 +199,7 @@ expression = tagged [
   (15, place >>= λ p. pure (variant_at p)),
   (16, ty >>= λ t. pure (size_of t)),
   (17, ty >>= λ t. pure (align_of t)),
+  (20, number >>= λ i. pure (Rvalue.const_value i)),
   (25, little 8 >>= λ id. pure (static_pointer id)),
   (27, do op ← intrinsic_value; args ← items arg; pure (Rvalue.intrinsic op args)),
 ]
@@ -248,10 +249,18 @@ dispatch nested = do
   fallback ← nested
   pure (switch value (arms cases fallback))
 
+abbrev bulk_op : Read BulkOp
+bulk_op = tagged [
+  (0, pure BulkOp.copy_bytes),
+  (1, pure BulkOp.copy_nonoverlapping),
+  (2, pure BulkOp.fill_bytes),
+]
+
 abbrev statement : Read Body → Read Statement
 statement nested = tagged [
   (0, assignment),
   (1, write),
+  (3, do i ← number; op ← bulk_op; args ← items arg; pure (bulk i op args)),
   (4, invoke),
   (6, storage nested),
   (8, branch nested),

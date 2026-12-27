@@ -587,7 +587,7 @@ For an array or named aggregate larger than 32 bytes the [compiler](../src/calls
 
 [Abi.antt](src/Abi.antt) checks the address, alignment, extent and MIR layout at each call. The `in_slot` theorem gives a `ByteImage` for every byte of the argument. [ReplayEvent.antt](src/ReplayEvent.antt) saves the destination from the caller's stack along with the expected return depth. On that return it checks the actual bytes at the saved address against the MIR result, even if the caller discards the value. Changing a callee local cannot redirect this check. A replay prefix can end with a pending destination only at a failing guard, where [Trap.forced](src/Trap.antt) proves that the next seven steps trap.
 
-The compiler can copy values between temporaries without generating MIR memory requests. To count an access as a delay, replay requires the entire range to lie between the current stack pointer and the stack top at replay entry. It checks the memory bounds and every live MIR block. The `separate` theorem rules out even a one-byte overlap. A bulk copy with a visible endpoint must match a single MIR load or store at that address for the full size. The other endpoint must be private. A bulk fill of a visible block must match a store.
+The compiler can copy values between temporaries without generating MIR memory requests. To count an access as a delay, replay requires the entire range to lie between the current stack pointer and the stack top at replay entry. It checks the memory bounds and every live MIR block. The `separate` theorem rules out even a one-byte overlap. With exactly one visible endpoint, a bulk copy must match a single MIR load or store at that address for the full size. The other endpoint must be private. A bulk fill of a visible block must match a store.
 
 [Memory.antt](src/Memory.antt) proves a little-endian 16-byte round trip and preservation of bytes outside the store. A `v128.load` or `v128.store` checks the complete range before accessing either half. Replay accepts a 16-byte part of a larger MIR transfer and follows its remaining bytes. This covers vector instructions used to copy data. General SIMD expressions remain open.
 
@@ -607,6 +607,26 @@ The compiler can copy values between temporaries without generating MIR memory r
 | [Live neighbor](../../../../tests/wasm/replay_large_live.rt) | Preserve a borrowed u64 next to the temporary slots | 113 |
 
 The [tests](../../../../tests/wasm/machine.py) change an unread argument, repeat a returned vector, move a destination above the stack and omit an already-zero byte from a bulk store. All four files still exit 42 and fail replay. With only 112 bytes of stack, the discarded-result program reserves 80 bytes and fails the callee's 48-byte guard.
+
+### Copying and filling MIR byte ranges
+
+```sh
+./wasm.sh verify-mir tests/wasm/replay_bulk_move.rt build/move.wasm --stack-size 512 --expect 42 --fuel 195
+```
+
+For a copy between two live ranges, [ReplayEvent.antt](src/ReplayEvent.antt) matches the source address and byte count against the pending MIR load. If the destination starts in live MIR memory, [Replay.antt](src/Replay.antt) also requires a store at the destination for exactly that many bytes. Even a zero-length copy takes both turns. A fill takes just the store.
+
+[ReplayMir.antt](src/ReplayMir.antt) combines the two batches of turns with `followed_by`. Its `intermediate` proof exposes the actual MIR state between them and preserves block separation across each batch. MIR checks the full ranges and records both accesses. The [MIR bulk operation](../../../../logic/semantics/denotation/src/Bulk.antt) reads the original bytes with their provenance before writing, so overlapping copies work in either direction. A `copy_nonoverlapping` on those same ranges fails the MIR check.
+
+| Program | What replay checks | Wasm steps |
+|---|---|---:|
+| [Fill](../../../../tests/wasm/replay_bulk_fill.rt) | Both neighbors survive a six-byte fill | 158 |
+| [Copy](../../../../tests/wasm/replay_bulk_copy.rt) | Three bytes from an offset in a different block | 183 |
+| [Move](../../../../tests/wasm/replay_bulk_move.rt) | Overlap in both directions | 195 |
+| [Empty ranges](../../../../tests/wasm/replay_bulk_zero.rt) | A zero-length copy followed by a zero-length fill | 126 |
+| [Pointer](../../../../tests/wasm/replay_bulk_ptr.rt) | Dereference the copied pointer | 81 |
+| [Mapping](../../../../tests/wasm/replay_bulk_map.rt) | Fill, copy and release with `--growth-bytes 65536 --growth-budget wasm` | 1,361 |
+| [Equal bytes](../../../../tests/wasm/replay_bulk_equal.rt) | Changing either address or the count fails replay even when every byte stays 42 | 129 |
 
 ### Refusing a frame reservation
 
@@ -785,6 +805,7 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] Link a variable function list with [mixed i32 and i64 signatures](#passing-wide-values-across-calls) and locals into the full `proc_exit` binary. Check the code of both branches on each build.
 - [x] Check [small aggregate parameters and results](#passing-aggregates-across-calls), including zero-sized values, mixed widths and returned pointers.
 - [x] [Relate indirect argument and result slots](#passing-large-values-through-memory) for aggregates larger than 32 bytes to MIR values.
+- [x] [Replay bulk copies and fills](#copying-and-filling-mir-byte-ranges) while preserving individual MIR accesses.
 - [x] [Prove return and overflow bounds](#proving-bounds-for-recursive-calls) for pure calls that descend one rank at each recursive branch.
 - [x] [Compose proved calls with replay](#composing-replay-with-call-proofs) across live memory and multiple call sites in a returning command.
 - [x] [Compose a stack refusal with returning calls](#composing-replay-with-call-proofs) and derive the overflow behavior of the complete command.

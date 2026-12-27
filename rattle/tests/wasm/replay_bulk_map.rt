@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use core::{operations, ptr};
+
+fn main() -> u8 {
+    unsafe {
+        let p = operations::map_pages(32);
+        ptr::write_bytes(p, 42, 16);
+        ptr::copy_nonoverlapping(p, p.add(16), 16);
+        let x = *p.add(31);
+        operations::unmap_pages(p, 32);
+        x
+    }
+}

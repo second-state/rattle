@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use core::ptr;
+
+fn main() -> u8 {
+    let x = 42u8;
+    let y = 1u8;
+    let original = &x;
+    let mut target = &y;
+    unsafe {
+        ptr::copy_nonoverlapping(&original, &mut target, 1);
+    }
+    *target
+}

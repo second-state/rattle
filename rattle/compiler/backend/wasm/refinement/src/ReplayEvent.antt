@@ -5,10 +5,11 @@
 from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌
 from RattleDenotation.Operations use call as invoke, on_world, plain, remap_pages
 from RattleLanguage.MemoryOp use allocate_stack, load, map_pages, store, unmap_pages
+from RattleLanguage.Options use any
 from RattleLanguage.Types use Declarations
 from RattleLanguage.Value use Value
 from RattleMachine.Thread use Thread, at_node
-from RattleMemory.Memory use Block
+from RattleMemory.Memory use Block, has_address
 from RattleTrees.Node use op, ret
 from RattleWasm.Abi use Area, calling, result, returned, scratch
 from RattleWasm.Instances use Slot, guest, linked, mapper, remapper, unmapper
@@ -21,7 +22,7 @@ from RattleWasm.Packed use Table
 from RattleWasm.Placement use Bases, infer, supplied
 from native.Bool use eqb, leb
 from native.List use get_elem?, length
-from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr
 from std.Option use Option, none, some
@@ -119,13 +120,21 @@ private_access r (reading n offset) (a ∷ _) = scratch r (a + offset) n
 private_access r (writing n offset) (_ ∷ a ∷ _) = scratch r (a + offset) n
 private_access _ _ _ = false
 
+-- If the copy starts at a MIR load, the destination is either a
+-- temporary or the next MIR store. Empty copies still have both turns.
+abbrev pub visible : List Block → ℕ → ℕ → Bool
+visible bs dst n = eqb n 0 || any (λ b. has_address b dst) bs
+
 abbrev temporary : Area → Frame → Bool
 temporary r f = elim f.code [
   | memory_copy ∷ _ ↦ elim f.stack [
-    | n ∷ src ∷ dst ∷ _ ↦ scratch r src n && scratch r dst n
+    | n ∷ src ∷ dst ∷ _ ↦ not (eqb n 0) && scratch r src n && scratch r dst n
     | _ ↦ false
   ]
-  | memory_fill ∷ _ ↦ elim f.stack [ n ∷ _ ∷ dst ∷ _ ↦ scratch r dst n | _ ↦ false ]
+  | memory_fill ∷ _ ↦ elim f.stack [
+    | n ∷ _ ∷ dst ∷ _ ↦ not (eqb n 0) && scratch r dst n
+    | _ ↦ false
+  ]
   | _ ↦ private_access r (event f.code) f.stack
 ]
 
@@ -259,15 +268,16 @@ mod _ (r : Area) (ds : Destinations) (decls : Declarations) (entries : Table) (c
       keep r ds (release decls entries code f bases proposal pointer.address size (some wanted))
   sync t = cond (quiet f.code) (keep r ds (placed t bases proposal)) reject
 
-  -- Bulk lowering of a single MIR request has one visible endpoint.
-  -- Both the address and the full count have to match that request.
+  -- When a load targets a visible destination the policy must also
+  -- match the store. A private endpoint needs no additional MIR turn.
   abbrev transfer : Bool → ℕ → ℕ → Next
   transfer writes a size = elim f.code [
     | memory_copy ∷ _ ↦ elim f.stack [
       | n ∷ src ∷ dst ∷ _ ↦
           cond
             (eqb n size
-              && cond writes (eqb dst a && scratch r src n) (eqb src a && scratch r dst n))
+              && cond writes (eqb dst a && scratch r src n)
+                  (eqb src a && (scratch r dst n || visible r.blocks dst n)))
             (move 0 bases free) reject
       | _ ↦ reject
     ]

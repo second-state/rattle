@@ -501,7 +501,54 @@ def check_integers(theory):
             reject_replay(theory, replay_claim(module, table, 512, 42), "a different MIR bit operation")
 
 
+def check_bulk(theory):
+    cases = [("fill", 158), ("copy", 183), ("move", 195), ("zero", 126),
+             ("ptr", 81), ("map", 1361), ("equal", 129)]
+    with tempfile.TemporaryDirectory() as work:
+        for name, steps in cases:
+            source = ROOT / f"tests/wasm/replay_bulk_{name}.rt"
+            module = Path(work) / f"{name}.wasm"
+            table, rows = compile_tables(source, module, 512)
+            if name == "map":
+                verify_refusals(theory, module, table, 512, 42, [], budget=steps, source=source,
+                                growth=65536, growth_budget="wasm", statics=rows)
+            elif rows:
+                verify_statics(theory, module, table, rows, 512, 42, budget=steps, source=source)
+            else:
+                verify_replay(theory, module, table, 512, 42, budget=steps, exact=steps, source=source)
+            if name == "move":
+                # Both copies overlap. A nonoverlap precondition faults
+                # before the load, even though Wasm accepts both ranges.
+                key = list(table)[-1]
+                before = bytes.fromhex("03 05 00 04 06 00 00 00 00 01 00 00 00 03")
+                if table[key].count(before) != 1:
+                    raise SystemExit("expected a packed CopyBytes statement")
+                table[key] = table[key].replace(before, before[:2] + bytes([1]) + before[3:])
+                reject_replay(theory, static_claim(module, table, rows, 512, 42),
+                              "overlap under a nonoverlapping MIR copy")
+            if name == "equal":
+                # Every byte is 42. A self-copy at either endpoint and
+                # a zero-length copy preserve the entire memory image.
+                body = module.read_bytes()
+                args = bytes.fromhex("20 01 a7 20 00 a7 20 03 a7 fc 0a 00 00")
+                if body.count(args) != 1:
+                    raise SystemExit("unexpected memory.copy operands")
+                for index, value, label in [(1, 0, "destination"), (4, 1, "source")]:
+                    changed = bytearray(args)
+                    changed[index] = value
+                    module.write_bytes(body.replace(args, changed))
+                    check_modes(module, 42, trap=False)
+                    reject_replay(theory, static_claim(module, table, rows, 512, 42),
+                                  f"a different bulk {label}")
+                zero = args[:6] + bytes.fromhex("41 00 01") + args[9:]
+                module.write_bytes(body.replace(args, zero))
+                check_modes(module, 42, trap=False)
+                reject_replay(theory, static_claim(module, table, rows, 512, 42),
+                              "a different bulk byte count")
+
+
 def check_widths(theory):
+    check_bulk(theory)
     check_integers(theory)
     # Three unary helpers differ only in parameter or result width.
     widths = """fn narrow(x: u32) -> u32 {

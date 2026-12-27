@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use core::ptr;
+
+fn main() -> u8 {
+    let mut data = [42u8; 8];
+    unsafe {
+        let p = data.as_mut_ptr();
+        ptr::copy(p, p.add(4), 4);
+    }
+    data[7]
+}

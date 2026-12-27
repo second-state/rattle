@@ -4,7 +4,9 @@
 -- of fresh allocations. A successful replay derives a simulation path.
 from Prim.Native.Nat use zero, suc, ℕ, ◌+◌, ◌<◌
 from RattleBehavior.Behavior use Source, StartsIn
+from RattleDenotation.Operations use on_world, plain
 from RattleDenotation.Program use Program
+from RattleLanguage.MemoryOp use load, store
 from RattleLanguage.Options use all, bind, only_if
 from RattleLanguage.Proofs.Options use All, all_at, bind_found, only_if_found
 from RattleLanguage.Types use Declarations
@@ -20,18 +22,21 @@ from RattleWasm.Invariant use MemoryRelation, Relation
 from RattleWasm.LinearMemory use BlockImage, matches, released, represents
 from RattleWasm.Machine use Frame, Image, State as Wasm, Store, active, refusing, run, step
 from RattleWasm.Memory use Memory, fits
-from RattleWasm.Module use call, defined, defined_full, return
+from RattleWasm.Module use call, defined, defined_full, memory_copy, return
 from RattleWasm.Packed use Table
 from RattleWasm.Placement use Bases, infer, propose, supplied
-from RattleWasm.ReplayEvent use Action, Transfer, decide, free, idle, move, reject, tracking, wait
-from RattleWasm.ReplayMir use Policy, PolicyFor, Separated, immediate, serial
+from RattleWasm.ReplayEvent use
+    Action, Transfer, decide, free, idle, move, reject, tracking, visible, wait
+from RattleWasm.ReplayMir use
+    Policy, PolicyFor, Separated, followed_by, immediate, select_policy, serial
 from RattleWasm.Serial use BatchFor, TraceMode, moves, silent_only
 from RattleWasm.Simulation use Path, allowed, completed, last, segment, simulate_path
 from RattleWasm.Status use expected
-from native.Bool use all_below, leb, of_all_below
+from native.Bool use all_below, eqb, leb, of_all_below
 from native.List use get_elem?
 from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
 from std.List use List, [], ◌∷◌
+from std.Logic use inl
 from std.Option use Option, none, none-ne-some, some, some-injective
 from std.Path use refl, subst, ◌≡◌
 
@@ -84,11 +89,28 @@ image_at (running ts w) (active st f back) apart ok =
 image_at _ (active _ _ _) _ bad = absurd (false≢true bad)
 image_at _ _ _ bad = absurd (false≢true bad)
 
+-- A Wasm copy reads the pre-state even for overlapping ranges.
+-- Consume the actual MIR load and the store it enables in one step.
+abbrev destination : ℕ → ℕ → State → Bool
+destination dst n (running [ at_node (op (inl (on_world (plain (store ptr size _ _)))) _) _ ] _) =
+    eqb dst ptr.address && eqb n size
+destination _ _ _ = false
+
+mod _ {mode : TraceMode} {p : Program} (policy : PolicyFor mode p) where
+  abbrev copying : ℕ → ℕ → State → PolicyFor mode p
+  copying dst n (running [ at_node (op (inl (on_world (plain (load _ _ _)))) _) _ ] w) =
+      cond (visible w.memory dst n) (followed_by policy (destination dst n)) policy
+  copying _ _ _ = policy
+
 -- A callee with no prologue needs the frame reservation at the call.
 -- Guarded functions keep a separate turn, including overflow prefixes.
 abbrev pub schedule :
     {mode : TraceMode} {p : Program} → PolicyFor mode p → Image → Wasm → PolicyFor mode p
 schedule policy image (active _ f _) = elim f.code [
+  | memory_copy ∷ _ ↦ elim f.stack [
+    | n ∷ _ ∷ dst ∷ _ ↦ select_policy (copying policy dst n)
+    | _ ↦ policy
+  ]
   | call i ∷ _ ↦ elim (get_elem? image i) [
     | some (defined _ _ false (return ∷ _)) ↦ immediate policy
     | some (defined_full _ _ _ [] (return ∷ _)) ↦ immediate policy

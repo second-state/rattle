@@ -10,7 +10,7 @@ from RattleDenotation.Program use Program, enter
 from RattleLanguage.MemoryOp use
     MemoryAnswer, MemoryOp, allocate_stack, find_static, load, map_pages, store, unmap_pages
 from RattleLanguage.Options use bind, only_if
-from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
 from RattleLanguage.Value use Pointer
 from RattleMachine.Fairness use passed_over
 from RattleMachine.History use History, record_access
@@ -199,19 +199,46 @@ mod _ {mode : TraceMode} {p : Program} (policy : PolicyFor mode p) where
   frame (running [ at_node (op (inl (reserve for_frame)) _) _ ] _) = true
   frame _ = false
 
-  abbrev enter_frame : State → Option State
-  enter_frame m = bind (only_if (frame m) tt) λ _. policy.take 0 m
+  -- Fuse a second policy batch only after checking its actual node.
+  -- Both turns retain their own memory history and separation proofs.
+  abbrev second : (State → Bool) → State → Option State
+  second check m = bind (only_if (check m) tt) λ _. policy.take 0 m
+
+  abbrev pair : (State → Bool) → ℕ → State → Option State
+  pair check base m = bind (policy.take base m) (second check)
+
+  pub intermediate : (check : State → Bool) (base : ℕ) (m end : State)
+      → pair check base m ≡ some end
+      → (after : State) × (check after ≡ true)
+        × BatchFor mode p m after
+        × BatchFor mode p after end
+        × (Separated m → Separated after)
+        × (Separated after → Separated end)
+  intermediate check base m end ok =
+      let first = bind_found (policy.take base m) (second check) ok in
+      let tick = policy.sound base m first.0 first.1 in
+      let found = bind_found (only_if (check first.0) tt) (λ _. policy.take 0 first.0) first.2 in
+      let accepted = (only_if_found (check first.0) tt found.1).0 in
+      let next = policy.sound 0 first.0 end found.2 in
+      (first.0, accepted, tick.0, next.0, tick.1, next.1)
+
+  abbrev pub followed_by : (State → Bool) → PolicyFor mode p
+  followed_by check = record {
+    take = pair check;
+    sound = λ base m end ok.
+        let steps = intermediate check base m end ok in
+        (append steps.2 steps.3, λ apart. steps.5 (steps.4 apart));
+  }
 
   abbrev pub immediate : PolicyFor mode p
-  immediate = record {
-    take = λ base m. bind (policy.take base m) enter_frame;
-    sound = λ base m end ok.
-        let first = bind_found (policy.take base m) enter_frame ok in
-        let tick = policy.sound base m first.0 first.1 in
-        let more = bind_found (only_if (frame first.0) tt) (λ _. policy.take 0 first.0) first.2 in
-        let next = policy.sound 0 first.0 end more.2 in
-        (append tick.0 next.0, λ apart. next.1 (tick.1 apart));
-  }
+  immediate = followed_by frame
+
+abbrev pub select_policy :
+    {mode : TraceMode} {p : Program} → (State → PolicyFor mode p) → PolicyFor mode p
+select_policy pick = record {
+  take = λ base m. (pick m).take base m;
+  sound = λ base m. (pick m).sound base m;
+}
 
 abbrev pub single_turn : (mode : TraceMode) (p : Program) → PolicyFor mode p
 single_turn mode p = record {

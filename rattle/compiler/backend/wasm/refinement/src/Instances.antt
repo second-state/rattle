@@ -10,9 +10,10 @@ from RattleDenotation.Expressions use read_callee
 from RattleLanguage.Options use any, bind, ◌>>=◌
 from RattleLanguage.Syntax use
     Arms, BinaryOp, Body, Function, Operand, Rvalue, Statement, Ty, align_of, arm, assign, binary,
-    block, call, constant, copy, eq, intrinsic, loop, lt, map_pages, ne, operand, otherwise,
+    block, bulk, call, constant, copy, eq, intrinsic, loop, lt, map_pages, ne, operand, otherwise,
     remap_pages, size_of, skip, switch, unmap_pages, with_storage, ◌⨾◌
-from RattleLanguage.Types use Declarations, compare_concrete, compare_numbers, scalar
+from RattleLanguage.Types use
+    Declarations, as_const, compare_concrete, compare_numbers, lookup as term_at, scalar
 from RattleLanguage.Value use Callee, is_signed
 from RattleWasm.Module use Code, Image, Instruction, defined, defined_full
 from RattleWasm.Packed use Table, lookup
@@ -59,6 +60,7 @@ mod _ (i : ℕ) where
     count : Body → ℕ
     count skip = 0
     count (assign j _ ⨾ rest) = writes i j + count rest
+    count (bulk j _ _ ⨾ rest) = writes i j + count rest
     count (call j _ _ ⨾ rest) = writes i j + count rest
     count (with_storage j _ body ⨾ rest) = writes i j + count body + count rest
     count (block body ⨾ rest) = count body + count rest
@@ -98,6 +100,7 @@ mod _ (ctx : Context) (f : Function) where
   folded k (binary BinaryOp.le t a b) = ordered t (test k leb a b)
   folded k (binary BinaryOp.gt t a b) = ordered t (test k ltb b a)
   folded k (binary BinaryOp.ge t a b) = ordered t (test k leb b a)
+  folded _ (Rvalue.const_value i) = bind (term_at ctx.environment i) as_const
   folded _ (size_of t) = bind (type_layout ctx t) λ l. some l.size
   folded _ (align_of t) = bind (type_layout ctx t) λ l. some l.align
   folded _ _ = none
