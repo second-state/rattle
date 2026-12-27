@@ -482,10 +482,10 @@ from std.Path use refl, subst, sym, ◌≡◌
 """
 
 
-def replay_claim(module, table, stack, expected, ticks, bases):
+def replay_input(module, table, stack):
     entry, functions, symbols, _, _ = disassemble(module)
     main = next(iter(table))
-    return REPLAY_IMPORTS + reference.alignment(table) + f"""
+    return entry, main, REPLAY_IMPORTS + reference.alignment(table) + f"""
 abbrev program : Image
 program = [ {', '.join(functions)} ]
 
@@ -498,6 +498,12 @@ labels = [ {symbols} ]
 encoded : binary program {entry} {stack} labels ≡ some bytes
 encoded = refl
 
+"""
+
+
+def replay_claim(module, table, stack, expected, ticks, bases):
+    entry, main, header = replay_input(module, table, stack)
+    return header + f"""
 checked : replay (source entries {main} {stack}).program entries program {ticks} false {reference.literal(bases)}
     (Entry.initial {main}) (initial program {entry} {stack}) ≡ some (last {expected})
 unfolding RattleTrees.Tree.iterate
@@ -520,6 +526,40 @@ sample : Allows (compiler_source entries {main} {stack}) (λ _ _. false) (termin
 sample = certificate.refines.all_exits {ticks} {expected}
     (exit_of (run program {ticks} (initial program {entry} {stack})) {expected}
         (subst (λ end. Gives end {expected}) (sym observed) refl))
+"""
+
+
+def overflow_claim(module, table, stack, ticks, bases, *, observed_at=None):
+    if observed_at is None:
+        observed_at = ticks + 7
+    entry, main, header = replay_input(module, table, stack)
+    return """from RattleBehavior.Behavior use overflowed
+from RattleWasm.Execution use trap
+from RattleWasm.Termination use terminal_status
+use RattleWasm.Trap
+from RattleWasmReference use OverflowCertificate, certify_overflow
+""" + header + f"""
+checked :
+    let entry = initial program {entry} {stack} in
+    let result = replay (source entries {main} {stack}).program entries program {ticks} false
+        {reference.literal(bases)} (Entry.initial {main}) entry in
+    Trap.refused result (run program {ticks} entry) ≡ true
+unfolding RattleTrees.Tree.iterate
+checked = simp (pure-bind, root-bind, root-node, root-generate)
+
+before_trap : outcome (run program {observed_at - 1} (initial program {entry} {stack})) ≡ none
+before_trap = refl
+
+observed : outcome (run program {observed_at} (initial program {entry} {stack})) ≡ some trap
+observed = refl
+
+certificate : OverflowCertificate bytes entries {main} {stack} program {entry} {ticks} labels
+certificate = certify_overflow aligned encoded
+    (Trap.prove entries {main} {stack} program {entry} {ticks} {reference.literal(bases)} checked)
+
+sample : Allows (compiler_source entries {main} {stack}) (λ _ _. false)
+    (terminal_status overflowed [])
+sample = certificate.refines.explains
 """
 
 
@@ -560,6 +600,44 @@ def reject_replay(theory, claim, change, lemma="checked"):
     diagnostic = "NoProofFound" if lemma == "checked" else "TypeMismatch"
     reference.expect_failure(theory, lemma, "certificate", "sample", diagnostic=diagnostic)
     print(f"AnTT rejected {change} at {lemma} despite the matching sample exit.")
+
+
+def check_overflows(theory):
+    # Number of steps to the failing prologue, before its seven guard instructions.
+    text = TREE_SOURCE.replace("INPUT", "2").replace("TARGET", "2")
+    with tempfile.TemporaryDirectory() as work:
+        folder = Path(work)
+        for stack, ticks in [(0, 1), (16, 29), (48, 71)]:
+            module, table = build(folder, text, stack, name="overflow", functions=3)
+            bases = [1024 + stack - 16, 1024 + stack - 12] if stack else []
+            claim = overflow_claim(module, table, stack, ticks, bases)
+            (theory / "Lib.antt").write_text(claim)
+            report = check(theory, REPLAY_MODULES | {"RattleWasm.Trap"}, declared=True)
+            required = {"aligned", "encoded", "checked", "observed", "before_trap", "certificate", "sample"}
+            missing = required - set(report["declared"]["WasmCertificate"])
+            if missing:
+                raise SystemExit(f"missing overflow checks for {module.name}: {sorted(missing)}")
+            check_ordinary(module, stack)
+            check_modes(module, 134, trap=True)
+            print(f"AnTT and WasmEdge agree on stack overflow at step {ticks + 7}, stack {stack}.")
+            if stack == 0:
+                # The bottom and top are equal. Reading the wrong global still
+                # triggers unreachable on exactly the same instruction.
+                guard = bytes.fromhex("23 00 23 01 6b 41 10 49 04 40 00 0b")
+                body = module.read_bytes()
+                if guard not in body:
+                    raise SystemExit("missing stack guard")
+                edited = folder / "wrong-global.wasm"
+                edited.write_bytes(body.replace(guard, b"\x23\x01" + guard[2:], 1))
+                check_modes(edited, 134, trap=True)
+                (theory / "Lib.antt").write_text(overflow_claim(edited, table, stack, ticks, bases))
+                reference.expect_failure(theory, "checked", "certificate", "sample", diagnostic="NoProofFound")
+                print("AnTT rejected a malformed guard with the same trap and step count.")
+        # A later trap cannot justify refusing the earlier, successful guard.
+        changed = overflow_claim(module, table, 48, 29, bases, observed_at=78)
+        (theory / "Lib.antt").write_text(changed)
+        reference.expect_failure(theory, "checked", "certificate", "sample", diagnostic="NoProofFound")
+        print("AnTT rejected an earlier successful guard despite the eventual stack trap.")
 
 
 def check_replays(theory):
@@ -1192,6 +1270,7 @@ def check_frame_chains(theory):
 
 def main(theory):
     check_replays(theory)
+    check_overflows(theory)
     check_accesses(theory)
     check_slot(theory)
     check_pair(theory)

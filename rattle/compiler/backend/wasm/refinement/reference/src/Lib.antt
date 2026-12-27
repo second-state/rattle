@@ -15,6 +15,7 @@ use RattleWasm.File
 from RattleWasm.Mir use command
 from RattleWasm.Module use Bytes, Image
 from RattleWasm.Packed use Table, decode, lookup, lookup_with
+from RattleWasm.Trap use Overflow
 from std.List use List, [], ◌∷◌
 from std.Option use Option, map, none, some
 from std.Path use ap, fun_ext, refl, subst, ◌≡◌
@@ -84,4 +85,29 @@ certify {entries = entries} {main = main} {stack = stack} {image = image} {root 
       refines =
           subst (λ src. ExecutionOf src stack image root fuel) (same_source entries main stack ok)
             file.refines;
+    }
+
+-- A refused frame has its own conclusion. The ordinary Certificate
+-- still requires an observed successful exit and its byte.
+pub record OverflowCertificate (bytes : Bytes) (entries : Table) (main stack : ℕ) (image : Image)
+    (root ticks : ℕ) (labels : List Bytes) : Type 1 where
+  pub emitted : File.binary image root stack labels ≡ some bytes
+  pub aligned : Aligned entries
+  pub refines : Overflow (source entries main stack) main stack image root ticks
+
+pub certify_overflow :
+    {bytes : Bytes} {entries : Table} {main stack : ℕ} {image : Image} {root ticks : ℕ}
+    {labels : List Bytes}
+    → Aligned entries
+    → File.binary image root stack labels ≡ some bytes
+    → Overflow (Command.source entries main stack) main stack image root ticks
+    → OverflowCertificate bytes entries main stack image root ticks labels
+certify_overflow {entries = entries} {main = main} {stack = stack} {image = image}
+    {root = root} {ticks = ticks} ok file proof =
+    record {
+      emitted = file;
+      aligned = ok;
+      refines =
+          subst (λ src. Overflow src main stack image root ticks)
+            (same_source entries main stack ok) proof;
     }

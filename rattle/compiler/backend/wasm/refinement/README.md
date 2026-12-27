@@ -26,12 +26,6 @@ For a pointer spanning a whole live stack block, `free_matches` proves that MIR 
 
 The machine assumes a validated, instantiated module with i32 parameters and mutable i32 globals, zero or one i32 function result, and empty block signatures. The only modeled host call here is a terminating `proc_exit`. It distinguishes a live state, an invalid step, a trap, a normal return and a host exit. A finite evaluation budget can leave a live state. The model does not validate arbitrary binary input or model engine resource limits.
 
-[`Trap.antt`](src/Trap.antt) now records the first failure boundary. A MIR
-`for_frame` reservation below the supported room becomes `aborted
-stack_overflow`, while the corresponding Wasm guard theorem produces `trap`.
-These are separate boundary lemmas. They do not yet establish a general
-trap-to-abort correspondence for arbitrary compiled bodies.
-
 ### P0.2 · Simulation
 
 [Simulation.antt](src/Simulation.antt) follows the native [function simulation](../../refinement/function/src/Function.antt) design. The native [Processor](../../refinement/function/src/Processor.antt) interface expects a byte-addressed executable image, per-instruction memory rights and a witness table cache. Wasm has indexed functions, structured labels and separate linear memory. We relate its states directly to [RattleMachine](../../../../logic/semantics/machine/src/Machine.antt) and reuse [RattleBehavior.Allows](../../refinement/behavior/src/Behavior.antt).
@@ -207,7 +201,7 @@ This inductive bound applies to nullary functions with one direct child per call
 
 - [ReplayMir.antt](src/ReplayMir.antt) uses the real MIR entry, continuations, silent loop choices and world operations. Every successful step is a scheduled move of the awake thread. The world checks memory access history and the proof preserves disjointness of live blocks.
 - [ReplayEvent.antt](src/ReplayEvent.antt) checks call depth, projected target, arity, arguments in operand-stack order and return values. For each load or store it checks the direction, width and effective address including the instruction offset. A delay before the next MIR move cannot cross a call, return or memory instruction. The initial move admits no delay.
-- At each synchronization point the proof checks the page bound, every live block's bounds and absence of holes, and all initialized bytes. `prepend` turns any accepted prefix and a proof of its continuation into a simulation path, absorbing a finite delay into the preceding segment. `prove` gives bounded progress and a fair MIR explanation for every successful exit at any fuel.
+- At each synchronization point the proof checks the page bound, every live block's bounds and absence of holes, and all initialized bytes. `prefix` extends a proof of the remaining execution through an accepted prefix, absorbing a finite delay into the preceding segment. `prepend` specializes this rule to successful simulation paths. `prove` gives bounded progress and a fair MIR explanation for every successful exit at any fuel.
 - The certificate checks every packed function against the compiler's MIR semantics and re-encodes the complete module, including inactive functions. The test checks the step immediately before termination and compares the result with WasmEdge interpreter, JIT and AOT.
 
 | Compiled entry | Stack bytes | First terminal step | Exit |
@@ -222,6 +216,23 @@ This inductive bound applies to nullary functions with one direct child per call
 Each branching module includes both arms. One uses a loaded word as the argument of a recursive call. The other calls a separate function. Both paths reload a live caller byte after the call. The tests cross builds with different computed indices or recursive arguments, shift an all-zero array, overlap allocations and edit an unused function. All of these changes preserve the sample exit and must fail the corresponding proof.
 
 Replay covers a concrete run of each closed command. The general theorem is conditional on successful replay and a matching machine outcome. It assumes the ordinary `proc_exit` layout and projected function order. Missing or extra placements, unsupported operations and exhausted fuel before termination cannot establish the certificate. Universal bounds for arbitrary recursion, arbitrary raw pointers, effects and nontermination remain open.
+
+### Refusing a frame reservation
+
+[Trap.antt](src/Trap.antt) uses the same replay prefix as successful commands. At the end of the prefix the awake MIR thread must be about to reserve a frame. The Wasm caller depth and all live memory must still agree. The current Wasm instructions must compare the remaining stack with the requested size and enter the `unreachable` arm. The proof checks a representable stack pointer at or above the 1024-byte base and a strict shortage of room.
+
+The guard takes seven steps and leaves the store unchanged. A successful exit at any other fuel is impossible because the machine preserves terminal outcomes. MIR permits `StepBy.exhausts` at this reservation. Scheduling that step yields `aborted stack_overflow`. [Termination.antt](src/Termination.antt) extends the resulting run fairly and proves that MIR allows the status `overflowed` with an empty trace. [OverflowCertificate](reference/src/Lib.antt) transports this result to the compiler's interpretation of the packed table and checks the whole file.
+
+The recursive entry above uses the same source at four stack sizes. The test checks the instruction immediately before each outcome and compares interpreter, JIT and AOT diagnostics. Both a guard trap and a host exit of 134 can produce the same process status. Only the guard trap has an `unreachable` diagnostic.
+
+| Stack bytes | Prefix steps | First terminal step | Outcome |
+|---:|---:|---:|---|
+| 0 | 1 | 8 | Refused entry frame |
+| 16 | 29 | 36 | Refused first helper frame |
+| 48 | 71 | 78 | Refused recursive base-case frame |
+| 64 | — | 147 | Host exit 42 |
+
+Changing the global read by the guard can preserve both trap and step count. The check rejects that change and also rejects a claim that an earlier guard failed when only a later one did. The proof covers explicit guest stack checks. Other traps, engine resource limits and the synthetic WASI finish frame remain outside this overflow rule.
 
 ### Checking a complete scalar command
 
@@ -341,7 +352,7 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] Define a reusable MIR state and Wasm state invariant for execution simulations.
 - [x] Define the explicit MIR block and provenance pointer boundary for Wasm32 linear memory.
 - [x] Require disjoint memory images at simulation synchronization points.
-- [x] State the first stack-reservation failure boundary on both machines.
+- [x] [Relate a failed guest stack guard](#refusing-a-frame-reservation) to a permitted MIR frame refusal and prove that the command has no successful exit at any fuel.
 - [x] Match one-byte and four-byte MIR stores and loads with [Wasm instruction steps](src/ByteAccess.antt), including the access history, little-endian word decoding and preservation of unaffected bytes.
 - [x] [Derive the memory requests from a compiled entry with a mutable byte](#checking-a-compiled-stack-slot). Prove allocation at the frame base, both stores, the load, release and return from the initial machine states.
 - [x] [Check two live slots in one compiled frame](#checking-two-live-stack-slots), including four-byte stores and a load at offset 4, preservation of a neighboring byte and both outcomes of a full-word comparison.
@@ -358,7 +369,7 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] Link a variable function list with i32 signatures and mixed locals into the full `proc_exit` binary. Check the code of both branches on each build.
 - [ ] Generalize the bounds for branching and recursive calls beyond individual terminating executions.
 - [ ] Connect heap allocation and data segments to ordinary compiled commands.
-- [ ] Define how traps, resource refusals, divergence and scheduling relate to MIR. Restrict claims to supported programs until the serial scheduler can justify the required progress properties.
+- [ ] Define how other traps, resource refusals, divergence and scheduling relate to MIR. Restrict claims to supported programs until the serial scheduler can justify the required progress properties.
 
 ## Reproduce the checks
 

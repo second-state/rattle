@@ -1,67 +1,222 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- The first MIR reservation and the Wasm stack guard have the same failure
--- boundary. This is deliberately a small theorem until trap handling for
--- every memory and arithmetic fault is defined.
-from Prim.Native.Nat use ℕ, ◌<◌
-from RattleBehavior.Behavior use Shows, has_aborted, status_for
-from RattleDenotation.Operations use reserve, for_frame
-from RattleIntegers.Integer use pos
-from RattleLanguage.Syntax use u8, stack_overflow
-from RattleLanguage.Value use int
-from RattleMachine.Machine use StepBy, Steps, aborted, exhausts, first_step, halted, no_steps, moves, running, schedules
-from RattleMachine.Thread use Thread, ThreadStep, at_node, calls, new_thread
+-- A stack guard can explain an overflow only at a pending MIR frame
+-- reservation, on the same execution that reached this guard.
+from Prim.Native.Nat use zero, suc, ℕ, ◌+◌
+from RattleBehavior.Behavior use Allows, Source, has_aborted, overflowed
+from RattleDenotation.Operations use for_frame, reserve
+from RattleDenotation.Program use Program
+from RattleLanguage.Syntax use stack_overflow
+from RattleMachine.Machine use State, Steps, aborted, exhausts, halted, is_asleep, no_steps, running
+from RattleMachine.Thread use at_node
 from RattleTrees.Node use op
-from RattleTrees.Proofs.Tree use root-node
-from RattleTrees.Proofs.Tree use pure-bind, root-bind
-from RattleTrees.Tree use pure, root
-from RattleWasm.Command use initial
-from RattleWasm.Entry use world
-from RattleWasm.Mir use Returns, entry_call, source as mir_source
-from RattleWasm.Slot use image, short
-from RattleWasm.Execution use outcome, trap
-from RattleWasm.Machine use run
+from RattleWasm.Command use initial, source, starts
+use RattleWasm.Entry
+from RattleWasm.Invariant use MemoryRelation
+from RattleWasm.Machine use
+    Frame, Image, Stack, State as Wasm, Store, active, run, run_after, step, stopped, sub32, trapped
+from RattleWasm.Module use Code, const, end_block, global_get, if_then, lt_u, sub, unreachable
+from RattleWasm.Packed use Table
+from RattleWasm.Replay use Continuation, image_at, prefix, replay, sync
+from RattleWasm.ReplayMir use Separated
+from RattleWasm.Simulation use Exits, Move, host, prepend, schedule, success
+from RattleWasm.Termination use finish_as, terminal_status
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
 from std.Logic use inl
-from std.List use [], ◌∷◌
-from std.Option use some
-from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
-abbrev pub reservation : Thread
-reservation = at_node (op (inl (reserve for_frame)) λ _. pure (int u8 (pos 0))) [ pure ]
+abbrev pub overflow : State
+overflow = halted (aborted stack_overflow) []
 
-tree : (stack : ℕ) → Returns 0 stack
-tree stack = simp (pure-bind, root-bind, root-node)
+-- Recognize the guard before its first instruction. In particular a
+-- different unreachable instruction cannot witness stack exhaustion.
+abbrev short : Stack → Code → Bool
+short (top ∷ bottom ∷ _)
+      (global_get zero
+        ∷ global_get (suc zero)
+        ∷ sub
+        ∷ const size
+        ∷ lt_u
+        ∷ if_then
+        ∷ unreachable
+        ∷ end_block
+        ∷ _) =
+    eqb bottom 1024
+    && leb bottom top
+    && ltb top 4294967296
+    && ltb size 4294967296
+    && ltb (sub32 top bottom) size
+short _ _ = false
 
-pub mir_enters_frame : (stack : ℕ)
-    → ThreadStep (mir_source 0 stack).program (new_thread (entry_call 0)) reservation
-mir_enters_frame stack =
-    subst (λ own. ThreadStep (mir_source 0 stack).program
-        (new_thread (entry_call 0)) (at_node own [ pure ]))
-      (ap root (tree stack) ∙ root-node (op (inl (reserve for_frame)) λ _. pure (int u8 (pos 0))))
-      (calls (entry_call 0) pure [])
+abbrev pub guard : Wasm → Bool
+guard (active st f _) = elim f.stack [ [] ↦ short st.globals f.code | _ ↦ false ]
+guard _ = false
 
-pub mir_stack_overflow : (stack : ℕ) → stack < 16
-    → StepBy (mir_source 0 stack).program [ reservation ] world 0 reservation
-        (halted (aborted stack_overflow) [])
-mir_stack_overflow stack small =
-    exhausts reservation refl
+abbrev pub refused : Option State → Wasm → Bool
+refused (some (running [ at_node (op (inl (reserve for_frame)) k) ks ] w)) (active st f back) =
+    let m = running [ at_node (op (inl (reserve for_frame)) k) ks ] w in
+    not (is_asleep w 0)
+    && eqb (length ks) (length back)
+    && elim w.trace [ [] ↦ true | _ ↦ false ]
+    && sync m st.memory
+    && guard (active st f back)
+refused _ _ = false
 
-pub mir_traps : (stack : ℕ) → stack < 16
-    → Steps (mir_source 0 stack).program
-        (running [ new_thread (entry_call 0) ] world)
-        (halted (aborted stack_overflow) [])
-mir_traps stack small =
-    first_step
-      (schedules _ _ 0 _ refl refl (moves (mir_enters_frame stack)))
-      (first_step
-        (schedules _ _ 0 _ refl refl (mir_stack_overflow stack small))
-        (no_steps _))
+-- Keep the memory witnesses and the actual scheduled transitions up
+-- to and including the refused reservation. Simulation.Matches continues
+-- to exclude every trap from ordinary exit certificates.
+pub data Path (p : Program) (code : Image) : State → Wasm → Type 0 where
+  refusal : {m : State} {s : Wasm}
+      → guard s ≡ true
+      → MemoryRelation m s
+      → Move p m overflow
+      → Path p code m s
+  segment : {m after : State} {st : Store} {f : Frame} {back : List Frame}
+      → MemoryRelation m (active st f back)
+      → Move p m after
+      → (d : ℕ) → Path p code after (run code d (step code (active st f back)))
+      → Path p code m (active st f back)
 
-pub wasm_stack_trap : (stack a b : ℕ)
-    → stack < 16
-    → outcome (run (image a b) 8 (initial (image a b) 3 stack)) ≡ some trap
-wasm_stack_trap stack a b small = short stack a b small
+steps : {p : Program} {code : Image} {m : State} {s : Wasm} → Path p code m s → Steps p m overflow
+steps (refusal _ _ last) = prepend last (no_steps overflow)
+steps (segment _ move _ more) = prepend move (steps more)
 
-pub same_status : (stack : ℕ) (small : stack < 16)
-    → Shows (halted (aborted stack_overflow) []) (status_for stack_overflow) []
-same_status stack small = has_aborted
+stop : (p : Program) (code : Image) (m : State) (s : Wasm)
+    → refused (some m) s ≡ true
+    → Separated m
+    → Path p code m s
+stop p code (running [ at_node (op (inl (reserve for_frame)) k) ks ] w) (active st f back) ok
+      apart =
+    let t = at_node (op (inl (reserve for_frame)) k) ks in
+    let m = running [ t ] w in
+    let awake : is_asleep w 0 ≡ false = grind_qf only ok in
+    let empty : w.trace ≡ [] = grind_qf only ok in
+    let last : Move p m (halted (aborted stack_overflow) w.trace) =
+      schedule awake (exhausts t refl) in
+    refusal (grind_qf only ok) (image_at m (active st f back) apart (grind_qf only ok))
+      (subst (λ events. Move p m (halted (aborted stack_overflow) events)) empty last)
+stop _ _ _ _ bad _ = absurd (false≢true bad)
+
+pub trace :
+    (p : Program) (entries : Table) (code : Image) (ticks : ℕ) (bases : List ℕ) (m : State)
+    (s : Wasm)
+    → Separated m
+    → refused (replay p entries code ticks false bases m s) (run code ticks s) ≡ true
+    → Path p code m s
+trace p entries code ticks bases m s apart ok =
+    go (replay p entries code ticks false bases m s) refl ok
+  where
+    rule : Continuation p code
+    rule = record { holds = Path p code; extend = segment }
+
+    go : (r : Option State)
+        → replay p entries code ticks false bases m s ≡ r
+        → refused r (run code ticks s) ≡ true
+        → Path p code m s
+    go none _ bad = absurd (false≢true bad)
+    go (some end) same accepted =
+        prefix rule entries ticks false bases m s end apart same
+          (stop p code end (run code ticks s) accepted)
+
+-- The failing arm leaves the entire store unchanged, including the
+-- stack pointer. No memory write or call intervenes.
+pub forced : (code : Image) (st : Store) (f : Frame) (back : List Frame)
+    → guard (active st f back) ≡ true
+    → run code 7 (active st f back) ≡ stopped st trapped
+forced code st f back ok = go f.stack st.globals f.code ok
+  where
+    go : (stack globals : Stack) (body : Code)
+        → let store = record st { globals = globals } in
+          let current = active store (record f { code = body; stack = stack }) back in
+          guard current ≡ true → run code 7 current ≡ stopped store trapped
+    go [] (top ∷ bottom ∷ rest)
+          (global_get zero
+            ∷ global_get (suc zero)
+            ∷ sub
+            ∷ const size
+            ∷ lt_u
+            ∷ if_then
+            ∷ unreachable
+            ∷ end_block
+            ∷ tail)
+          good =
+        let fits : ltb size 4294967296 ≡ true = grind_qf only good in
+        let lacks : ltb (sub32 top bottom) size ≡ true = grind_qf only good in rw (fits, lacks) refl
+    go _ _ _ bad = absurd (false≢true bad)
+
+abbrev pub did_trap : Wasm → Bool
+did_trap (stopped _ trapped) = true
+did_trap _ = false
+
+-- Both successful exits and traps absorb all subsequent machine steps.
+after_exit :
+    (code : Image) (time : ℕ) {s : Wasm} {n : ℕ} → Exits s n → did_trap (run code time s) ≡ false
+after_exit _ zero success = refl
+after_exit _ zero host = refl
+after_exit code (suc n) success = after_exit code n success
+after_exit code (suc n) host = after_exit code n host
+
+after_trap :
+    (code : Image) (time : ℕ) (s : Wasm) → did_trap s ≡ true → did_trap (run code time s) ≡ true
+after_trap _ zero _ ok = ok
+after_trap code (suc n) (stopped st trapped) ok = after_trap code n (stopped st trapped) ok
+after_trap _ (suc _) _ bad = absurd (false≢true bad)
+
+exclusive : (code : Image) (s : Wasm) (ticks : ℕ)
+    → did_trap (run code ticks s) ≡ true
+    → (fuel n : ℕ) → Exits (run code fuel s) n
+    → ⊥
+exclusive code s ticks seen fuel n exit =
+    let commute : fuel + ticks ≡ ticks + fuel = omega in
+    let same =
+      sym (run_after code fuel ticks s)
+      ∙ ap (λ k. run code k s) commute
+      ∙ run_after code ticks fuel s in
+    false≢true (
+      sym (after_exit code ticks exit)
+      ∙ ap did_trap same
+      ∙ after_trap code fuel (run code ticks s) seen)
+
+reached : (code : Image) (r : Option State) (s : Wasm)
+    → refused r s ≡ true
+    → did_trap (run code 7 s) ≡ true
+reached code (some (running [ at_node (op (inl (reserve for_frame)) _) _ ] _)) (active st f back)
+      ok =
+    let checked : guard (active st f back) ≡ true = grind_qf only ok in
+    rw (forced code st f back checked) refl
+reached _ _ _ bad = absurd (false≢true bad)
+
+pub record Overflow (src : Source) (main stack : ℕ) (code : Image) (start ticks : ℕ) : Type 1 where
+  pub path : Path src.program code (Entry.initial main) (initial code start stack)
+  pub trapped_at : did_trap (run code (ticks + 7) (initial code start stack)) ≡ true
+  pub no_exit : (fuel n : ℕ) → Exits (run code fuel (initial code start stack)) n → ⊥
+  pub explains : Allows src (λ _ _. false) (terminal_status overflowed [])
+
+pub prove : (entries : Table) (main stack : ℕ) (code : Image) (start ticks : ℕ) (bases : List ℕ)
+    → let src = source entries main stack in
+      let entry = initial code start stack in
+      let result = replay src.program entries code ticks false bases (Entry.initial main) entry in
+      refused result (run code ticks entry) ≡ true → Overflow src main stack code start ticks
+prove entries main stack code start ticks bases checked =
+    let src = source entries main stack in
+    let entry = initial code start stack in
+    let first = Entry.initial main in
+    let result = replay src.program entries code ticks false bases first entry in
+    let paired =
+      trace src.program entries code ticks bases first entry
+        (λ _ _ _ has _. absurd (false≢true has)) checked in
+    let end : did_trap (run code (ticks + 7) entry) ≡ true =
+      ap did_trap (run_after code ticks 7 entry)
+      ∙ reached code result (run code ticks entry) checked in
+    record {
+      path = paired;
+      trapped_at = end;
+      no_exit = exclusive code entry (ticks + 7) end;
+      explains =
+          finish_as src first (starts entries main stack) (aborted stack_overflow) overflowed []
+            has_aborted (λ _ _. refl) (steps paired);
+    }

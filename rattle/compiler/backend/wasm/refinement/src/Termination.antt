@@ -4,8 +4,8 @@
 -- thread can be starved there and no further write can be passed over.
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
 from RattleBehavior.Behavior use
-    Allows, Behavior, Explains, Source, StartsIn, at_most, exited, has_returned, refusals_in,
-    takes_at_most
+    Allows, Behavior, Explains, Shows, Source, StartsIn, Status, at_most, exited, has_returned,
+    refusals_in, takes_at_most
 from RattleDenotation.Platform use Event, calls_in
 from RattleDenotation.Program use Program
 from RattleIntegers.Integer use pos
@@ -14,18 +14,22 @@ from RattleLanguage.Syntax use u8
 from RattleLanguage.Value use int
 from RattleMachine.Fairness use Run, access_count, in_calls, is_runnable, missed_writes
 from RattleMachine.History use Message
-from RattleMachine.Machine use State, Step, Steps, first_step, halted, no_steps, pauses, returned
+from RattleMachine.Machine use
+    Outcome, State, Step, Steps, first_step, halted, no_steps, pauses, returned
 from native.Bool use leb
 from std.Bool use Bool, false, false≢true
 from std.List use List, []
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
-abbrev pub terminal : ℕ → List Event → Behavior
-terminal code events _ = record {
-  status = exited code;
+abbrev pub terminal_status : Status → List Event → Behavior
+terminal_status status events _ = record {
+  status = status;
   trace = calls_in events;
   ledger = record { asked = λ _. 0; refused_maps = λ _. 0; refused_threads = 0 };
 }
+
+abbrev pub terminal : ℕ → List Event → Behavior
+terminal code = terminal_status (exited code)
 
 mod _ {program : Program} where
   pub join : {a b c : State} → Steps program a b → Steps program b c → Steps program a c
@@ -56,23 +60,24 @@ mod _ {program : Program} where
   settled (first_step _ more) zero impossible = absurd omega
   settled (first_step _ more) (suc n) later = settled more n omega
 
-mod _ (source : Source) (first : State) (starts : StartsIn source first) (code : ℕ)
-    (events : List Event)
+mod _ (source : Source) (first : State) (starts : StartsIn source first) (end : Outcome)
+    (status : Status) (events : List Event)
+    (shown : Shows (halted end events) status (calls_in events))
     (none_refused : (maps spawns : ℕ → Bool) → refusals_in maps spawns events ≡ 0)
-    (steps : Steps source.program first (halted (returned (int u8 (pos code))) events)) where
+    (steps : Steps source.program first (halted end events)) where
   abbrev run : Run source.program
   run = record { state = at steps; step = move steps }
 
   abbrev clock : ℕ → ℕ
   clock n = depth steps + n
 
-  explains : (n : ℕ) → Explains source run (clock n) (terminal code events n)
-  explains n = rw (settled steps (clock n) omega).0 (has_returned, tt,
+  explains : (n : ℕ) → Explains source run (clock n) (terminal_status status events n)
+  explains n = rw (settled steps (clock n) omega).0 (shown, tt,
       λ maps. omega (none_refused maps λ _. false),
       λ n. omega (none_refused (at_most n) (takes_at_most source.config n)))
 
-  pub finished : Allows source (λ _ _. false) (terminal code events)
-  finished = ∣ record {
+  pub finish_as : Allows source (λ _ _. false) (terminal_status status events)
+  finish_as = ∣ record {
     run = run;
     starts = starts;
     is_fair = record {
@@ -92,3 +97,12 @@ mod _ (source : Source) (first : State) (starts : StartsIn source first) (code :
     never_stops = λ target. (target, omega);
     explains = explains;
   } ∣₁
+
+pub finished : (source : Source) (first : State)
+    → StartsIn source first
+    → (code : ℕ) (events : List Event)
+    → ((maps spawns : ℕ → Bool) → refusals_in maps spawns events ≡ 0)
+    → Steps source.program first (halted (returned (int u8 (pos code))) events)
+    → Allows source (λ _ _. false) (terminal code events)
+finished source first starts code events =
+    finish_as source first starts (returned (int u8 (pos code))) (exited code) events has_returned

@@ -128,6 +128,8 @@ def main():
                   "store64_with _ n ∷ _ ↦ eqb width 4", "array_replay", diagnostic="NoProofFound")
     reject_change("machine", "ReplayEvent", "read_at f p.address size",
                   "write_at f p.address size", "array_replay", diagnostic="NoProofFound")
+    reject_change("machine", "Trap", "run code 7 (active st f back)",
+                  "run code 6 (active st f back)", "forced")
     reject_change("machine", "WideWord",
                   "wide_zero_effect = wide_word_effect (empty 1) 0 42",
                   "wide_zero_effect = wide_word_effect (empty 1) 0 43", "wide_zero_effect")
