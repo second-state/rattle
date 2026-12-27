@@ -15,7 +15,7 @@ from RattleMachine.Thread use Thread
 from RattleMachine.World use World
 from RattleMemory.Memory use Memory
 from RattleMemory.Result use Result, done, undefined
-from RattleWasm.Command use ExecutionOf, initial
+from RattleWasm.Command use ExecutionFrom, ExecutionOf, initial
 from RattleWasm.Divergence use Active, Diverges
 from RattleWasm.Machine use
     Image, State as Wasm, Store, active, exited as host_exit, invalid, returned, run, step, stopped,
@@ -219,12 +219,16 @@ finite src code (stopped store outcome) flag n st end why =
 finite src code invalid flag n st end why =
     subst (Allows src λ _ _. false) (sym (inactive code invalid flag n st refl grind_qf end)) why
 
+pub returns_from : {src : Source} {stack : ℕ} {code : Image} {entry : Wasm} {fuel : ℕ}
+    → ExecutionFrom src stack code entry fuel
+    → Refines src code entry
+returns_from {src} {code = code} {entry = entry} {fuel = fuel} it =
+    sample (finite src code entry false fuel (exited it.code) (exit it.reaches) it.explains)
+
 pub returns : {src : Source} {stack : ℕ} {code : Image} {root fuel : ℕ}
     → ExecutionOf src stack code root fuel
     → Refines src code (initial code root stack)
-returns {src} {stack} {code} {root} {fuel} it = sample (
-    finite src code (initial code root stack) false fuel (exited it.code) (exit it.reaches)
-      it.explains)
+returns it = returns_from it
 
 pub diverges : {src : Source} {code : Image} {s : Wasm} → Diverges src code s → Refines src code s
 diverges {src} {code} {s} it = sample (subst (Allows src λ _ _. false) (fun_ext same) it.explains)

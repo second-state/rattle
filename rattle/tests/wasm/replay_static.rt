@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0
+
+static FIRST: u8 = 0;
+static WORD: u32 = 0x12345678;
+static BYTES: [u8; 5] = [1, 2, 0, 40, 0];
+
+fn main() -> u8 {
+    if WORD == 0x12345678 { BYTES[3] + BYTES[1] + FIRST } else { 7 }
+}

@@ -17,7 +17,7 @@ from RattleWasm.Machine use Frame, Image, State as Wasm, Store, active, run, run
 from RattleWasm.Packed use Table
 from RattleWasm.Placement use Bases, infer
 from RattleWasm.Replay use Continuation, Pending, conclude, gives, prefix, replay
-from RattleWasm.ReplayMir use Separated
+from RattleWasm.ReplayMir use Separated, serial
 from RattleWasm.Serial use move
 from RattleWasm.Simulation use Exits, Move, Path, completed, host, last, segment, success
 from RattleWasm.Status use expected
@@ -104,7 +104,7 @@ mod _ {p : Program} {code : Image} (target : Target p code) where
         let result = prefix keep entries n delay bases m s end apart ok λ a. a in get delay result
       where
         get : (b : Bool)
-            → Pending {p = p} {code = code}
+            → Pending {p = p} {code = code} {policy = serial p}
                 (record { holds = λ _ _. Separated end; extend = λ _ _ _ a. a })
                 b m s
             → Separated end

@@ -3,10 +3,12 @@
 -- Replay the serial thread of the real MIR machine. A hint chooses storage
 -- for a fresh allocation. Code, operands, continuations and load results all
 -- come from the program, the denotation and the current world.
-from Prim.Native.Nat use zero, ℕ, ◌<◌
-from RattleDenotation.Operations use on_world, plain, reserve
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from RattleDenotation.Operations use for_tables, on_world, plain, reserve
 from RattleDenotation.Program use Program, enter
-from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp, allocate_stack, map_pages
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp, allocate_stack, find_static, map_pages
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found
 from RattleMachine.History use History, record_access
 from RattleMachine.Machine use State, halted, halts, is_asleep, moves, performs, returned, running
 from RattleMachine.Thread use
@@ -17,11 +19,12 @@ from RattleMemory.Proofs.Memory use Disjoint, IfDone, if_done-bind, stays_disjoi
 from RattleMemory.Result use Result, done
 from RattleTrees.Node use choose, fin, op, ret
 from RattleTrees.Tree use root
-from RattleWasm.Serial use Turn, turn
+from RattleWasm.Serial use Turn, move, turn
+from RattleWasm.Simulation use Move, compose
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr
-from std.Option use Option, none, some
+from std.Option use Option, none, some, some-injective
 from std.Path use refl, subst, ◌≡◌
 
 pub silent : 0 < 1
@@ -122,3 +125,72 @@ advances p base (running [ t ] w) = check (blocked w) refl
     check true _ = tt
     check false good = sound p base w t (grind_qf only good) (grind_qf only good)
 advances _ _ _ = tt
+
+-- A replay step can use either one fair serial turn, or a proved
+-- sequence of scheduling steps. Only the former is used for cycles.
+pub record Policy (p : Program) : Type 1 where
+  pub relation : State → State → Type 0
+  pub take : ℕ → State → Option State
+  pub sound : (base : ℕ) (m after : State)
+      → take base m ≡ some after
+      → relation m after × (Separated m → Separated after)
+  pub scheduled : {m after : State} → relation m after → Move p m after
+
+abbrev pub serial : (p : Program) → Policy p
+serial p = record {
+  relation = Turn p;
+  take = advance p;
+  sound = λ base m after ok. subst (Advances p m) ok (advances p base m);
+  scheduled = move;
+}
+
+-- A static address can disappear into a Wasm memory offset. Spend the
+-- actual table reservations and lookup turns after the preceding
+-- event, never a frame reservation, load or store.
+abbrev lookup : State → Bool
+lookup (running [ at_node (op (inl (reserve for_tables)) _) _ ] _) = true
+lookup (running [ at_node (op (inl (on_world (plain (find_static _)))) _) _ ] _) = true
+lookup _ = false
+
+mod _ (p : Program) where
+  abbrev resolve : ℕ → State → Option State
+  resolve zero m = some m
+  resolve (suc n) m = cond (lookup m) (bind (advance p 0 m) (resolve n)) (some m)
+
+  abbrev Preserved : State → State → Type 0
+  Preserved m end = Move p m end × (Separated m → Separated end)
+
+  extend : (first m end : State) (base : ℕ)
+      → Preserved first m
+      → advance p base m ≡ some end
+      → Preserved first end
+  extend first m end base prior ok =
+      let tick = (serial p).sound base m end ok in
+      (compose prior.0 (move tick.0), λ apart. tick.1 (prior.1 apart))
+
+  pub resolves : (n : ℕ) (first m end : State)
+      → Preserved first m
+      → resolve n m ≡ some end
+      → Preserved first end
+  resolves zero first m end prior ok = subst (Preserved first) (some-injective m end ok) prior
+  resolves (suc n) first m end prior ok = go (lookup m) ok λ x. resolves n first x end
+    where
+      go : (b : Bool)
+          → cond b (bind (advance p 0 m) (resolve n)) (some m) ≡ some end
+          → ((x : State) → Preserved first x → resolve n x ≡ some end → Preserved first end)
+          → Preserved first end
+      go false same _ = subst (Preserved first) (some-injective m end same) prior
+      go true more rec =
+          let next = bind_found (advance p 0 m) (resolve n) more in
+          rec next.0 (extend first m next.0 0 prior next.1) next.2
+
+  abbrev pub lookups : ℕ → Policy p
+  lookups n = record {
+    relation = Move p;
+    take = λ base m. bind (advance p base m) (resolve n);
+    sound = λ base m end ok.
+        let first = bind_found (advance p base m) (resolve n) ok in
+        let tick = (serial p).sound base m first.0 first.1 in
+        resolves n m first.0 end (move tick.0, tick.1) first.2;
+    scheduled = λ steps. steps;
+  }

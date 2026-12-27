@@ -7,6 +7,8 @@
 pub mod Module
 pub mod Packed
 pub mod Memory
+pub mod Data
+pub mod Statics
 pub mod LinearMemory
 pub mod PointerOffset
 pub mod Word

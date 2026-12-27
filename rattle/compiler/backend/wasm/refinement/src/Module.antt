@@ -245,9 +245,22 @@ names labels =
     section 0
       (sized [ 110, 97, 109, 101 ] ++ section 1 (leb 4 128 (length labels) ++ symbols 0 labels))
 
--- Both scalar command formats use type 1 for the host import.
-abbrev pub envelope : (types declarations symbols : Bytes) (top root : ℕ) → Image → Bytes
-envelope types declarations symbols top root functions =
+-- An active segment for the default memory, with an i32 constant offset.
+abbrev pub Segments : Type 0
+Segments = List (ℕ × Bytes)
+
+abbrev segments : Segments → Bytes
+segments [] = []
+segments ((address, contents) ∷ more) =
+    [ 0 ] ++ encode [ const address ] ++ sized contents ++ segments more
+
+abbrev pub data_section : Segments → Bytes
+data_section [] = []
+data_section (first ∷ more) = section 11 (leb 4 128 (suc (length more)) ++ segments (first ∷ more))
+
+abbrev pub initialized :
+    (types declarations symbols : Bytes) (top root pages : ℕ) → Segments → Image → Bytes
+initialized types declarations symbols top root pages contents functions =
     [ 0, 97, 115, 109, 1, 0, 0, 0 ]
     ++ section 1 types
     ++ section 2 (
@@ -258,7 +271,7 @@ envelope types declarations symbols top root functions =
         ++ [ 0, 1 ])
     ++ section 3 declarations
     ++ section 4 [ 1, 112, 1, 1, 1 ]
-    ++ section 5 ([ 1, 0 ] ++ leb 4 128 ((top + 65535) / 65536))
+    ++ section 5 ([ 1, 0 ] ++ leb 4 128 pages)
     ++ section 6 ([ 2, 127, 1 ] ++ encode [ const top ] ++ [ 127, 1 ] ++ encode [ const 1024 ])
     ++ section 7 (
         [ 2 ]
@@ -268,7 +281,12 @@ envelope types declarations symbols top root functions =
         ++ [ 0 ]
         ++ leb 4 128 root)
     ++ code_section functions
+    ++ data_section contents
     ++ symbols
+
+abbrev pub envelope : (types declarations symbols : Bytes) (top root : ℕ) → Image → Bytes
+envelope types declarations symbols top root functions =
+    initialized types declarations symbols top root ((top + 65535) / 65536) [] functions
 
 -- These commands may include additional [] → i32 helpers between
 -- finish and _start. Each helper has signature zero.

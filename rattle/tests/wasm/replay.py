@@ -26,9 +26,14 @@ def main():
     stack = (args.stack_size + 15) // 16 * 16
     with tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory() as project:
         module = Path(work) / "candidate.wasm"
-        table = machine.compile_projected(source, module, stack)
+        table, statics = machine.compile_tables(source, module, stack)
         theory = reference.prepare(Path(project))
-        if args.cycle:
+        if statics:
+            if args.expect is None or args.summarize:
+                parser.error("projected statics require --expect without --summarize")
+            machine.verify_statics(theory, module, table, statics, stack, args.expect,
+                                   budget=args.fuel, source=source)
+        elif args.cycle:
             machine.verify_cycle(theory, module, table, stack, *args.cycle, source=source)
         else:
             expected = "overflow" if args.overflow else args.expect

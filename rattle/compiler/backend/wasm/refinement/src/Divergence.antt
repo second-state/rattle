@@ -16,12 +16,16 @@ from std.Bool use false
 from std.List use List, []
 from std.Path use refl, subst
 
-pub data Progress (p : Program) (code : Image) (inv : Relation) : State → Wasm → Type 0 where
+pub data ProgressBy (rel : State → State → Type 0) (code : Image) (inv : Relation)
+    : State → Wasm → Type 0 where
   progress : {m after : State} {st : Store} {f : Frame} {back : List Frame}
       → MemoryRelation m (active st f back)
-      → Turn p m after
+      → rel m after
       → (d : ℕ) → inv after (run code d (step code (active st f back)))
-      → Progress p code inv m (active st f back)
+      → ProgressBy rel code inv m (active st f back)
+
+abbrev pub Progress : Program → Image → Relation → State → Wasm → Type 0
+Progress p = ProgressBy (Turn p)
 
 abbrev pub Active : Wasm → Type 0
 Active (active _ _ _) = Unit

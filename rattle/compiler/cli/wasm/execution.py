@@ -98,26 +98,42 @@ def disassemble(module):
         ops = [instruction(line) for line in lines]
         bodies[len(functions)] = ops
         functions.append(f"{form} [ {', '.join(ops)} ]")
-    return entry, functions, symbols, names, bodies
+    return entry, functions, symbols, names, bodies, wat
 
 
-def projection(output):
+def projected_tables(output):
     """Only numeric data from the compiler can enter a proof."""
-    table = {}
+    functions, statics = {}, {}
     for line in output.splitlines():
         row = json.loads(line)
-        if not isinstance(row, list) or len(row) != 2:
+        if not isinstance(row, list):
             raise ValueError("invalid MIR projection row")
-        key, payload = row
+        if len(row) == 3 and row[0] == "static":
+            table = statics
+            _, key, payload = row
+        elif len(row) == 2 and not statics:
+            table = functions
+            key, payload = row
+        else:
+            raise ValueError("invalid MIR projection row")
         if type(key) is not int or not 0 <= key < 2**64 or key in table:
             raise ValueError("invalid or duplicate MIR item ID")
         if (not isinstance(payload, list) or not 4 <= len(payload) <= 4096
                 or any(type(b) is not int or not 0 <= b < 256 for b in payload)):
             raise ValueError("invalid packed MIR")
         table[key] = bytes(payload)
-    if not 1 <= len(table) <= 32:
+    if not 1 <= len(functions) <= 32:
         raise ValueError("expected 1 to 32 projected MIR functions")
-    return table
+    if len(statics) > 32:
+        raise ValueError("too many projected statics")
+    return functions, statics
+
+
+def projection(output):
+    functions, statics = projected_tables(output)
+    if statics:
+        raise ValueError("expected a function-only projection")
+    return functions
 
 
 REPLAY_IMPORTS = reference.IMPORTS + """from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
@@ -149,10 +165,10 @@ from std.Path use refl, subst, sym, ◌≡◌
 """
 
 
-def command_input(module, table, stack, *, binary=None):
-    entry, functions, symbols, _, bodies = disassemble(module)
+def image_input(module, table, *, binary=None):
+    entry, functions, symbols, _, bodies, wat = disassemble(module)
     main = next(iter(table))
-    return entry, main, bodies, REPLAY_IMPORTS + reference.alignment(table) + f"""
+    return entry, main, bodies, wat, REPLAY_IMPORTS + reference.alignment(table) + f"""
 abbrev program : Image
 program = [ {', '.join(functions)} ]
 
@@ -161,7 +177,12 @@ bytes = {reference.literal(module.read_bytes() if binary is None else binary)}
 
 abbrev labels : List Bytes
 labels = [ {symbols} ]
+"""
 
+
+def command_input(module, table, stack, *, binary=None):
+    entry, main, bodies, _, header = image_input(module, table, binary=binary)
+    return entry, main, bodies, header + f"""
 encoded : binary program {entry} {stack} labels ≡ some bytes
 encoded = refl
 
@@ -222,6 +243,122 @@ sample = (Reference.verify (Reference.returns certificate),
     certificate.refines.all_exits ticks {expected}
     (exit_of (run program ticks (initial program {entry} {stack})) {expected}
         (subst (λ end. Gives end {expected}) (sym observed) refl)))
+"""
+
+
+STATIC_MODULES = {"RattleWasm.Data", "RattleWasm.Statics", "RattleWasmReference.Loaded",
+                  "Rattle-mir-specs.Formats.PackedPackedDeclaration", "Rattle-mir-specs.Constants"}
+STATIC_CHECKS = {"packed", "declared", "initialized", "apart", "fits", "agrees", "before_exit"}
+
+
+def wat_bytes(text):
+    """Read WABT's quoted bytes. AnTT independently re-encodes the entire section."""
+    result = bytearray()
+    at = 0
+    while at < len(text):
+        if text[at] != "\\":
+            result.extend(text[at].encode())
+            at += 1
+        elif at + 1 < len(text) and text[at + 1] in ('"', "'", "\\"):
+            result.append(ord(text[at + 1]))
+            at += 2
+        else:
+            pair = text[at + 1:at + 3]
+            if not re.fullmatch("[0-9a-fA-F]{2}", pair):
+                raise ValueError("unexpected WAT byte escape")
+            result.append(int(pair, 16))
+            at += 3
+    return bytes(result)
+
+
+def static_claim(module, table, statics, stack, expected, *, budget=512, binary=None):
+    entry, main, _, wat, header = image_input(module, table, binary=binary)
+    memory = re.findall(r"^  \(memory \(;0;\) (\d+)\)", wat, re.MULTILINE)
+    if len(memory) != 1:
+        raise ValueError("expected one memory32")
+    pages = int(memory[0])
+    segments = []
+    for address, encoded in re.findall(r'^  \(data \(;\d+;\) \(i32.const (-?\d+)\) "(.*)"\)', wat, re.MULTILINE):
+        payload = wat_bytes(encoded)
+        segments.append(f"({int(address) % (1 << 32)}, {reference.literal(payload)})")
+    rows = [f"({key}, {reference.literal(data)})" for key, data in statics.items()]
+    args = f"entries {main} {stack} items"
+    loaded = f"bytes entries rows {main} {stack} items program {entry} {pages} segments labels"
+    return """use Rattle.mir.specs.Constants
+from RattleLanguage.Syntax use Static
+from RattleMemory.Result use done
+from RattleWasm.Command use ExecutionFrom
+use RattleWasm.Data
+from RattleWasm.File use with_data
+from RattleWasm.Memory use empty
+from RattleWasm.Module use Segments
+from RattleWasm.Replay use replay_with, sync
+from RattleWasm.ReplayMir use lookups
+use RattleWasm.Statics
+use RattleWasmReference.Loaded
+""" + header + f"""
+abbrev rows : Table
+rows = [ {', '.join(rows)} ]
+
+abbrev segments : Segments
+segments = {reference.literal(segments)}
+
+encoded : with_data program {entry} {stack} {pages} segments labels ≡ some bytes
+encoded = refl
+
+abbrev items : List Static
+items = elim (Statics.decoded rows) [ some xs ↦ xs | none ↦ [] ]
+
+packed : Statics.decoded rows ≡ some items
+packed = refl
+
+declared : Loaded.declarations rows ≡ some items
+{reference.UNFOLDING}
+    Shape.bool Shape.u128 Shape.single Shapes.declaration Shapes.static Shapes.constant
+    Grammar.declaration Grammar.static Grammar.constant Parser.u128 Constants.constants_of
+declared = refl
+
+initialized : Statics.initial {args} ≡ done (Statics.blocks {args})
+initialized = refl
+
+apart : Data.separate (Statics.blocks {args}) ≡ true
+apart = refl
+
+fits : Data.valid {1024 + stack} {pages} segments ≡ true
+fits = refl
+
+agrees : sync (Statics.first {args}) (Data.load (empty {pages}) segments) ≡ true
+agrees = refl
+
+abbrev launch : State
+launch = Statics.entry program {entry} {stack} {pages} segments
+
+abbrev duration : ℕ
+duration = elapsed program {budget} launch
+
+bounded : duration ≤ {budget}
+bounded = within program {budget} launch
+
+stable : run program duration launch ≡ run program {budget} launch
+stable = same_end program {budget} launch
+
+checked : replay_with (lookups (Statics.src {args}).program 32) entries program duration false infer
+    (Statics.first {args}) launch ≡ some (last {expected})
+unfolding RattleTrees.Tree.iterate
+checked = simp (pure-bind, root-bind, root-node, root-generate)
+
+before_exit : outcome (run program (duration - 1) launch) ≡ none
+before_exit = refl
+
+observed : outcome (run program duration launch) ≡ some (expected {1024 + stack} {expected})
+observed = refl
+
+certificate : ExecutionFrom (Statics.src {args}) {stack} program launch duration
+certificate = (Statics.prove {args} program {entry} {pages} segments {expected} duration
+    omega initialized apart checked observed).0
+
+sample : Loaded.Verified {loaded}
+sample = Loaded.verify {loaded} duration encoded aligned packed declared fits agrees certificate
 """
 
 
@@ -438,7 +575,7 @@ def certify(candidate, module, stack, options):
                                      allow_abbrev=False, add_help=False)
     args = parse_outcome(parser, options)
     work = candidate.parent
-    table = projection((work / "witness").read_text())
+    table, statics = projected_tables((work / "witness").read_text())
     details = {
         "mir_execution_checked": True,
         "projected_functions": len(table),
@@ -446,6 +583,8 @@ def certify(candidate, module, stack, options):
     }
     modules = set()
     required = set()
+    if statics and (args.expect is None or args.summarize):
+        raise ValueError("projected statics require --expect without --summarize")
     if args.summarize:
         expected = "overflow" if args.overflow else args.expect
         claim, helpers = summary_claim(candidate, table, stack, expected, budget=args.fuel, binary=module)
@@ -468,7 +607,12 @@ def certify(candidate, module, stack, options):
         details.update(outcome="stack_overflow")
         summary = "stack overflow"
     else:
-        if not args.summarize:
+        if statics:
+            claim = static_claim(candidate, table, statics, stack, args.expect, budget=args.fuel, binary=module)
+            modules.update(STATIC_MODULES)
+            required.update(STATIC_CHECKS)
+            details["projected_statics"] = len(statics)
+        elif not args.summarize:
             claim = replay_claim(candidate, table, stack, args.expect, budget=args.fuel, binary=module)
             required.add("before_exit")
         details.update(outcome="exited", exit_status=args.expect)

@@ -5,12 +5,40 @@
 
 use base::ItemId;
 use codegen::Unit;
-use mir::{AllStatements, FunctionRef, Statement};
+use mir::{AllStatements, Declaration, FunctionRef, Rvalue, Statement};
+
+pub struct Projection {
+    pub functions: Vec<(u64, Vec<u8>)>,
+    pub statics: Vec<(u64, Vec<u8>)>,
+}
+
+// Codegen indexes static declarations by the id stored inside them.
+// Keep their packed initializers independent from the emitted data bytes.
+fn declaration(units: &[Unit], id: ItemId) -> Result<Vec<u8>, String> {
+    let mut found = None;
+    for unit in units {
+        for it in unit.declarations() {
+            if let Declaration::Static(item) = it.item().get() && item.id == id {
+                if found.is_some() {
+                    return Err(String::from("error: duplicate static in MIR projection"));
+                }
+                found = Some(it.item());
+            }
+        }
+    }
+    let packed = found.ok_or_else(|| String::from("error: missing static in MIR projection"))?;
+    let bytes = encoding::to_payload(packed);
+    if bytes.len() > 4096 {
+        return Err(String::from("error: static too large for MIR projection"));
+    }
+    Ok(bytes)
+}
 
 /// Root first, then direct callees in order of discovery. Bound the work
 /// for this diagnostic even for recursive or unexpectedly large programs.
-pub fn functions(units: &[Unit], root: ItemId) -> Result<Vec<(u64, Vec<u8>)>, String> {
+pub fn project(units: &[Unit], root: ItemId) -> Result<Projection, String> {
     let mut ids = vec![root];
+    let mut static_ids = Vec::new();
     let mut result = Vec::new();
     while result.len() < ids.len() {
         let id = ids[result.len()];
@@ -44,9 +72,20 @@ pub fn functions(units: &[Unit], root: ItemId) -> Result<Vec<(u64, Vec<u8>)>, St
                     }
                     ids.push(next);
                 }
+            } else if let Statement::Assign(_, Rvalue::StaticPointer(id)) = statement
+                && !static_ids.contains(&id)
+            {
+                if static_ids.len() >= 32 {
+                    return Err(String::from("error: too many statics in MIR projection"));
+                }
+                static_ids.push(id);
             }
         }
         result.push((id.to_bits(), bytes));
     }
-    Ok(result)
+    let mut statics = Vec::new();
+    for id in static_ids {
+        statics.push((id.to_bits(), declaration(units, id)?));
+    }
+    Ok(Projection { functions: result, statics })
 }

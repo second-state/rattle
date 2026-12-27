@@ -102,6 +102,8 @@ def exercise_replay(folder):
         ("tests/wasm/replay_tree.rt", ["--stack-size", "48"], "stack_overflow",
          ["--overflow", "--summarize", "--fuel", "78"],
          {"stack": 48, "recursive_helpers": [{"index": 3, "result": 41}]}),
+        ("tests/wasm/replay_static.rt", ["--stack-size", "64512"], "exited", ["--expect", "42"],
+         {"exit_status": 42, "stack": 64512, "projected_statics": 3}),
         ("tests/wasm/replay_copy.rt", [], "exited", ["--expect", "42"],
          {"exit_status": 42, "stack": 8388608, "fuel": 512}),
     ]:
@@ -113,13 +115,23 @@ def exercise_replay(folder):
             raise SystemExit(f"execution proof changed ordinary codegen for {source}")
         original = evidence.read_bytes()
         report = json.loads(original)
+        theorem = "Loaded.Verified" if "projected_statics" in fields else "Verified"
         if (report["scope"] != "execution-replay-v1" or report["outcome"] != outcome
                 or not report["mir_execution_checked"] or report["source_contracts_checked"]
                 or report["wasm_sha256"] != hashlib.sha256(body).hexdigest()
-                or report["antt"] != "accepted" or "sample : Verified" not in report["certificate"]
+                or report["antt"] != "accepted" or f"sample : {theorem}" not in report["certificate"]
                 or ("exit_status" in report) != (outcome == "exited")
                 or any(report[k] != v for k, v in fields.items())):
             raise SystemExit(f"bad execution proof report for {source}")
+        if "projected_statics" in fields:
+            data = bytes.fromhex("78 56 34 12 01 02 00 28")
+            if body.count(data) != 1:
+                raise SystemExit("missing static data segment")
+            module.write_bytes(body.replace(data, data[:4] + b"\x09" + data[5:]))
+            build("recheck-mir", source, module, *stack, *options, error="TypeMismatch: in `encoded`")
+            module.write_bytes(body)
+            build("verify-mir", source, module, *stack, *options, "--summarize",
+                  error="projected statics require --expect")
 
     # Keep the larger copied-array module in place for failed rechecks and builds.
     module.write_bytes(body[:-1] + bytes([body[-1] ^ 1]))

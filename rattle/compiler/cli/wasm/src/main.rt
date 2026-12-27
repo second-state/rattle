@@ -4,7 +4,7 @@
 //! `wasm MIR...` takes the options of `link`, and writes a module that runs the crate's `main`.
 //! Each `--export PATH` among them makes a function of the crate one that the host can call by its name.
 //! With an export, the crate needs no `main`.
-//! `wasm --project-mir PATH` prints packed functions for the instruction model tests.
+//! `wasm --project-mir PATH` prints packed functions and directly referenced statics.
 //! `wasm-witness` also prints the MIR projection for the external checker. Neither step proves it.
 
 #![targets("x86_64-linux")]
@@ -130,9 +130,9 @@ fn write_module(
     let projected = if let Some(path) = project {
         let root = wasm::find_export(&units, arguments.crate_name, path)
             .map_err(|message| format!("error: {message}"))?;
-        projection::functions(&units, root.function)?
+        Some(projection::project(&units, root.function)?)
     } else {
-        Vec::new()
+        None
     };
     let main = if has_main { Some(main) } else { None };
     let module = wasm::compile(&units, main, &found, &options).map_err(|message| {
@@ -145,8 +145,13 @@ fn write_module(
         }
     })?;
     disk::write(arguments.output, &module)?;
-    for (id, bytes) in projected {
-        println!("[{id}, {bytes:?}]");
+    if let Some(projection) = projected {
+        for (id, bytes) in projection.functions {
+            println!("[{id}, {bytes:?}]");
+        }
+        for (id, bytes) in projection.statics {
+            println!("[\"static\", {id}, {bytes:?}]");
+        }
     }
     Ok(())
 }

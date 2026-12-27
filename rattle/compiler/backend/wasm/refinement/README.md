@@ -81,7 +81,7 @@ The [machine test](../../../../tests/wasm/machine.py) passes `--project-mir main
 
 [Packed.antt](src/Packed.antt) decodes these bytes into the function table used by the MIR machine. The test proposes the three helper IDs in discovery order. AnTT checks every lookup, including the IDs embedded in the calls, the entry, type terms, parameters, result, all local types and the complete nested bodies. The injective layout for `count` maps MIR local 0 to Wasm local 0, return local 1 to slot 7 and locals 2 through 7 to slots 1 through 6. The unused scratch locals remain uninitialized. Wasm slot 8 holds the saved stack pointer.
 
-This diagnostic limits the projection to 32 functions with at most 4096 payload bytes each. The decoder accepts a scalar subset with direct calls, `Entry::Start`, no generic parameters and at most 16 nested body levels including the outermost body. It also accepts the array and const terms, strict or wrapping scalar addition, the `repeat` intrinsic and the `Element` projection used by the dynamic-index fixture. For memory operations it accepts `with_storage`, `store`, `address_of` and `load` on direct dereferences or that one computed element form. Unsupported tags, malformed lengths and trailing bytes fail the lookup.
+After the function rows, the projection prints each directly referenced static once as `["static", id, payload]` in discovery order. The limits are 32 functions and 32 statics with at most 4096 payload bytes per item. The decoder accepts a scalar subset with direct calls, `Entry::Start`, no generic parameters and at most 16 nested body levels including the outermost body. It also accepts the array and const terms, strict or wrapping scalar addition, the `repeat` intrinsic and the `Element` projection used by the dynamic-index fixture. For memory operations it accepts `with_storage`, `store`, `address_of` and `load` on direct dereferences or that one computed element form. Unsupported tags, malformed lengths and trailing bytes fail the lookup.
 
 ### Checking against the compiler's MIR semantics
 
@@ -250,6 +250,22 @@ Each branching module includes both arms. One uses a loaded word as the argument
 
 Replay covers a concrete run of each closed command. The general theorem is conditional on successful replay and a matching machine outcome. It assumes the ordinary `proc_exit` layout and projected function order. Missing or extra placements, unsupported operations and exhausted fuel before termination cannot establish the certificate.
 
+### Loading statics and active data segments
+
+```sh
+./wasm.sh verify-mir tests/wasm/replay_static.rt build/static.wasm --stack-size 64512 --expect 42
+./wasm.sh recheck-mir tests/wasm/replay_static.rt build/static.wasm --stack-size 64512 --expect 42
+python3 -B tests/wasm/replay.py tests/wasm/replay_static.rt --expect 42
+```
+
+[The example](../../../../tests/wasm/replay_static.rt) reads a four-byte word, two elements of the same array and a zero-initialized byte. With a 64,512-byte stack the first static starts at address 65,536, so the file must provide a second page. The execution report records three projected statics.
+
+- [Loaded.antt](reference/src/Loaded.antt) parses each packed declaration with the compiler's own format and checks the item ID against the projection. The [independent decoder](src/Packed.antt) must produce the same list of statics. It accepts scalar initializers and arrays of explicit or repeated scalars.
+- [Statics.antt](src/Statics.antt) proposes aligned addresses above the stack using the MIR type layouts. MIR's `initial_memory` checks the placement and builds the initial blocks, including access permissions. [Data.antt](src/Data.antt) applies the actual active segments to zero-filled memory in file order. The proof checks segment bounds, stack separation, block disjointness and every initialized byte before execution. Zero-filled objects may have no segment.
+- [ReplayMir.antt](src/ReplayMir.antt) allows a finite sequence of real MIR turns at a synchronization point. A Wasm load can encode the static address as an offset. Up to 32 consecutive type-table reservations and static lookups can therefore follow a turn without spending another Wasm instruction. Loads, stores, calls and frame reservations retain their own checks. The final theorem relates the entire file to the compiler's MIR semantics with the loaded statics attached.
+
+The tests cross initializers from two builds that differ only at an unread byte. They also shift a load between two elements with the same value. Both changes preserve the exit byte and fail different proof obligations. The current driver accepts statics with `--expect` and ordinary replay. Pointer initializers, general relocation and dynamic linking remain open.
+
 ### Proving bounds for recursive calls
 
 [Recursion.antt](src/Recursion.antt) composes a pure call at rank zero with a pair of instruction sequences around each recursive call. The rank decreases by one. The target, argument list, result, frame size and instruction counts can vary with rank. The rule checks both the MIR scheduling steps and Wasm execution before and after the child. Induction restores the caller's world, linear memory, globals and stack on return. A second induction joins any number of successful entries to a refused frame reservation. The trap retains the previously reserved frames.
@@ -357,7 +373,7 @@ For a single `count(n)` followed by a join, the bound is `34 * n + 79` steps. Fo
 
 A zero result restores the stack pointer and returns normally. A nonzero byte reaches the host exit unchanged. For any fuel, a successful exit has a matching fair MIR execution under `RattleBehavior.Allows`. The bound proves progress even if no earlier fuel reaches an exit. A separate Wasm theorem shows that below 32 bytes the guard in `main` or its callee traps within 21 steps. No successful MIR exit is claimed for a trap. The tests distinguish a stack trap from `proc_exit(134)` using the model outcome and WasmEdge diagnostics, since both give process status 134.
 
-[File.antt](src/File.antt) checks a whole file using the same image, stack size and entry index as the simulation. WABT proposes the functions, names and disassembly. AnTT interns i32 and i64 signatures in discovery order, encodes the type and function sections, checks the single `proc_exit` import, table, memory, globals and exports, and re-encodes all bodies with their grouped i32/i64 locals and the name section. The proof assumes a validated module and faithful instantiation. Additional imports, data segments and general linking remain open.
+[File.antt](src/File.antt) checks a whole file using the same image, stack size and entry index as the simulation. WABT proposes the functions, names and disassembly. AnTT interns i32 and i64 signatures in discovery order, encodes the type and function sections, checks the single `proc_exit` import, table, memory, globals and exports, and re-encodes all bodies with their grouped i32/i64 locals and the name section. The proof assumes a validated module and faithful instantiation. [Active data segments](#loading-statics-and-active-data-segments) are checked for static commands. Additional imports, passive segments and general linking remain open.
 
 Run `python3 -B tests/wasm/machine.py` from `rattle/` after building the Wasm compiler and AnTT. The test checks single and chained calls, all three return forms, wrapping across the `u32` boundary and a two-page memory. It checks the trap theorem with 0 and 16 bytes of stack. WasmEdge interpreter, JIT and AOT executions must agree with the model. The test pairs changed MIR with original Wasm and vice versa, and separately alters an intermediate operand, a tee destination, memory size, exit routine and custom sections. Every change preserves the observed status for the sample input 2 and must break the expected proof. This test generates its own certificates.
 
@@ -476,7 +492,8 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] [Compose proved calls with replay](#composing-replay-with-call-proofs) across live memory and multiple call sites in a returning command.
 - [x] [Compose a stack refusal with returning calls](#composing-replay-with-call-proofs) and derive the overflow behavior of the complete command.
 - [ ] Generalize the recursive call proofs to multiple recursive children and stateful recursion.
-- [ ] Connect heap allocation and data segments to ordinary compiled commands.
+- [x] [Load static declarations and active data segments](#loading-statics-and-active-data-segments) for ordinary compiled commands and match the initialized memory before replay.
+- [ ] Connect heap allocation to ordinary compiled commands.
 - [x] [Observe the whole pure execution](#observing-the-full-execution) through one fair MIR run for every nondecreasing, unbounded sampling of the Wasm machine.
 - [x] [Prove silent divergence](#proving-silent-divergence) for productive serial invariants, including replayed cycles with branching, calls and live memory.
 - [ ] Define how other traps, resource refusals, observable infinite executions and scheduling relate to MIR. Restrict claims to supported programs until the serial scheduler can justify the required progress properties.

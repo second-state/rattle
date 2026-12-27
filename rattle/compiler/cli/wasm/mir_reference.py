@@ -20,7 +20,7 @@ def prepare(folder):
     crates = rebased(folder / "Claim")["mounts"]
     config = rebased(THEORY)
     config["mounts"]["RattleWasm"] = str(THEORY)
-    for crate in ("Rattle.mir.specs", "Rattle.encoding.specs"):
+    for crate in ("Rattle.mir.specs", "Rattle.mir.types", "Rattle.encoding.specs"):
         config["mounts"][crate] = crates[crate]
     bridge = folder / "RattleWasmReference"
     shutil.copytree(THEORY / "reference/src", bridge / "src")

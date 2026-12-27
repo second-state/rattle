@@ -6,15 +6,15 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
 from RattleDenotation.Program use Program
 from RattleLanguage.Syntax use
-    BinaryOp, Body, Function, Mode, Operand, Place, Rvalue, Statement, Term, Ty, add, address_of,
-    assign,
-    array_term, binary, block, call, constant, const_term, copy, deref, element_of, eq, exit,
-    function, load, loop, lt, mul, ne, operand, repeat, return, skip, store, sub, type_term,
-    u16, u32, u64, u8, with_storage, strict, wrapping, ◌⨾◌
+    BinaryOp, Body, Constant, Constants, Function, Mode, Operand, Place, Rvalue, Statement, Static,
+    Term, Ty, add, address_of, aggregate_constant, array_term, assign, binary, block, call,
+    const_term, constant, copy, deref, element_of, eq, exit, function, load, loop, lt, mul, ne,
+    next_constant, no_constants, operand, repeat, repeat_constant, return, scalar_constant, skip,
+    static_pointer, store, strict, sub, type_term, u16, u32, u64, u8, with_storage, wrapping, ◌⨾◌
 from RattleWasm.Module use Bytes
 from native.Bool use eqb, ltb
 from native.List use length
-from std.Bool use cond
+from std.Bool use cond, false, true
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 
@@ -77,7 +77,13 @@ ty = tagged [
   (2, pure Ty.usize),
   (4, pure Ty.raw_pointer),
   (5, pure Ty.non_null),
-  (6, tagged [ (0, pure (Ty.int u8)), (1, pure (Ty.int u16)), (2, pure (Ty.int u32)), (3, pure (Ty.int u64)) ]),
+  (6,
+      tagged [
+        (0, pure (Ty.int u8)),
+        (1, pure (Ty.int u16)),
+        (2, pure (Ty.int u32)),
+        (3, pure (Ty.int u64)),
+      ]),
   (9, number >>= λ index. pure (Ty.generic index)),
 ]
 
@@ -95,25 +101,21 @@ abbrev arg : Read Operand
 arg = tagged [ (0, number >>= λ i. pure (copy i)), (1, literal) ]
 
 abbrev modes : (Mode → BinaryOp) → Read BinaryOp
-modes op = tagged [
-  (0, pure (op strict)),
-  (1, pure (op wrapping)),
-]
+modes op = tagged [ (0, pure (op strict)), (1, pure (op wrapping)) ]
 
 abbrev operator : Read BinaryOp
-operator = tagged [
-  (0, modes add),
-  (1, modes sub),
-  (2, modes mul),
-  (21, pure eq),
-  (22, pure ne),
-  (23, pure lt),
-]
+operator =
+    tagged [
+      (0, modes add),
+      (1, modes sub),
+      (2, modes mul),
+      (21, pure eq),
+      (22, pure ne),
+      (23, pure lt),
+    ]
 
 abbrev projection : Read (Place → Place)
-projection = tagged [
-  (1, arg >>= λ index. pure (λ place. element_of place index)),
-]
+projection = tagged [ (1, arg >>= λ index. pure λ place. element_of place index) ]
 
 abbrev projections : Place → ℕ → Read Place
 projections place zero = pure place
@@ -128,15 +130,10 @@ place = do
   t ← ty
   count ← number
   let base = deref pointer t
-  elim count [
-    zero ↦ pure base
-    | suc n ↦ sized (projections base n)
-  ]
+  elim count [ zero ↦ pure base | suc n ↦ sized (projections base n) ]
 
 abbrev intrinsic_value : Read RattleLanguage.Syntax.Intrinsic
-intrinsic_value = tagged [
-  (4, ty >>= λ t. pure (repeat t)),
-]
+intrinsic_value = tagged [ (4, ty >>= λ t. pure (repeat t)) ]
 
 abbrev expression : Read Rvalue
 expression = tagged [
@@ -144,14 +141,12 @@ expression = tagged [
   (2, do op ← operator; t ← ty; a ← arg; b ← arg; pure (binary op t a b)),
   (13, place >>= λ p. pure (load p)),
   (14, place >>= λ p. pure (address_of p)),
+  (25, little 8 >>= λ id. pure (static_pointer id)),
   (27, do op ← intrinsic_value; args ← items arg; pure (Rvalue.intrinsic op args)),
 ]
 
 abbrev assignment : Read Statement
-assignment = do
-  i ← number
-  r ← expression
-  pure (assign i r)
+assignment = do i ← number; r ← expression; pure (assign i r)
 
 abbrev write : Read Statement
 write = do p ← place; a ← arg; pure (store p a)
@@ -226,3 +221,42 @@ lookup = lookup_with decode
 
 abbrev pub projected : Table → Program → Program
 projected entries p = record p { functions = lookup entries }
+
+-- Independently decode the directly referenced static declarations.
+-- A scalar constant carries a tagged integer, unlike a function operand.
+abbrev scalar : Read Constant
+scalar = do t ← ty; bits ← tagged [ (0, number), (1, little 8) ]; pure (scalar_constant t bits)
+
+abbrev fields : List Constant → Constants
+fields [] = no_constants
+fields (c ∷ cs) = next_constant c (fields cs)
+
+abbrev elements : Read (List Constant)
+elements = items (expect 0 >>= λ _. scalar)
+
+abbrev aggregate : Read Constant
+aggregate = do
+  t ← ty
+  variant ← number
+  values ← elements
+  pure (aggregate_constant t variant (fields values))
+
+abbrev repeated : Read Constant
+repeated = do
+  t ← ty
+  count ← little 8
+  values ← elements
+  elim values [ [ value ] ↦ pure (repeat_constant t count value) | _ ↦ fail ]
+
+abbrev declaration : Read Static
+declaration = do
+  _ ← expect 3
+  id ← little 8
+  terms ← items term
+  t ← ty
+  value ← tagged [ (0, scalar), (1, aggregate), (5, repeated) ]
+  writable ← tagged [ (0, pure false), (1, pure true) ]
+  pure (record { id = id; terms = terms; type = t; initial = value; writable = writable })
+
+abbrev pub decode_static : Bytes → Option Static
+decode_static bytes = elim (sized declaration bytes) [ some (item, []) ↦ some item | _ ↦ none ]

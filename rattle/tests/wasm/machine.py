@@ -13,8 +13,9 @@ from finish import mode_commands, run_modes
 
 sys.path.insert(0, str(ROOT / "compiler/cli/wasm"))
 from checker import SCALAR, check
-from execution import (SUMMARY_MODULES, cycle_claim, disassemble, overflow_claim, projection,
-                       replay_claim, summary_claim, validate_claim)
+from execution import (STATIC_CHECKS, STATIC_MODULES, SUMMARY_MODULES, cycle_claim, disassemble,
+                       overflow_claim, projected_tables, projection, replay_claim, static_claim,
+                       summary_claim, validate_claim)
 import reference
 
 
@@ -197,7 +198,7 @@ mir_{op} = refl
 
 
 def model(module, table, x, stack, expected, caller=Caller(), exact_steps=None):
-    entry, functions, symbols, names, bodies = disassemble(module)
+    entry, functions, symbols, names, bodies, _ = disassemble(module)
     payload = ", ".join(map(str, module.read_bytes()))
     count = int(re.search(r"func\[(\d+)\] .*<loops::count>", names)[1])
     loop = None
@@ -325,11 +326,18 @@ guard_trap = short program {entry} {count} {stack} test linked 8 8 (at program {
     return text
 
 
-def compile_projected(source, module, stack):
+def compile_tables(source, module, stack):
     output = subprocess.check_output(
         ["./wasm.sh", source, module, "--stack-size", str(stack), "--project-mir", "main"],
         cwd=ROOT, text=True)
-    return projection(output)
+    return projected_tables(output)
+
+
+def compile_projected(source, module, stack):
+    table, statics = compile_tables(source, module, stack)
+    if statics:
+        raise ValueError(f"unexpected static declaration in {source}")
+    return table
 
 
 def build(folder, text, stack, *, name="loops", functions=5):
@@ -360,6 +368,13 @@ def check_modes(module, expected, *, trap):
 def check_claim(theory, module, stack, claim, modules, extra, source):
     validate_claim(theory, module, claim, modules, extra)
     check_ordinary(module, stack, source)
+
+
+def verify_statics(theory, module, table, statics, stack, expected, *, budget=512, source=None):
+    claim = static_claim(module, table, statics, stack, expected, budget=budget)
+    check_claim(theory, module, stack, claim, STATIC_MODULES, STATIC_CHECKS, source)
+    check_modes(module, expected, trap=False)
+    print(f"AnTT and WasmEdge agree for {len(statics)} statics, stack {stack}, exit {expected}.")
 
 
 def verify_replay(theory, module, table, stack, expected, *, budget=512, exact=None,
@@ -727,7 +742,59 @@ def check_recursion(theory):
         print("AnTT rejected a changed MIR or Wasm decrement even on the inactive branch.")
 
 
+def check_statics(theory):
+    with tempfile.TemporaryDirectory() as work:
+        folder = Path(work)
+        source = folder / "replay_static.rt"
+        source.write_text((ROOT / "tests/wasm/replay_static.rt").read_text())
+        module = folder / "mixed.wasm"
+        for stack in (64512, 64):
+            table, statics = compile_tables(source, module, stack)
+            if len(statics) != 3:
+                raise ValueError("the two reads of BYTES should share a declaration")
+            verify_statics(theory, module, table, statics, stack, 42, source=source)
+
+        # A wrong outer ID changes neither the packed initializer nor the run.
+        bad = {key + 1: data for key, data in statics.items()}
+        (theory / "Lib.antt").write_text(static_claim(module, table, bad, 64, 42))
+        reference.expect_failure(theory, "declared", "sample")
+
+        # Change only a byte that the guest never reads. Isolate the initial
+        # memory check before replay can independently reject the same bytes.
+        other = folder / "unused.wasm"
+        source.write_text(source.read_text().replace("[1, 2,", "[9, 2,"))
+        same, changed = compile_tables(source, other, 64)
+        if same != table or changed == statics:
+            raise ValueError("expected only the static initializer to change")
+        verify_statics(theory, other, table, changed, 64, 42, source=source)
+        for binary, rows in [(module, changed), (other, statics)]:
+            claim = static_claim(binary, table, rows, 64, 42)
+            (theory / "Lib.antt").write_text(claim.split("abbrev launch : State")[0])
+            reference.expect_failure(theory, "agrees")
+        print("AnTT rejected wrong declaration IDs and changed unread initializer bytes.")
+
+        # Zero-filled memory, padding between objects and a lookup in a callee.
+        for text, expected in [
+                ("static ZERO: u8 = 0; fn main() -> u8 { ZERO }", 0),
+                ("""static LOW: u8 = 1;
+static HIGH: u64 = 0x0102030405060708;
+fn fetch() -> u8 { if HIGH == 0x0102030405060708 { 40 + LOW } else { 6 } }
+fn main() -> u8 { LOW + fetch() }
+""", 42)]:
+            source.write_text(text)
+            table, statics = compile_tables(source, module, 64)
+            verify_statics(theory, module, table, statics, 64, expected, source=source)
+
+        # An equal value at another address must still fail the load event.
+        for index, binary in [(3, module), (2, other)]:
+            source.write_text(f"static ROW: [u8; 5] = [42; 5]; fn main() -> u8 {{ ROW[{index}] }}")
+            table, statics = compile_tables(source, binary, 64)
+            verify_statics(theory, binary, table, statics, 64, 42, source=source)
+        reject_replay(theory, static_claim(module, table, statics, 64, 42), "a shifted static load")
+
+
 def check_replays(theory):
+    check_statics(theory)
     check_recursion(theory)
     with tempfile.TemporaryDirectory() as work:
         folder = Path(work)

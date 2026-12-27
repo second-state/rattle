@@ -1,0 +1,100 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Launch an ordinary command from the MIR loader's initialized blocks
+-- and the active data segments encoded in the Wasm file.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌<◌
+from RattleBehavior.Behavior use Source, StartsIn
+from RattleDenotation.Context use type_layout
+from RattleDenotation.Program use Program
+from RattleLanguage.Options use bind, traverse
+from RattleLanguage.Syntax use Static
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use instantiate
+from RattleMachine.Machine use State, running
+from RattleMachine.Statics use Placement, initial_memory
+from RattleMachine.Thread use new_thread
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use Result, done
+from RattleWasm.Command use ExecutionFrom, source
+from RattleWasm.Data use disjoint, load, separate
+from RattleWasm.Entry use world
+from RattleWasm.Execution use outcome
+from RattleWasm.Machine use Image, State as Wasm, launch, run
+from RattleWasm.Memory use empty
+from RattleWasm.Mir use entry_call
+from RattleWasm.Module use Segments
+from RattleWasm.Packed use Table, decode_static
+from RattleWasm.Placement use infer
+from RattleWasm.Replay use prove_from, replay_with
+from RattleWasm.ReplayMir use lookups
+from RattleWasm.Simulation use last
+from RattleWasm.Status use expected
+from RattleWasm.Unary use store
+from native.Bool use eqb
+from std.Bool use cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev pub attach : List Static → Source → Source
+attach items src = record src { program = record src.program { statics = items } }
+
+abbrev pub decoded : Table → Option (List Static)
+decoded rows = traverse (λ row. decode_static row.1) rows
+
+-- The layout only proposes addresses. The actual loader checks types,
+-- initializers, alignment, address space and non-overlap independently.
+abbrev addresses : Program → ℕ → List Static → ℕ → ℕ
+addresses _ _ [] _ = 0
+addresses p at (item ∷ more) id =
+    let layout =
+      bind (instantiate p.declarations (record { parameter_count = 0; terms = item.terms }) [])
+        λ env.
+          type_layout (record { declarations = p.declarations; environment = env }) item.type in
+    elim layout [
+      | none ↦ 0
+      | some l ↦
+          let base = ((at + l.align - 1) / l.align) * l.align in
+          cond (eqb id item.id) base (addresses p (base + l.size) more id)
+    ]
+
+abbrev pub entry : Image → ℕ → ℕ → ℕ → Segments → Wasm
+entry code root stack pages segments =
+    launch code (store (1024 + stack) 1024 [] (load (empty pages) segments)) root
+
+mod _ (entries : Table) (main stack : ℕ) (items : List Static) where
+  abbrev pub src : Source
+  src = attach items (source entries main stack)
+
+  abbrev places : Placement x86_64
+  places = record {
+    of_static = addresses src.program (1024 + stack) items;
+    of_nans = λ _. 0;
+    of_function = λ _ _. (0, omega);
+    of_table = λ _ _. (0, omega);
+  }
+
+  abbrev pub initial : Result Memory
+  initial = initial_memory src.program places
+
+  abbrev pub blocks : Memory
+  blocks = elim initial [ done mem ↦ mem | _ ↦ [] ]
+
+  abbrev pub first : State
+  first = running [ new_thread (entry_call main) ] (record world { memory = blocks })
+
+  pub starts : initial ≡ done blocks → StartsIn src first
+  starts ok = (places, rw ok refl)
+
+  pub prove : (code : Image) (root pages : ℕ) (segments : Segments) (n ticks : ℕ)
+      → n < 256
+      → initial ≡ done blocks
+      → separate blocks ≡ true
+      → let s = entry code root stack pages segments in
+        replay_with (lookups src.program 32) entries code ticks false infer first s ≡ some (last n)
+        → outcome (run code ticks s) ≡ some (expected (1024 + stack) n)
+        → (exec : ExecutionFrom src stack code s ticks) × (exec.code ≡ n)
+  prove code root pages segments n ticks bound loaded apart =
+      prove_from src (lookups src.program 32) entries stack code
+        (entry code root stack pages segments) first n ticks infer bound (starts loaded)
+        (disjoint blocks apart)

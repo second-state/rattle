@@ -1,0 +1,82 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Active data segments initialize memory zero in file order. The
+-- command reserves everything below the stack top before any static.
+from Prim.Native.Nat use zero, suc, ℕ
+from RattleLanguage.Options use all
+from RattleMemory.Memory use Block, has_address, is_clear_of
+from RattleMemory.Proofs.Memory use Disjoint, found_has, is_clear
+from RattleWasm.Memory use Memory, empty, fits, put
+from RattleWasm.Module use Bytes, Segments
+from native.Bool use leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev write : Memory → ℕ → Bytes → Memory
+write mem _ [] = mem
+write mem base (b ∷ more) = write (put mem base b) (suc base) more
+
+abbrev pub load : Memory → Segments → Memory
+load mem [] = mem
+load mem ((base, bytes) ∷ rest) = load (write mem base bytes) rest
+
+abbrev pub valid : ℕ → ℕ → Segments → Bool
+valid top pages segments =
+    let mem = empty pages in
+    fits mem 0 top
+    && all
+        (λ segment.
+          leb top segment.0
+          && ltb segment.0 4294967296
+          && fits mem segment.0 (length segment.1)
+          && all (λ b. ltb b 256) segment.1)
+        segments
+
+-- Check the actual blocks built by MIR's loader, including zero-filled
+-- statics that need no bytes in the file.
+abbrev pub separate : List Block → Bool
+separate [] = true
+separate (b ∷ bs) = all (is_clear_of b.addresses) bs && separate bs
+
+apart : (b : Block) (bs : List Block) (i a : ℕ)
+    → all (is_clear_of b.addresses) bs ≡ true
+    → has_address b a ≡ true
+    → found_has (get_elem? bs i) a ≡ true
+    → ⊥
+apart _ [] _ _ _ _ bad = false≢true bad
+apart b (old ∷ _) zero a clear has also =
+    false≢true (sym (is_clear b.addresses old a (grind_qf only clear) (grind_qf only has)) ∙ also)
+apart b (_ ∷ rest) (suc i) a clear has also = apart b rest i a (grind_qf only clear) has also
+
+pub disjoint : (blocks : List Block) → separate blocks ≡ true → Disjoint blocks
+disjoint [] _ _ _ _ bad _ = absurd (false≢true bad)
+disjoint (b ∷ bs) ok zero zero _ _ _ = refl
+disjoint (b ∷ bs) ok zero (suc j) a left right =
+    absurd (apart b bs j a (grind_qf only ok) left right)
+disjoint (b ∷ bs) ok (suc i) zero a left right =
+    absurd (apart b bs i a (grind_qf only ok) right left)
+disjoint (_ ∷ bs) ok (suc i) (suc j) a left right =
+    ap suc (disjoint bs (grind_qf only ok) i j a left right)
+
+-- The last byte fits, later segments win, and the rest stays zero.
+abbrev example : Segments
+example = [ (65533, [ 1, 2, 3 ]), (65534, [ 42 ]) ]
+
+pub boundary : valid 65533 1 example ≡ true
+boundary = refl
+
+pub stack_overlap : valid 65534 1 example ≡ false
+stack_overlap = refl
+
+pub page_overrun : valid 1024 1 [ (65535, [ 1, 2 ]) ] ≡ false
+page_overrun = refl
+
+pub contents :
+    let m = load (empty 1) example in
+    (m.contents 65532 ≡ 0)
+    × (m.contents 65533 ≡ 1)
+    × (m.contents 65534 ≡ 42)
+    × (m.contents 65535 ≡ 3)
+contents = (refl, refl, refl, refl)

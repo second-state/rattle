@@ -2,12 +2,12 @@
 
 -- Rebuild the whole proc_exit command. The backend interns signatures in
 -- discovery order, starting with main and finish. The host uses type 1.
-from Prim.Native.Nat use suc, ℕ, ◌+◌
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌/◌
 from RattleLanguage.Options use only_if, ◌>>=◌
 from RattleWasm.Command use Refines
 from RattleWasm.Module use
-    Bytes, Image, LocalType, Signature, envelope, exit_host, i32_local, leb, local_byte, names,
-    signature
+    Bytes, Image, LocalType, Segments, Signature, exit_host, i32_local, initialized, leb,
+    local_byte, names, signature
 from RattleWasm.Packed use Table
 from native.Bool use eqb, ltb
 from native.List use length
@@ -55,8 +55,8 @@ declarations (f ∷ rest) types = do
   tail ← declarations rest entry.1
   some (tail.0, leb 4 128 entry.0 ++ tail.1)
 
-abbrev pub binary : Image → (root stack : ℕ) → List Bytes → Option Bytes
-binary (exit_host ∷ body) root stack labels = do
+abbrev pub with_data : Image → (root stack pages : ℕ) → Segments → List Bytes → Option Bytes
+with_data (exit_host ∷ body) root stack pages contents labels = do
   let image = exit_host ∷ body
   _ ←
       only_if
@@ -67,8 +67,12 @@ binary (exit_host ∷ body) root stack labels = do
   table ← declarations body [ ([], some i32_local), ([ i32_local ], none) ]
   let types = leb 4 128 (length table.0) ++ signatures table.0
   let ids = leb 4 128 (length body) ++ table.1
-  some (envelope types ids (names labels) (1024 + stack) root image)
-binary _ _ _ _ = none
+  some (initialized types ids (names labels) (1024 + stack) root pages contents image)
+with_data _ _ _ _ _ _ = none
+
+abbrev pub binary : Image → (root stack : ℕ) → List Bytes → Option Bytes
+binary image root stack labels =
+    with_data image root stack ((1024 + stack + 65535) / 65536) [] labels
 
 pub record Certificate (bytes : Bytes) (entries : Table) (main stack : ℕ) (image : Image)
     (root fuel : ℕ) (labels : List Bytes) : Type 1 where
