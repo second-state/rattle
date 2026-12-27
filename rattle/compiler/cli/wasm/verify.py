@@ -80,12 +80,9 @@ proof = certify bytes refl
     }
 
 
-def verify(mode, crate, candidate, output, *inputs):
-    if mode not in ("verify-mir", "recheck-mir", "verify-write-all", "recheck-write-all"):
-        raise ValueError("unknown verification mode")
-    work = candidate.parent
-    kind, code, requested, depth, *literal = (work / "witness").read_text().split()
-    code, requested = int(code), int(requested)
+def specialized(mode, crate, work, module, requested, stack):
+    kind, code, size, depth, *literal = (work / "witness").read_text().split()
+    code = int(code)
     payload = bytes(map(int, literal))
     constant = kind == "constant-u8-v1" and not payload and 0 <= code <= 255
     whole = kind == "write-all-contract-v1"
@@ -94,21 +91,10 @@ def verify(mode, crate, candidate, output, *inputs):
     writing = (whole or kind == "literal-write-v1") and 1 <= len(payload) <= 64 and code == 0
     if not (constant or writing) or depth != "128":
         raise ValueError("unsupported MIR witness or type depth")
-    stack = (requested + 15) // 16 * 16
+    if int(size) != requested:
+        raise ValueError("MIR witness disagrees on the guest stack size")
     if not 16 <= stack <= 2**30 - 1024:
         raise ValueError("expected a nonzero stack with room for the 16-byte finish frame")
-    if inputs[:1] == ("--stack-size",):
-        inputs = inputs[2:]
-    if not inputs or not all(path.endswith(".mir") for path in inputs):
-        raise ValueError("expected the compiler's MIR input list")
-
-    recheck = mode.startswith("recheck-")
-    evidence = output.with_name(output.name + ".proof.json")
-    path = output if recheck else candidate
-    # Bound rechecking costs even if the supplied file isn't a candidate.
-    if path.stat().st_size > 512 or len(crate.encode()) > 128:
-        raise ValueError("outside the MIR certificate size limit")
-    module = path.read_bytes()
     if whole:
         verdict, text, details = write_certificate(work, module, stack, payload, True)
         host = ("WASI fd_write with a valid count on success, proc_exit and normal _start return. "
@@ -123,15 +109,51 @@ def verify(mode, crate, candidate, output, *inputs):
         host = "WASI proc_exit and normal _start return"
     if not whole:
         details["exit_status"] = code
+    summary = "write_all contract, success 0 or failure 1" if whole else f"exit {code}"
+    details["scope"] = kind
+    return verdict, text, details, host, summary
+
+
+def verify(mode, crate, candidate, output, *inputs, replay=()):
+    if mode not in ("verify-mir", "recheck-mir", "verify-write-all", "recheck-write-all"):
+        raise ValueError("unknown verification mode")
+    requested = 8 * 1024 * 1024  # Default guest stack for ordinary codegen.
+    if inputs[:1] == ("--stack-size",):
+        requested = int(inputs[1])
+        inputs = inputs[2:]
+    if not inputs or not all(path.endswith(".mir") for path in inputs):
+        raise ValueError("expected the compiler's MIR input list")
+
+    recheck = mode.startswith("recheck-")
+    evidence = output.with_name(output.name + ".proof.json")
+    path = output if recheck else candidate
+    # Bound rechecking by the fresh build for the variable-size execution proof.
+    limit = candidate.stat().st_size if replay else 512
+    if path.stat().st_size > limit or len(crate.encode()) > 128:
+        raise ValueError("outside the MIR certificate size limit")
+    stack = (requested + 15) // 16 * 16
+    module = path.read_bytes()
+    if replay:
+        if not mode.endswith("-mir"):
+            raise ValueError("execution replay requires verify-mir or recheck-mir")
+        import execution
+
+        if not 0 <= stack <= 2**30 - 1024:
+            raise ValueError("outside the compiler's stack range")
+        verdict, text, details, summary = execution.certify(candidate, module, stack, replay)
+        details["scope"] = "execution-replay-v1"
+        host = "Single-threaded pure command, WASI proc_exit and normal _start return"
+    else:
+        verdict, text, details, host, summary = specialized(
+            mode, crate, candidate.parent, module, requested, stack)
     report = {
         **details,
-        "scope": kind,
         "entry": crate + "::main",
         "mir_target": "x86_64-linux",
         "module_target": "wasm32-wasip1",
         "requested_stack": requested,
         "stack": stack,
-        "max_type_depth": int(depth),
+        "max_type_depth": 128,
         "wasm_sha256": digest(module),
         "mir": [{"file": Path(name).name, "sha256": digest(Path(name).read_bytes())}
                 for name in inputs],
@@ -157,13 +179,14 @@ def verify(mode, crate, candidate, output, *inputs):
             proof.write_text(encoded)
             proof.replace(evidence)
             wasm.replace(output)
-    summary = "write_all contract, success 0 or failure 1" if whole else f"exit {code}"
-    print(f"AnTT accepted {crate}::main -> {summary} ({kind}, {len(module)} Wasm bytes).")
+    print(f"AnTT accepted {crate}::main -> {summary} ({report['scope']}, {len(module)} Wasm bytes).")
     print(f"Proof report: {evidence}")
 
 
 if __name__ == "__main__":
     try:
-        verify(sys.argv[1], sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), *sys.argv[5:])
+        boundary = sys.argv.index("--", 5)
+        verify(sys.argv[1], sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]),
+               *sys.argv[5:boundary], replay=sys.argv[boundary + 1:])
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         sys.exit(f"MIR verification failed: {error}")

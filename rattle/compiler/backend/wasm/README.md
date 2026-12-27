@@ -2,7 +2,7 @@
 
 This turns the MIR of a whole program into one WebAssembly module, which imports only WASI's first preview, and WasmEdge's sockets if the program opens one. We test the modules with WasmEdge 0.19.0, and they need no more than WebAssembly 2.0.
 
-**The default build skips proofs.** In a source checkout, [`./wasm.sh verify-mir`](refinement/README.md) checks an exact module against MIR with AnTT. It accepts a constant return or [one literal write to stdout](../../../examples/WASM.md#verified-hello-world) followed by a return of 0. The write uses a specialized lowering. Use `recheck-mir` to check a saved module and report against a fresh build. Source contracts, general programs and the full [WASI runtime](../../../library/wasi) remain outside this check.
+**The default build skips proofs.** In a source checkout, [`./wasm.sh verify-mir`](refinement/README.md) checks an exact module against MIR with AnTT. With `--expect BYTE`, `--overflow` or `--cycle PREFIX PERIOD`, it checks [execution replay](refinement/README.md#replaying-a-compiled-command) for supported pure commands. Without these flags it accepts a constant return or [one literal write to stdout](../../../examples/WASM.md#verified-hello-world) followed by a return of 0. The write uses a specialized lowering. Use `recheck-mir` to check a saved module and report against a fresh build. Source contracts, general programs and the full [WASI runtime](../../../library/wasi) remain outside this check.
 
 [`./wasm.sh verify-write-all`](refinement/README.md#check-write_all) checks a specialized output loop against the descriptor write contract. It covers partial writes, interrupts and failures. The separate `recheck-write-all` command requires that same contract scope.
 
@@ -100,7 +100,7 @@ The [execution replay proof](refinement/README.md#replaying-a-compiled-command) 
 
 For [aggregate copies](refinement/README.md#copying-an-aggregate-across-live-blocks), replay matches one MIR access to a sequence of Wasm loads or stores. It checks every part's width and effective address, including writes that leave the bytes unchanged.
 
-The [nested call test](refinement/README.md#keeping-a-caller-pointer-across-a-nested-call) keeps a mutable reference in `main` while `inner` allocates, overwrites and releases its own byte. The [general chain proof](refinement/README.md#preserving-live-blocks-across-a-chain-of-calls) handles any finite number of these direct calls. Each caller recovers its byte after the child returns. The command needs 16 bytes per frame and a representable stack top. A separate proof covers short-stack traps. These stack proofs run in the integration test. The public verification commands still accept the same programs as before.
+The [nested call test](refinement/README.md#keeping-a-caller-pointer-across-a-nested-call) keeps a mutable reference in `main` while `inner` allocates, overwrites and releases its own byte. The [general chain proof](refinement/README.md#preserving-live-blocks-across-a-chain-of-calls) handles any finite number of these direct calls. Each caller recovers its byte after the child returns. The command needs 16 bytes per frame and a representable stack top. A separate proof covers short-stack traps. These stack proofs run in the integration test.
 
 ## What is missing
 

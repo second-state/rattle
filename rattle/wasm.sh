@@ -10,6 +10,7 @@
 #   ./wasm.sh FOLDER:NAME OUTPUT.wasm  compiles the program that a BUILD.bazel calls so
 #   ./wasm.sh verify-mir INPUT OUTPUT  checks a constant return or one literal write before publishing
 #   ./wasm.sh recheck-mir INPUT OUTPUT  verifies an existing module and report against fresh MIR
+#   Add --expect BYTE, --overflow or --cycle PREFIX PERIOD to verify ordinary code by execution replay.
 #
 #   ./wasm.sh verify-write-all INPUT OUTPUT   checks the descriptor write_all contract
 #   ./wasm.sh recheck-write-all INPUT OUTPUT  rechecks a saved contract certificate
@@ -180,16 +181,20 @@ source_file() {
 
 # write_module NAME OUTPUT WORD..
 write_module() {
-  local mode=wasm candidate=$2
+  local mode=wasm candidate=$2 project=()
   if [ -n "$verification" ]; then
-    mode=wasm-witness
     candidate=$scratch/candidate.wasm
+    if (( ${#replay[@]} )); then
+      project=(--project-mir main)
+    else
+      mode=wasm-witness
+    fi
   fi
   # The bootstrap link step only produces a candidate. In verification mode
   # both it and the projection stay private until AnTT accepts the exact bytes.
-  step "$compiler" "$mode" "$1" "$candidate" --unproved "${@:3}" > "$scratch/witness"
+  step "$compiler" "$mode" "$1" "$candidate" --unproved "${project[@]}" "${@:3}" > "$scratch/witness"
   if [ -n "$verification" ]; then
-    python3 -B compiler/cli/wasm/verify.py "$verification" "$1" "$candidate" "$2" "${@:3}"
+    python3 -B compiler/cli/wasm/verify.py "$verification" "$1" "$candidate" "$2" "${@:3}" -- "${replay[@]}"
   else
     cat "$scratch/witness"
   fi
@@ -197,12 +202,30 @@ write_module() {
 
 [ $# -ge 2 ] || fail "usage: ./wasm.sh setup COMPILER | ./wasm.sh runtime library/wasi | ./wasm.sh [verify-mir|recheck-mir|verify-write-all|recheck-write-all] SOURCE.rt|FOLDER:NAME OUTPUT.wasm [OPTION]..."
 verification=
+replay=()
 if [[ $1 = verify-mir || $1 = recheck-mir || $1 = verify-write-all || $1 = recheck-write-all ]]; then
   verification=$1
   shift
-  if [[ $# != 2 && ( $# != 4 || $3 != --stack-size ) ]]; then
-    fail "usage: ./wasm.sh $verification SOURCE.rt|FOLDER:NAME OUTPUT.wasm [--stack-size BYTES]"
+  usage="./wasm.sh $verification SOURCE.rt|FOLDER:NAME OUTPUT.wasm [--stack-size BYTES]"
+  if [[ $verification = *-mir ]]; then
+    usage+=" [--expect BYTE | --overflow | --cycle PREFIX PERIOD] [--fuel STEPS]"
   fi
+  (( $# >= 2 )) || fail "usage: $usage"
+  paths=("$1" "$2")
+  shift 2
+  stack_option=()
+  while (( $# )); do
+    if [[ $1 = --stack-size && $# -ge 2 && ${#stack_option[@]} = 0 ]]; then
+      stack_option=("$1" "$2")
+      shift 2
+    elif [[ $verification = *-mir && $1 != --stack-size ]]; then
+      replay+=("$1")
+      shift
+    else
+      fail "usage: $usage"
+    fi
+  done
+  set -- "${paths[@]}" "${stack_option[@]}"
   case $1 in setup|runtime) fail "expected a source file or target" ;; esac
   [ -f compiler/cli/wasm/verify.py ] || fail "MIR verification requires a source checkout"
 fi

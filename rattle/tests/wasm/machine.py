@@ -2,8 +2,6 @@
 """Compare the machine model with ordinary codegen and three WasmEdge execution modes."""
 
 from dataclasses import dataclass
-from itertools import groupby
-import json
 from pathlib import Path
 import re
 import subprocess
@@ -12,10 +10,11 @@ import tempfile
 
 from certificates import ROOT
 from finish import mode_commands, run_modes
-from imports import module_imports
 
 sys.path.insert(0, str(ROOT / "compiler/cli/wasm"))
-from checker import SCALAR, SIMULATION, check
+from checker import SCALAR, check
+from execution import (cycle_claim, disassemble, overflow_claim, projection, replay_claim,
+                       validate_claim)
 import reference
 
 
@@ -150,92 +149,6 @@ class Caller:
         return names, sequence, proof
 
 
-# Only fixed constructor names and numbers are emitted into AnTT. The
-# proposed image, including the grouping of locals, is re-encoded in File.
-SIMPLE = {
-    "unreachable": "unreachable", "nop": "nop", "drop": "discard", "block": "block",
-    "loop": "loop", "if": "if_then", "else": "otherwise", "end": "end_block", "return": "return",
-    "i32.add": "add", "i32.sub": "sub", "i32.mul": "mul", "i32.and": "and32", "i32.lt_u": "lt_u",
-    "i64.eq": "eq64", "i64.ne": "ne64",
-    "i32.eq": "eq", "i32.eqz": "eqz", "i32.ne": "ne", "i64.add": "add64", "i64.or": "or64",
-    "i64.shl": "shl64", "i64.shr_u": "shr_u64", "i64.extend_i32_u": "extend_i32_u", "i32.wrap_i64": "wrap_i64",
-}
-INDEXED = {
-    "call": "call", "br": "br", "br_if": "br_if", "local.get": "local_get",
-    "local.set": "local_set", "local.tee": "local_tee", "global.get": "global_get",
-    "global.set": "global_set",
-}
-MEMORY = {
-    "i32.load8_u": ("load8", 1), "i32.store8": ("store8", 1),
-    "i32.load16_u": ("load16_with", 2), "i32.store16": ("store16_with", 2),
-    "i32.load": ("load32_with", 4), "i32.store": ("store32_with", 4),
-    "i64.load8_u": ("load64_8", 1), "i64.store8": ("store64_8", 1),
-    "i64.load16_u": ("load64_16", 2), "i64.store16": ("store64_16", 2),
-    "i64.load32_u": ("load64_32", 4), "i64.store32": ("store64_32", 4),
-    "i64.load": ("load64_with", 8), "i64.store": ("store64_with", 8),
-}
-
-
-def instruction(line):
-    op, *args = line.split()
-    if not args and op in SIMPLE:
-        return SIMPLE[op]
-    if op in INDEXED and len(args) == 1 and args[0].isdecimal():
-        return f"{INDEXED[op]} {int(args[0])}"
-    if op in ("i32.const", "i64.const") and len(args) == 1:
-        bits = 32 if op == "i32.const" else 64
-        return f"{'const' if bits == 32 else 'const64'} {int(args[0]) % (1 << bits)}"
-    if op in MEMORY:
-        name, width = MEMORY[op]
-        fields = {}
-        for arg in args:
-            kind, _, value = arg.partition("=")
-            if kind not in ("offset", "align") or kind in fields or not value.isdecimal():
-                raise ValueError(f"invalid memory argument in {line}")
-            fields[kind] = int(value)
-        align = fields.get("align", width)
-        if align not in (1, 2, 4, 8) or align > width:
-            raise ValueError(f"invalid alignment in {line}")
-        hint = f" align{align}" if width > 1 else ""
-        return f"{name}{hint} {fields.get('offset', 0)}"
-    raise ValueError(f"unsupported instruction {line}")
-
-
-def disassemble(module):
-    if module_imports(module, "wasi_snapshot_preview1") != {"proc_exit"}:
-        raise ValueError("unexpected host interface")
-    wat = subprocess.check_output(["wasm2wat", "--no-debug-names", module], text=True)
-    entry = int(re.search(r'\(export "_start" \(func (\d+)\)\)', wat)[1])
-    names = subprocess.check_output(["wasm-objdump", "-x", "-j", "Function", module], text=True)
-    labels = ["proc_exit", *re.findall(r"func\[\d+\] .*<(.+)>", names)]
-    symbols = ", ".join(reference.literal(label.encode()) for label in labels)
-    functions = ["exit_host"]
-    bodies = {}
-    for header, body in re.findall(r"^  \(func (.+)\n((?:    .*\n)+)", wat, re.MULTILINE):
-        signature = re.fullmatch(
-            r"\(;\d+;\) \(type \d+\)(?: \(param((?: i(?:32|64))+)\))?(?: \(result (i32|i64)\))?",
-            header)
-        if not signature:
-            raise ValueError(f"unsupported signature {header}")
-        params = (signature[1] or "").split()
-        result = signature[2]
-        lines = [line.partition(";;")[0].partition("(;")[0].strip().rstrip(")") for line in body.splitlines()]
-        locals_ = lines.pop(0).split()[1:] if lines[0].startswith("(local ") else []
-        if not set(locals_) <= {"i32", "i64"}:
-            raise ValueError("unsupported local type")
-        if "i64" in params or result == "i64" or "i64" in locals_:
-            args = reference.literal([f"{kind}_local" for kind in params])
-            runs = reference.literal([f"({len(list(run))}, {kind}_local)" for kind, run in groupby(locals_)])
-            output = f"(some {result}_local)" if result else "none"
-            form = f"defined_typed {args} {runs} {output}"
-        else:
-            form = f"defined {len(params)} {len(locals_)} {str(result is not None).lower()}"
-        ops = [instruction(line) for line in lines]
-        bodies[len(functions)] = ops
-        functions.append(f"{form} [ {', '.join(ops)} ]")
-    return entry, functions, symbols, names, bodies
-
-
 def guard(name, index, pc, dst, rhs, op, test, instruction, proof):
     # Only the instruction position comes from the disassembly. The expected
     # operands, operator and local bindings are independent of its contents.
@@ -250,23 +163,6 @@ abbrev {name}_arm : Code
     {name}_arm (right {name}_arm) (rest {name}_arm) refl
     (record {{ end = refl; middle = refl; finish = refl }})
 """
-
-
-def projection(output):
-    """Only numeric data from the compiler can enter a proof."""
-    table = {}
-    for line in output.splitlines():
-        row = json.loads(line)
-        if not isinstance(row, list) or len(row) != 2:
-            raise ValueError("invalid MIR projection row")
-        key, payload = row
-        if type(key) is not int or not 0 <= key < 2**64 or key in table:
-            raise ValueError("invalid or duplicate MIR item ID")
-        if (not isinstance(payload, list) or not 4 <= len(payload) <= 4096
-                or any(type(b) is not int or not 0 <= b < 256 for b in payload)):
-            raise ValueError("invalid packed MIR")
-        table[key] = bytes(payload)
-    return table
 
 
 def mir_table(table, x, caller, names, stages):
@@ -433,10 +329,7 @@ def compile_projected(source, module, stack):
     output = subprocess.check_output(
         ["./wasm.sh", source, module, "--stack-size", str(stack), "--project-mir", "main"],
         cwd=ROOT, text=True)
-    table = projection(output)
-    if not table:
-        raise ValueError("empty MIR projection")
-    return table
+    return projection(output)
 
 
 def build(folder, text, stack, *, name="loops", functions=5):
@@ -464,187 +357,8 @@ def check_modes(module, expected, *, trap):
             raise SystemExit(f"unexpected {mode} outcome: {result}")
 
 
-REPLAY_IMPORTS = reference.IMPORTS + """from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
-from RattleBehavior.Behavior use Allows
-from RattleTrees.Proofs.Tree use pure-bind, root-bind, root-generate, root-node
-from RattleWasm.Command use initial, source
-use RattleWasm.Entry
-from RattleWasm.Execution use Gives, exit_of, outcome
-from RattleWasm.File use binary
-from RattleWasm.Machine use State, elapsed, run, same_end, within
-from RattleWasm.Module use
-    Bytes, Image, add, add64, align1, align2, align4, align8, and32, block, br, br_if, call, const,
-    const64, defined, defined_typed, eq64, ne64, discard, end_block, eq, eqz, exit_host, extend_i32_u,
-    global_get, global_set, i32_local, i64_local, if_then, load8, load32_with, load64_with,
-    local_get, local_set, local_tee, loop, lt_u, mul, ne, nop, load16_with, store16_with, or64, otherwise, return, shl64,
-    shr_u64, load64_8, load64_16, load64_32, store64_8, store64_16, store64_32,
-    store8, store32_with, store64_with, sub, unreachable, wrap_i64
-from RattleWasm.Placement use Bases, infer, supplied
-from RattleWasm.Replay use prove, replay
-from RattleWasm.Simulation use last
-from RattleWasm.Status use expected
-from RattleWasm.Termination use terminal
-use RattleWasmReference as Reference
-from RattleWasmReference use Certificate, Verified, certify, source as compiler_source
-from std.Bool use false, true
-from std.List use List, [], ◌∷◌
-from std.Option use none, some
-from std.Path use refl, subst, sym, ◌≡◌
-"""
-
-
-def replay_input(module, table, stack, budget, *, overflow=False, override=None, at=None):
-    entry, functions, symbols, _, _ = disassemble(module)
-    main = next(iter(table))
-    span = "duration - 7" if overflow else "duration"
-    if at is not None:
-        span = str(at)
-    placements = "infer" if override is None else f"supplied {reference.literal(override)}"
-    return entry, main, REPLAY_IMPORTS + reference.alignment(table) + f"""
-abbrev program : Image
-program = [ {', '.join(functions)} ]
-
-abbrev bytes : Bytes
-bytes = {reference.literal(module.read_bytes())}
-
-abbrev labels : List Bytes
-labels = [ {symbols} ]
-
-encoded : binary program {entry} {stack} labels ≡ some bytes
-encoded = refl
-
-abbrev launch : State
-launch = initial program {entry} {stack}
-
-abbrev duration : ℕ
-duration = elapsed program {budget} launch
-
-bounded : duration ≤ {budget}
-bounded = within program {budget} (initial program {entry} {stack})
-
-stable : run program duration (initial program {entry} {stack})
-    ≡ run program {budget} (initial program {entry} {stack})
-stable = same_end program {budget} (initial program {entry} {stack})
-
-abbrev ticks : ℕ
-ticks = {span}
-
-abbrev bases : Bases
-bases = {placements}
-"""
-
-
-def replay_claim(module, table, stack, expected, *, budget=512, override=None):
-    entry, main, header = replay_input(module, table, stack, budget, override=override)
-    return header + f"""
-checked : replay (source entries {main} {stack}).program entries program ticks false bases
-    (Entry.initial {main}) (initial program {entry} {stack}) ≡ some (last {expected})
-unfolding RattleTrees.Tree.iterate
-checked = simp (pure-bind, root-bind, root-node, root-generate)
-
-before_exit : outcome (run program (duration - 1) (initial program {entry} {stack})) ≡ none
-before_exit = refl
-
-observed : outcome (run program ticks (initial program {entry} {stack}))
-    ≡ some (expected {1024 + stack} {expected})
-observed = refl
-
-certificate : Certificate bytes entries {main} {stack} program {entry} ticks labels
-certificate = certify aligned (record {{
-    emitted = encoded;
-    refines = (prove entries {main} {stack} program {entry} {expected} ticks bases omega checked observed).0;
-}})
-
-sample : Verified bytes entries {main} {stack} program {entry} labels
-    × Allows (compiler_source entries {main} {stack}) (λ _ _. false) (terminal {expected} [])
-sample = (Reference.verify (Reference.returns certificate),
-    certificate.refines.all_exits ticks {expected}
-    (exit_of (run program ticks (initial program {entry} {stack})) {expected}
-        (subst (λ end. Gives end {expected}) (sym observed) refl)))
-"""
-
-
-def overflow_claim(module, table, stack, *, budget=512, guard_at=None):
-    entry, main, header = replay_input(module, table, stack, budget, overflow=True, at=guard_at)
-    return """from RattleBehavior.Behavior use overflowed
-from RattleWasm.Execution use trap
-from RattleWasm.Termination use terminal_status
-use RattleWasm.Trap
-from RattleWasmReference use OverflowCertificate, certify_overflow
-""" + header + f"""
-checked :
-    let entry = initial program {entry} {stack} in
-    let result = replay (source entries {main} {stack}).program entries program ticks false
-        bases (Entry.initial {main}) entry in
-    Trap.refused result (run program ticks entry) ≡ true
-unfolding RattleTrees.Tree.iterate
-checked = simp (pure-bind, root-bind, root-node, root-generate)
-
-before_trap : outcome (run program (duration - 1) (initial program {entry} {stack})) ≡ none
-before_trap = refl
-
-observed : outcome (run program duration (initial program {entry} {stack})) ≡ some trap
-observed = refl
-
-certificate : OverflowCertificate bytes entries {main} {stack} program {entry} ticks labels
-certificate = certify_overflow aligned encoded
-    (Trap.prove entries {main} {stack} program {entry} ticks bases checked)
-
-sample : Verified bytes entries {main} {stack} program {entry} labels
-    × Allows (compiler_source entries {main} {stack}) (λ _ _. false) (terminal_status overflowed [])
-sample = (Reference.verify (Reference.overflows certificate), certificate.refines.explains)
-"""
-
-
-def cycle_claim(module, table, stack, prefix, period):
-    if prefix < 0 or period <= 0:
-        raise ValueError("a cycle requires a nonnegative prefix and positive period")
-    entry, main, header = replay_input(module, table, stack, prefix, at=prefix)
-    return """from RattleBehavior.Behavior use running
-from RattleWasm.Divergence use Active
-from RattleWasm.Termination use terminal_status
-use RattleWasm.Cycle
-from RattleWasmReference use DivergenceCertificate, certify_divergence
-""" + header + f"""
-checked :
-    let entry = initial program {entry} {stack} in
-    let p = (source entries {main} {stack}).program in
-    let result = replay p entries program ticks false bases (Entry.initial {main}) entry in
-    Cycle.Repeats p entries program {period - 1} infer result (run program ticks entry)
-unfolding RattleTrees.Tree.iterate
-checked = simp (pure-bind, root-bind, root-node, root-generate, Cycle.shadow, Cycle.shadow_across)
-
-observed :
-    let top = run program ticks (initial program {entry} {stack}) in
-    run program {period} top ≡ top
-observed = refl
-
-certificate : DivergenceCertificate bytes entries {main} {stack} program {entry} labels
-certificate = certify_divergence aligned encoded
-    (Cycle.prove entries {main} {stack} program {entry} ticks {period - 1} bases infer checked observed)
-
-sample : Verified bytes entries {main} {stack} program {entry} labels
-    × ((fuel : ℕ) → Active (run program fuel (initial program {entry} {stack})))
-    × Allows (compiler_source entries {main} {stack}) (λ _ _. false) (terminal_status running [])
-sample = (Reference.verify (Reference.diverges certificate),
-    certificate.refines.forever, certificate.refines.explains)
-"""
-
-
-REPLAY_MODULES = SIMULATION | reference.REFERENCE | {
-    "RattleWasm.Packed", "RattleWasm.Command", "RattleWasm.File", "RattleWasm.Entry", "RattleWasm.Status",
-    "WasmCertificate", "RattleWasm.Placement", "RattleWasm.Replay", "RattleWasm.ReplayMir",
-    "RattleWasm.ReplayEvent", "RattleWasm.Serial", "RattleWasm.Divergence",
-}
-
-
 def check_claim(theory, module, stack, claim, modules, extra, source):
-    required = {"aligned", "encoded", "checked", "observed", "certificate", "sample", "bounded", "stable"} | extra
-    (theory / "Lib.antt").write_text(claim)
-    report = check(theory, REPLAY_MODULES | modules, declared=True)
-    missing = required - set(report["declared"]["WasmCertificate"])
-    if missing:
-        raise SystemExit(f"missing replay checks for {module.name}: {sorted(missing)}")
+    validate_claim(theory, module, claim, modules, extra)
     check_ordinary(module, stack, source)
 
 

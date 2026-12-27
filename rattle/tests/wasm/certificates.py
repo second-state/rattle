@@ -86,7 +86,56 @@ def exercise(folder):
     print("MIR certificates checked for 0, 3 and 255. Changed bytes and missing evidence rejected.")
 
 
+def exercise_replay(folder):
+    module = folder / "replay.wasm"
+    evidence = folder / "replay.wasm.proof.json"
+    ordinary = folder / "ordinary.wasm"
+    for source, stack, outcome, options, fields in [
+        (TOTAL, [], "exited", ["--expect", "3", "--fuel", "40"], {"exit_status": 3, "fuel": 40}),
+        ("tests/wasm/replay_tree.rt", ["--stack-size", "47"], "stack_overflow", ["--overflow"],
+         {"requested_stack": 47, "stack": 48, "projected_functions": 3}),
+        ("tests/wasm/replay_loop.rt", ["--stack-size", "64"], "diverges", ["--cycle", "26", "2"],
+         {"prefix": 26, "period": 2}),
+        ("tests/wasm/replay_copy.rt", [], "exited", ["--expect", "42"],
+         {"exit_status": 42, "stack": 8388608, "fuel": 512}),
+    ]:
+        build("verify-mir", source, module, *stack, *options)
+        build("recheck-mir", source, module, *options, *stack)
+        subprocess.run(["./wasm.sh", source, ordinary, *stack], cwd=ROOT, check=True, timeout=120)
+        body = module.read_bytes()
+        if body != ordinary.read_bytes():
+            raise SystemExit(f"execution proof changed ordinary codegen for {source}")
+        original = evidence.read_bytes()
+        report = json.loads(original)
+        if (report["scope"] != "execution-replay-v1" or report["outcome"] != outcome
+                or not report["mir_execution_checked"] or report["source_contracts_checked"]
+                or report["wasm_sha256"] != hashlib.sha256(body).hexdigest()
+                or report["antt"] != "accepted" or "sample : Verified" not in report["certificate"]
+                or ("exit_status" in report) != (outcome == "exited")
+                or any(report[k] != v for k, v in fields.items())):
+            raise SystemExit(f"bad execution proof report for {source}")
+
+    # Keep the larger copied-array module in place for failed rechecks and builds.
+    module.write_bytes(body[:-1] + bytes([body[-1] ^ 1]))
+    build("recheck-mir", source, module, *options, error="TypeMismatch: in `encoded`")
+    module.write_bytes(body)
+    evidence.write_bytes(original.replace(b"sample : Verified", b"sample : Forged"))
+    build("recheck-mir", source, module, *options, error="proof report differs")
+    evidence.write_bytes(original)
+    build("recheck-mir", source, module, *options, "--fuel", "511", error="proof report differs")
+    build("verify-mir", source, module, "--expect", "41", error="in `checked`")
+    build("verify-mir", source, module, *options, "--fuel", "1", error="in `observed`")
+    build("verify-mir", source, module, "--cycle", "1", "0", error="PERIOD > 0")
+    build("verify-mir", source, module, "--expect", "256", error="must be a byte")
+    build("verify-mir", source, module, *options, "--overflow", error="not allowed with argument")
+    build("verify-mir", source, module, *options, error="no-antt", ANTT=str(folder / "no-antt"))
+    if module.read_bytes() != body or evidence.read_bytes() != original:
+        raise SystemExit("a failed replay changed previously accepted artifacts")
+    print("Execution reports rechecked for exit, overflow and divergence. Changed claims rejected.")
+
+
 if __name__ == "__main__":
     REPORTS.mkdir(exist_ok=True, parents=True)
     with tempfile.TemporaryDirectory() as work:
         exercise(Path(work))
+        exercise_replay(Path(work))

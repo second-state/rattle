@@ -89,7 +89,7 @@ This diagnostic limits the projection to 32 functions with at most 4096 payload 
 
 For any table satisfying `Aligned`, induction proves that every function lookup agrees, including a lookup of a missing ID. The resulting equality of MIR sources transports the simulation, progress bound and all successful exits to the compiler's interpretation of the table. The certificate retains the equality with the entire Wasm file. AnTT checks each concrete table independently. Agreement on arbitrary input bytes remains open.
 
-[The test harness](../../../../tests/wasm/reference.py) uses the [native recheck script](../../../../bootstrap/recheck/claim.sh) to stage the compiler specs and their [type declarations](../../../../bootstrap/recheck/README.md#what-is-trusted) in a private directory. We trust those declarations, the selection and extraction of packed items, and the closed program context in [`Mir.command`](src/Mir.antt). The proof job checks a small table before building the compiler. It rejects a truncated row, trailing data and a generic function, while checking an `Element` projection as a positive case. Integration also changes the meaning of `<` in a private copy of the compiler specs. The scalar execution still succeeds, but the correspondence proof must fail and block the certificate.
+[The reference checker setup](../../../cli/wasm/mir_reference.py) uses the [native recheck script](../../../../bootstrap/recheck/claim.sh) to stage the compiler specs and their [type declarations](../../../../bootstrap/recheck/README.md#what-is-trusted) in a private directory. We trust those declarations, the selection and extraction of packed items, and the closed program context in [`Mir.command`](src/Mir.antt). The proof job checks a small table before building the compiler. It rejects a truncated row, trailing data and a generic function, while checking an `Element` projection as a positive case. Integration also changes the meaning of `<` in a private copy of the compiler specs. The scalar execution still succeeds, but the correspondence proof must fail and block the certificate.
 
 ### Checking a compiled stack slot
 
@@ -117,7 +117,7 @@ fn main() -> u8 {
 
 Each MIR memory operation passes the history check. The certificate proves progress within 49 steps and explains every successful exit. With less than 16 bytes, a separate Wasm proof reaches the guard trap in eight steps. The test checks the minimum stack, two memory pages and a trap with a would-be return value of 134. It also pairs MIR and Wasm from builds with different initializers. Both builds return 42, yet both mismatches must be rejected.
 
-[StackFrame.antt](src/StackFrame.antt) supplies the common entry, first allocation, final release and execution proof for the stack examples. These commands share the indices and signatures of `proc_exit`, `main` and `finish`. Additional helpers precede `_start`. The tests generate certificates locally. The public verification commands still cover the fragments listed below.
+[StackFrame.antt](src/StackFrame.antt) supplies the common entry, first allocation, final release and execution proof for the stack examples. These commands share the indices and signatures of `proc_exit`, `main` and `finish`. Additional helpers precede `_start`. The tests generate certificates locally.
 
 ### Checking two live stack slots
 
@@ -205,7 +205,20 @@ This inductive bound applies to nullary functions with one direct child per call
 
 ### Replaying a compiled command
 
-[Replay.antt](src/Replay.antt) proves a single rule for finite, pure, single-threaded executions. To try it from `rattle/`, use a source checkout with the Wasm compiler, AnTT, WABT and WasmEdge available.
+[Replay.antt](src/Replay.antt) proves a single rule for finite, pure, single-threaded executions. The [execution checker](../../../cli/wasm/execution.py) also uses replay to certify a stack overflow or silent divergence. From `rattle/`, use a source checkout with the Wasm compiler, AnTT and WABT (`wasm2wat` and `wasm-objdump`).
+
+```sh
+./wasm.sh verify-mir tests/wasm/replay_copy.rt build/copy.wasm --expect 42
+./wasm.sh recheck-mir tests/wasm/replay_copy.rt build/copy.wasm --expect 42
+./wasm.sh verify-mir tests/wasm/replay_tree.rt build/tree.wasm --stack-size 48 --overflow
+./wasm.sh verify-mir tests/wasm/replay_loop.rt build/loop.wasm --stack-size 64 --cycle 26 2
+```
+
+Choose one outcome to enable replay. `--expect` takes an exit byte. `--overflow` requires a proved refusal at a stack guard. `--cycle` takes a prefix length and a positive period, both in Wasm steps. The default `--fuel 512` must cover termination or the sum of prefix and period. The stack follows the ordinary build, including the target's setting or the default 8 MiB. Without any replay options, `verify-mir` retains the constant and literal-write checks.
+
+The `execution-replay-v1` report records the requested outcome, budget, number of projected functions and the AnTT certificate. Recheck with the same options. WABT reads only the fresh compiler output. AnTT compares the entire encoding of the proposed image with the saved bytes. The checker also regenerates the report and requires that it match the saved report exactly. These commands do not execute guest code.
+
+To compare the proof with real WasmEdge runs, use the test driver instead.
 
 ```sh
 python3 -B tests/wasm/replay.py tests/wasm/replay_tree.rt --expect 42
@@ -215,7 +228,7 @@ python3 -B tests/wasm/replay.py tests/wasm/replay_scaled.rt --expect 42
 python3 -B tests/wasm/replay.py tests/wasm/replay_copy.rt --expect 42
 ```
 
-[The driver](../../../../tests/wasm/replay.py) accepts a single `.rt` file with a closed `u8` entry. Choose an expected exit byte, a guest stack overflow or a [repeating execution](#proving-silent-divergence). The defaults are 64 bytes of stack and `--fuel 512`. The driver stages a fresh projection, checks it with AnTT, compares the complete Wasm file with an ordinary build, then runs the module in all three WasmEdge modes. It keeps generated files in a temporary directory. The scope of `./wasm.sh verify-mir` is unchanged.
+[The driver](../../../../tests/wasm/replay.py) accepts a single `.rt` file with a closed `u8` entry. Choose an expected exit byte, a guest stack overflow or a [repeating execution](#proving-silent-divergence). The defaults are 64 bytes of stack and `--fuel 512`. The driver stages a fresh projection, checks it with AnTT, compares the complete Wasm file with an ordinary build, then runs the module in all three WasmEdge modes. It keeps generated files in a temporary directory.
 
 - [Machine.antt](src/Machine.antt) computes the number of steps to the first inactive state within the budget. `within` proves that this count is bounded and `same_end` proves that the machine reaches the same state at the full budget. Both finite claims require a terminal outcome. For [the recursive sample](../../../../tests/wasm/replay_tree.rt), `--fuel 146` falls one step short and the proof fails.
 - [Placement.antt](src/Placement.antt) proposes an address at each stack allocation during replay. It looks ahead up to 16 instructions for the prologue's stack-pointer update, rounds the address up to the requested alignment and skips overlapping live slots in allocation order. This heuristic targets ascending frame layouts and can miss valid placements. Replay checks inferred and explicitly supplied addresses against the same MIR operations and Wasm accesses. Explicit lists must be consumed exactly.
@@ -306,7 +319,7 @@ A zero result restores the stack pointer and returns normally. A nonzero byte re
 
 [File.antt](src/File.antt) checks a whole file using the same image, stack size and entry index as the simulation. WABT proposes the functions, names and disassembly. AnTT interns i32 and i64 signatures in discovery order, encodes the type and function sections, checks the single `proc_exit` import, table, memory, globals and exports, and re-encodes all bodies with their grouped i32/i64 locals and the name section. The proof assumes a validated module and faithful instantiation. Additional imports, data segments and general linking remain open.
 
-Run `python3 -B tests/wasm/machine.py` from `rattle/` after building the Wasm compiler and AnTT. The test checks single and chained calls, all three return forms, wrapping across the `u32` boundary and a two-page memory. It checks the trap theorem with 0 and 16 bytes of stack. WasmEdge interpreter, JIT and AOT executions must agree with the model. The test pairs changed MIR with original Wasm and vice versa, and separately alters an intermediate operand, a tee destination, memory size, exit routine and custom sections. Every change preserves the observed status for the sample input 2 and must break the expected proof. This test generates its own certificates. It leaves the public `verify-mir` and `recheck-mir` commands unchanged.
+Run `python3 -B tests/wasm/machine.py` from `rattle/` after building the Wasm compiler and AnTT. The test checks single and chained calls, all three return forms, wrapping across the `u32` boundary and a two-page memory. It checks the trap theorem with 0 and 16 bytes of stack. WasmEdge interpreter, JIT and AOT executions must agree with the model. The test pairs changed MIR with original Wasm and vice versa, and separately alters an intermediate operand, a tee destination, memory size, exit routine and custom sections. Every change preserves the observed status for the sample input 2 and must break the expected proof. This test generates its own certificates.
 
 ## Check Hello World
 
@@ -367,7 +380,7 @@ This case accepts an exact MIR entry returning any constant `u8`. It needs enoug
 
 Each command pair accepts a source file or a target, with an optional `--stack-size BYTES`. The first writes the checked bytes and an adjacent `.proof.json` only after a fresh AnTT verdict. The second rebuilds the MIR, checks the bytes **on disk** against a newly generated theorem, then compares the module and report with the rebuild. Use the same options. The checker never executes a proof from the report. Treat a missing or mismatched report as a failed recheck. The SHA-256 values identify the inputs and module for auditing.
 
-All three fragments use a single thread with no foreign code, input or heap. The driver requires a nonzero stack and caps crate names at 128 UTF-8 bytes and modules at 512 bytes. It rejects other MIR. Ordinary `./wasm.sh INPUT OUTPUT` and the prebuilt SDK still skip verification.
+All checks assume a single thread with no foreign code, input or heap. Crate names are limited to 128 UTF-8 bytes. The constant and specialized write checks require a nonzero stack and modules of at most 512 bytes. Replay accepts a zero stack for a guard refusal and bounds the saved file by the size of the fresh candidate. Ordinary `./wasm.sh INPUT OUTPUT` and the prebuilt SDK still skip verification.
 
 ## First milestone
 
@@ -407,6 +420,8 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] [Check two live slots in one compiled frame](#checking-two-live-stack-slots), including four-byte stores and a load at offset 4, preservation of a neighboring byte and both outcomes of a full-word comparison.
 - [x] [Preserve a live caller byte and its pointer](#keeping-a-caller-pointer-across-a-nested-call) across a direct call that allocates, overwrites, reads and releases a separate stack block.
 - [x] [Preserve multiple live caller blocks](#preserving-live-blocks-across-a-chain-of-calls) across finite chains of direct calls. Prove the stack requirement, execution bound and short-stack trap by induction.
+- [x] Check [split aggregate loads and stores](#copying-an-aggregate-across-live-blocks) against one MIR history entry per request.
+- [x] Generate and recheck [execution reports](#replaying-a-compiled-command) for exits, refused frames and silent cycles.
 - [x] Infer the execution length and aligned stack placements for supported closed programs, including multiple live slots in recursive frames.
 - [x] [Replay a frame with multiple allocations](#replaying-a-compiled-command) across branches and recursive direct calls, including a computed exit byte.
 - [x] Relate the dynamic array place in the projected fixture to Wasm effective addresses and prove when its in-block offset preserves the access. General computed places, raw pointers and arbitrary address expressions remain open.
