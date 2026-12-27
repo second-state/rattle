@@ -104,6 +104,8 @@ For [aggregate copies](refinement/README.md#copying-an-aggregate-across-live-blo
 
 The [memory growth rules](refinement/README.md#growing-linear-memory-and-mapping-fresh-pages) relate a fresh region of linear memory to a MIR page mapping and model a refused request. They assume enough host resources up to the memory32 limit. [Page mapping replay](refinement/README.md#replaying-a-compiled-page-mapping) follows the emitted allocator through successful mapping, whole or partial release and reuse. Reusing an address requires zeroed bytes and fresh MIR provenance.
 
+Use `--expect BYTE --growth-bytes BYTES` to [check host growth against the MIR budget](refinement/README.md#checking-host-growth-against-mir-usage). This also works with `--refused-map`. The two sides can differ because Wasm grows in 64 KiB pages and MIR budgets in 4 KiB pages. Ordinary page replay checks memory and control flow without checking that resource bound.
+
 [Remapping](refinement/README.md#resizing-and-moving-a-mapping) covers shrinking in place, moving the contents to another address and keeping the original block on refusal. A successful remap gives the result fresh provenance even at the original address.
 
 The [recursive call proof](refinement/README.md#proving-bounds-for-recursive-calls) relates a base case and one or two descending calls on both machines. It gives return and overflow bounds for every `u32` argument of the compiled `descend` and [`visit`](../../../tests/wasm/replay_branches.rt) helpers. Add [`--summarize`](refinement/README.md#composing-replay-with-call-proofs) to `--expect BYTE` or `--overflow` to apply this proof at calls during replay. The full instruction count still has to fit within `--fuel`.

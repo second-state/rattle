@@ -1,42 +1,48 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- Observe capacity refusals at the memory32 allocator boundary.
+-- Observe growth and capacity refusals at the memory32 allocator boundary.
 -- Read the argument before the call and wait through nested helpers.
--- A successful return, trap or unfinished call cannot add a refusal.
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+-- Only matching zero returns on oversized requests justify refusals.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
 from RattleBehavior.Behavior use
-    Allows, Behavior, Source, StartsIn, exited, has_returned, refusals_in
+    Allows, Behavior, Shows, Source, StartsIn, Status, all_asks, at_most, exited, has_returned,
+    is_running, refusals_in, running as live, takes_at_most
+from RattleBehavior.Budget use Resource, Usage, mapped_bytes, new_threads, unmappings
 from RattleDenotation.Platform use Event, calls_in, map_refused
 from RattleDenotation.Program use Program
 from RattleIntegers.Integer use pos
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
 from RattleLanguage.Syntax use Static, u8
 from RattleLanguage.Value use int
-from RattleMachine.Machine use State, Steps, halted, no_steps, returned
+from RattleMachine.Machine use State, halted, is_asleep, returned, running
+from RattleMachine.Thread use at_node
 from RattleMemory.Result use done as loaded_memory
+from RattleTrees.Node use ret
 from RattleWasm.Data use disjoint, separate
 from RattleWasm.Execution use exit_of, outcome
 from RattleWasm.Invariant use MemoryRelation
-from RattleWasm.Machine use
-    Frame, Image, State as Wasm, Store, active, frame, invalid, run, steady, step, stopped
+from RattleWasm.Machine use Frame, Image, State as Wasm, Store, active, frame, run, steady, step
 from RattleWasm.Memory use empty
 from RattleWasm.Module use Bytes, Segments, call, i64_local, memory_grow, return, signature
-from RattleWasm.Observation use Samples, delay, sample_of, status
+from RattleWasm.Observation use Samples, sample_of, status
 from RattleWasm.Packed use Table
-from RattleWasm.Placement use Bases, infer
-from RattleWasm.Replay use ContinuationFor, gives, prefix, replay_with
+from RattleWasm.Placement use infer
+from RattleWasm.Replay use
+    ContinuationFor, action, expose, exposed, force, forced, gives, prefix, replay_with
+from RattleWasm.ReplayEvent use Action, Transfer, idle, move, reject, wait
 from RattleWasm.ReplayMir use Separated, tracing
 from RattleWasm.Serial use moves, recorded
-from RattleWasm.Simulation use Exits, Move, host, prepend, success
+from RattleWasm.Simulation use Exits, Move, host, success
 from RattleWasm.Statics use blocks, entry, first, initial, src, starts
 from RattleWasm.Status use expected
-from RattleWasm.Termination use counted, finish_counted
+from RattleWasm.Timeline use Covers, Schedule, allowed, batch, next, pause, stop
 from native.Bool use eqb, leb, ltb
 from native.List use get_elem?, length
-from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
 from std.List use List, [], map, ◌++◌, ◌∷◌
-from std.Logic use ∥∥₁_map
-from std.Option use Option, none, some
-from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
 
 abbrev pub allocator : Bytes
 allocator = [ 119, 97, 115, 105, 58, 58, 112, 97, 103, 101, 115, 58, 58, 109, 97, 112 ]
@@ -50,10 +56,14 @@ typed code index = elim (get_elem? code index) [
 pub record Meter : Type 0 where
   pub pending : Option (ℕ × ℕ)
   pub sizes : List ℕ
+  pub charged : ℕ
   pub clean : Bool
 
+abbrev pub complete : List ℕ → ℕ → Meter
+complete sizes charged = record { pending = none; sizes = sizes; charged = charged; clean = true }
+
 abbrev pub settled : List ℕ → Meter
-settled sizes = record { pending = none; sizes = sizes; clean = true }
+settled sizes = complete sizes 0
 
 -- Reject an implicit return or branch that drops below the call being
 -- watched. A later call at the same depth cannot supply its result.
@@ -61,13 +71,20 @@ abbrev still_inside : Meter → ℕ → Bool
 still_inside m actual = elim m.pending [ some (depth, _) ↦ leb depth actual | none ↦ true ]
 
 -- The runtime reserves the last 64 KiB of memory32. A larger
--- request must fail before asking the host to grow memory. Reject
--- executions with a grow because they require host usage accounting.
+-- request must fail before asking the host to grow memory. Count
+-- requests, including unsuccessful grows, at the instruction itself.
+abbrev growth : Option (ℕ × ℕ) → List ℕ → Meter → Meter
+growth (some (_, size)) (delta ∷ _) m = record m {
+  charged = m.charged + delta * 65536;
+  clean = m.clean && leb size 4294901760;
+}
+growth _ _ m = record m { clean = false }
+
 abbrev observe : ℕ → Wasm → Meter → Meter
 observe index (active st f back) m =
     cond (still_inside m (length back))
       (elim f.code [
-        | memory_grow ∷ _ ↦ record m { clean = false }
+        | memory_grow ∷ _ ↦ growth m.pending f.stack m
         | call i ∷ _ ↦
             cond (eqb i index)
               (elim m.pending [
@@ -87,7 +104,11 @@ observe index (active st f back) m =
                     sizes = m.sizes ++ [ size ];
                     clean = m.clean && ltb 4294901760 size;
                   }
-                  | _ ↦ record m { clean = false }
+                  | suc _ ∷ _ ↦ record m {
+                    pending = none;
+                    clean = m.clean && ltb 0 size && leb size 4294901760;
+                  }
+                  | [] ↦ record m { clean = false }
                 ])
                 m
           | none ↦ m
@@ -107,7 +128,7 @@ result =
       (record (frame [ return ] [] true) { stack = [ 0 ] }) [ caller ]
 
 abbrev waiting : ℕ → ℕ → Meter
-waiting depth size = record { pending = some (depth, size); sizes = []; clean = true }
+waiting depth size = record { pending = some (depth, size); sizes = []; charged = 0; clean = true }
 
 capacity : observe 3 result (waiting 1 4294901761) ≡ settled [ 4294901761 ]
 capacity = refl
@@ -121,14 +142,19 @@ nested = refl
 lost_return : (observe 3 result (waiting 2 4294901761)).clean ≡ false
 lost_return = refl
 
-host_growth :
-    let grow =
-      active
-        (record { globals = []; memory = empty 1 })
-        (record (frame [ memory_grow ] [] true) { stack = [ 1 ] })
-        [] in
-    (observe 3 grow (settled [])).clean ≡ false
+abbrev grow : Wasm
+grow =
+    active (record { globals = []; memory = empty 1 })
+      (record (frame [ memory_grow ] [] true) { stack = [ 2 ] }) [ caller ]
+
+unrelated_growth : (observe 3 grow (settled [])).clean ≡ false
+unrelated_growth = refl
+
+host_growth : (observe 3 grow (waiting 1 131072)).charged ≡ 131072
 host_growth = refl
+
+oversized_growth : (observe 3 grow (waiting 1 4294901761)).clean ≡ false
+oversized_growth = refl
 
 abbrev pub events : List ℕ → List Event
 events = map map_refused
@@ -145,13 +171,24 @@ quiet : (sizes : List ℕ) → calls_in (events sizes) ≡ []
 quiet [] = refl
 quiet (_ ∷ rest) = quiet rest
 
+abbrev asked : ℕ → Usage
+asked n mapped_bytes = n
+asked _ _ = 0
+
+abbrev snapshot : Status → Meter → Behavior
+snapshot st m _ = record {
+  status = st;
+  trace = [];
+  ledger = record { asked = asked m.charged; refused_maps = credit m.sizes; refused_threads = 0 };
+}
+
 mod _ (code : Image) (index : ℕ) where
   abbrev pub meter : Wasm → Meter → ℕ → Meter
   meter _ m zero = m
   meter s m (suc n) = meter (step code s) (observe index s m) n
 
   abbrev watch : Wasm → Meter → Behavior
-  watch s m n = counted (status (run code n s) false) [] (credit (meter s m n).sizes) n
+  watch s m n = snapshot (status (run code n s) false) (meter s m n) n
 
   abbrev pub behavior : Wasm → Behavior
   behavior s = watch s (settled [])
@@ -161,36 +198,164 @@ mod _ (code : Image) (index : ℕ) where
   frozen _ _ _ _ zero = refl
   frozen s m same kept (suc n) = rw (same, kept) (frozen s m same kept n)
 
-  ended : {s : Wasm} {n : ℕ} → Exits s n → status s false ≡ exited n
-  ended success = refl
-  ended host = refl
-
-  finish : (s : Wasm) (m : Meter) (ticks n : ℕ)
-      → step code s ≡ s
-      → observe index s m ≡ m
-      → Exits (run code ticks s) n
-      → watch s m ≡ counted (exited n) [] (credit (meter s m ticks).sizes)
-  finish s m ticks n same kept end =
-      let terminal = sym (ap (λ t. status t false) (steady code ticks s same)) ∙ ended end in
-      fun_ext λ k.
-        rw (steady code k s same, terminal, frozen s m same kept k, frozen s m same kept ticks) refl
-
-  finite : (src : Source) (s : Wasm) (m : Meter) (ticks n : ℕ)
-      → Exits (run code ticks s) n
-      → Allows src (λ _ _. false) (counted (exited n) [] (credit (meter s m ticks).sizes))
-      → Allows src (λ _ _. false) (watch s m)
-  finite _ (active _ _ _) _ zero _ bad _ = elim bad [ ]
-  finite src (active st f back) m (suc k) n end allowed =
-      let s = active st f back in
-      ∥∥₁_map (finite src (step code s) (observe index s m) k n end allowed)
-        (delay src (watch s m) (credit m.sizes) refl)
-  finite src (stopped st out) m k n end allowed =
-      subst (Allows src λ _ _. false) (sym (finish (stopped st out) m k n refl refl end)) allowed
-  finite src invalid m k n end allowed =
-      subst (Allows src λ _ _. false) (sym (finish invalid m k n refl refl end)) allowed
-
 abbrev pub last : ℕ → List ℕ → State
 last n sizes = halted (returned (int u8 (pos n))) (events sizes)
+
+abbrev agrees : List Event → List ℕ → Bool
+agrees [] [] = true
+agrees (map_refused n ∷ rest) (k ∷ sizes) = eqb n k && agrees rest sizes
+agrees _ _ = false
+
+equal : (es : List Event) (sizes : List ℕ) → agrees es sizes ≡ true → es ≡ events sizes
+equal [] [] _ = refl
+equal (map_refused n ∷ rest) (k ∷ sizes) ok =
+    let same : n ≡ k = grind_qf only ok in rw (same, equal rest sizes (grind_qf only ok)) refl
+equal _ _ bad = absurd (false≢true bad)
+
+abbrev valid : Source → Meter → ℕ → State → Wasm → Bool
+valid src meter prior (running [ t ] w) (active _ _ _) =
+    cond (is_asleep w 0) false
+      (agrees w.trace meter.sizes && leb meter.charged (next src (running [ t ] w) prior))
+valid _ _ _ _ _ = false
+
+valid_at : (src : Source) (meter : Meter) (prior : ℕ) (m : State) (s : Wasm)
+    → valid src meter prior m s ≡ true
+    → Covers src m prior (snapshot (status s false) meter 0)
+valid_at src meter prior (running [ t ] w) (active _ _ _) ok used enough =
+    let awake : is_asleep w 0 ≡ false = grind_qf only ok in
+    let fit : meter.charged ≤ next src (running [ t ] w) prior = grind_qf only ok in
+    let same = equal w.trace meter.sizes (grind_qf only ok) in
+    (subst (Shows (running [ t ] w) live) (ap calls_in same ∙ quiet meter.sizes) is_running,
+      bound awake fit, λ maps. rw same (covered meter.sizes maps λ _. false),
+      λ n. rw same (omega (covered meter.sizes (at_most n) (takes_at_most src.config n))))
+  where
+    bound :
+        is_asleep w 0 ≡ false
+        → meter.charged ≤ next src (running [ t ] w) prior
+        → (r : Resource)
+        → asked meter.charged r ≤ used r + all_asks src.config (is_asleep w) [ t ] r
+    bound awake fit mapped_bytes = rw awake omega
+    bound _ _ unmappings = omega
+    bound _ _ new_threads = omega
+valid_at _ _ _ _ _ bad _ _ = absurd (false≢true bad)
+
+-- The last MIR turn halts the process. Defer it across the instructions
+-- of finish, so the clock never explains an active frame by a halted MIR.
+abbrev pick : ℕ → State → Action → Action
+pick zero _ _ = move 0 infer idle
+pick (suc _) (running [ at_node (ret _) [] ] _) _ = wait idle
+pick _ _ plan = plan
+
+-- No credit for a declined request. Counting only the first turn of a
+-- batch is conservative even if a future policy schedules more requests.
+abbrev add : Source → State → ℕ → ℕ → ℕ
+add _ _ prior zero = prior
+add src m prior (suc _) = next src m prior
+
+within : (src : Source) (m : State) (prior base : ℕ) → add src m prior base ≤ next src m prior
+within _ (running [ _ ] _) _ zero = omega
+within _ _ _ zero = omega
+within _ _ _ (suc _) = omega
+
+-- Force the pending call once per step. Rewriting the next MIR root
+-- would otherwise repeatedly unfold the entire history of the meter.
+abbrev pin : Option (ℕ × ℕ) → Meter → (Meter → Option State) → Option State
+pin none m rec = rec (record m { pending = none })
+pin (some info) m rec = rec (record m { pending = some info })
+
+pinned : (m : Meter) (rec : Meter → Option State) → pin m.pending m rec ≡ rec m
+pinned m rec = go m.pending refl
+  where
+    go : (p : Option (ℕ × ℕ)) → m.pending ≡ p → pin p m rec ≡ rec m
+    go none same = rw (ap (λ q. rec (record m { pending = q })) same) refl
+    go (some p) same = rw (ap (λ q. rec (record m { pending = q })) same) refl
+
+pub data Cursor : Type 0 where
+  cursor : Transfer → ℕ → State → Cursor
+
+mod _ (src : Source) (entries : Table) (code : Image) (index : ℕ) where
+  abbrev take : State → ℕ → Action → Option Cursor
+  take m prior (wait rest) = some (cursor rest prior m)
+  take m prior (move base _ pending) =
+      bind ((tracing src.program).take base m) λ b. some (cursor pending (add src m prior base) b)
+  take _ _ reject = none
+
+  abbrev walk : ℕ → Wasm → Meter → Cursor → Option State
+  walk zero _ _ (cursor _ _ m) = some m
+  walk (suc n) st acc (cursor pending prior m) = force st λ s. pin acc.pending acc λ counts.
+      let tick = expose m λ current.
+        bind (only_if (valid src counts prior current s) tt) λ _.
+          take current prior (pick n current (action entries code n infer current s pending)) in
+      bind tick (walk n (step code s) (observe index s counts))
+
+  abbrev pub audit : ℕ → Wasm → Meter → Transfer → ℕ → State → Option State
+  audit n s counts pending prior m = walk n s counts (cursor pending prior m)
+
+  mod _ (sizes : List ℕ) (n total : ℕ) where
+    final : (s : Wasm) (prior : ℕ)
+        → Exits s n
+        → Schedule src (last n sizes) prior (watch code index s (complete sizes total))
+    final s prior done = stop good fixed
+      where
+        end : {k : ℕ} {t : Wasm}
+            → Exits t k
+            → (status t false ≡ exited k)
+              × (step code t ≡ t)
+              × (observe index t (complete sizes total) ≡ complete sizes total)
+        end success = (refl, refl, refl)
+        end host = (refl, refl, refl)
+
+        fixed : (k : ℕ)
+            → watch code index s (complete sizes total) k
+              ≡ watch code index s (complete sizes total) 0
+        fixed k =
+            let last = end done in
+            rw (steady code k s last.1, frozen code index s (complete sizes total) last.1 last.2 k)
+              refl
+
+        good : Covers src (last n sizes) prior (watch code index s (complete sizes total) 0)
+        good used enough =
+            rw (end done).0 (subst (Shows (last n sizes) (exited n)) (quiet sizes) has_returned, tt,
+              λ maps. covered sizes maps λ _. false,
+              λ k. omega (covered sizes (at_most k) (takes_at_most src.config k)))
+
+    extend : (m : State) (prior : ℕ) (plan : Action) (body : Behavior) (rec : Cursor → Option State)
+        → bind (take m prior plan) rec ≡ some (last n sizes)
+        → ((rest : Transfer) (fee : ℕ) (b : State)
+            → rec (cursor rest fee b) ≡ some (last n sizes)
+            → Schedule src b fee body)
+        → Schedule src m prior body
+    extend m prior (wait rest) body rec ok more = more rest prior m ok
+    extend m prior (move base _ pending) body rec ok more =
+        let policy = tracing src.program in
+        let fee = add src m prior base in
+        let tick = bind_found (take m prior (move base infer pending)) rec ok in
+        let found = bind_found (policy.take base m) (λ b. some (cursor pending fee b)) tick.1 in
+        let same = some-injective (cursor pending fee found.0) tick.0 found.2 in
+        batch (policy.sound base m found.0 found.1).0 (within src m prior base)
+          (more pending fee found.0 (rw same tick.2))
+    extend _ _ reject _ _ bad _ = absurd (none-ne-some (last n sizes) bad)
+
+    sound : (ticks : ℕ) (s : Wasm) (counts : Meter) (pending : Transfer) (prior : ℕ) (m : State)
+        → audit ticks s counts pending prior m ≡ some (last n sizes)
+        → Exits (run code ticks s) n
+        → meter code index s counts ticks ≡ complete sizes total
+        → Schedule src m prior (watch code index s counts)
+    sound zero s counts _ prior m ok exit measured =
+        rw (some-injective m (last n sizes) ok, measured) (final s prior exit)
+    sound (suc k) s counts pending prior m accepted exit measured =
+        let ok = rw (forced s _, pinned counts _, exposed m _) at accepted in
+        let test = valid src counts prior m s in
+        let plan = pick k m (action entries code k infer m s pending) in
+        let rec = walk k (step code s) (observe index s counts) in
+        let tick = bind_found (bind (only_if test tt) λ _. take m prior plan) rec ok in
+        let guard = bind_found (only_if test tt) (λ _. take m prior plan) tick.1 in
+        let ready : bind (take m prior plan) rec ≡ some (last n sizes) = rw guard.2 tick.2 in
+        let live = valid_at src counts prior m s (only_if_found test tt guard.1).0 in
+        pause live (
+          extend m prior plan (watch code index (step code s) (observe index s counts)) rec ready
+            λ rest fee b next.
+              sound k (step code s) (observe index s counts) rest fee b next exit measured)
 
 -- A trace-bearing path retains the same live memory obligations as a
 -- silent path. Its terminal state must have exactly the observed events.
@@ -202,12 +367,6 @@ pub data Path (p : Program) (code : Image) (n : ℕ) (sizes : List ℕ) : State 
       → (d : ℕ) → Path p code n sizes after (run code d (step code (active st f back)))
       → Path p code n sizes m (active st f back)
 
-steps : {p : Program} {code : Image} {n : ℕ} {sizes : List ℕ} {m : State} {s : Wasm}
-    → Path p code n sizes m s
-    → Steps p m (last n sizes)
-steps (done _) = no_steps _
-steps (segment _ move _ more) = prepend move (steps more)
-
 abbrev pub Refines : Source → Image → ℕ → Wasm → Type 0
 Refines src code index s =
     (observed : Behavior)
@@ -215,49 +374,48 @@ Refines src code index s =
     → Allows src (λ _ _. false) observed
 
 pub record Execution (src : Source) (code : Image) (index : ℕ) (s : Wasm) (ticks n : ℕ)
-    (sizes : List ℕ) : Type 1 where
+    (sizes : List ℕ) (total : ℕ) : Type 1 where
   pub byte_code : n < 256
   pub reaches : Exits (run code ticks s) n
-  pub measured : meter code index s (settled []) ticks ≡ settled sizes
+  pub measured : meter code index s (settled []) ticks ≡ complete sizes total
   pub path : (m : State) × StartsIn src m × Path src.program code n sizes m s
   pub refines : Refines src code index s
 
 pub prove_from :
     (src : Source) (entries : Table) (code : Image) (index : ℕ) (s : Wasm) (m : State) (ticks n : ℕ)
-    (sizes : List ℕ) (bases : Bases)
+    (sizes : List ℕ) (total : ℕ)
     → n < 256
     → StartsIn src m
     → Separated m
-    → replay_with (tracing src.program) entries code ticks false bases m s ≡ some (last n sizes)
+    → replay_with (tracing src.program) entries code ticks false infer m s ≡ some (last n sizes)
     → Exits (run code ticks s) n
-    → meter code index s (settled []) ticks ≡ settled sizes
-    → Execution src code index s ticks n sizes
-prove_from src entries code index s m ticks n sizes bases bound started apart checked exit
-      measured =
+    → meter code index s (settled []) ticks ≡ complete sizes total
+    → audit src entries code index ticks s (settled []) idle 0 m ≡ some (last n sizes)
+    → Execution src code index s ticks n sizes total
+prove_from src entries code index s m ticks n sizes total bound started apart checked exit measured
+      audited =
     let rule : ContinuationFor recorded src.program code = record {
       holds = Path src.program code n sizes;
       extend = λ mem turns. segment mem (moves turns);
     } in
     let path =
-      prefix rule (tracing src.program) entries ticks false bases m s (last n sizes) apart checked
+      prefix rule (tracing src.program) entries ticks false infer m s (last n sizes) apart checked
         λ _. done exit in
-    let shown =
-      finish_counted src m started (returned (int u8 (pos n))) (exited n) (events sizes)
-        has_returned (credit sizes) (covered sizes) (steps path) in
-    let allowed =
-      finite code index src s (settled []) ticks n exit (rw measured (rw (quiet sizes) at shown)) in
+    let it =
+      sound src entries code index sizes n total ticks s (settled []) idle 0 m audited exit
+        measured in
     record {
       byte_code = bound;
       reaches = exit;
       measured = measured;
       path = (m, started, path);
-      refines = sample_of allowed;
+      refines = sample_of (allowed started it);
     }
 
 -- Use the same loader for commands with or without projected statics.
 pub prove :
     (entries : Table) (main stack : ℕ) (items : List Static) (code : Image) (root pages : ℕ)
-    (segments : Segments) (index ticks n : ℕ) (sizes : List ℕ)
+    (segments : Segments) (index ticks n : ℕ) (sizes : List ℕ) (total : ℕ)
     → n < 256
     → initial entries main stack items ≡ loaded_memory (blocks entries main stack items)
     → separate (blocks entries main stack items) ≡ true
@@ -270,12 +428,14 @@ pub prove :
           s
         ≡ some (last n sizes)
       → outcome (run code ticks s) ≡ some (expected (1024 + stack) n)
-      → meter code index s (settled []) ticks ≡ settled sizes
-      → Execution source code index s ticks n sizes
-prove entries main stack items code root pages segments index ticks n sizes bound loaded apart
-      checked observed measured =
+      → meter code index s (settled []) ticks ≡ complete sizes total
+      → audit source entries code index ticks s (settled []) idle 0 (first entries main stack items)
+        ≡ some (last n sizes)
+      → Execution source code index s ticks n sizes total
+prove entries main stack items code root pages segments index ticks n sizes total bound loaded apart
+      checked observed measured audited =
     let s = entry code root stack pages segments in
     prove_from (src entries main stack items) entries code index s (first entries main stack items)
-      ticks n sizes infer bound (starts entries main stack items loaded)
+      ticks n sizes total bound (starts entries main stack items loaded)
       (disjoint (blocks entries main stack items) apart) checked
-      (exit_of (run code ticks s) n (rw observed (gives (1024 + stack) n))) measured
+      (exit_of (run code ticks s) n (rw observed (gives (1024 + stack) n))) measured audited

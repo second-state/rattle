@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use core::operations;
+
+fn main() -> u8 {
+    unsafe {
+        let p = operations::map_pages(4294901761);
+        let q = operations::map_pages(65536);
+        if q as usize == 0 {
+            return 1;
+        }
+        operations::unmap_pages(q, 65536);
+        let r = operations::map_pages(4294967296);
+        if p as usize == 0 && r as usize == 0 { 42 } else { 1 }
+    }
+}

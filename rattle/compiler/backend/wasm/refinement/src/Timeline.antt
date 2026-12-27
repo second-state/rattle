@@ -1,0 +1,172 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Prepend actual scheduling steps to a finite observation timeline.
+-- The initial credit is a lower bound on previous MIR requests. It
+-- cannot include a future request, even if the command will terminate.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from RattleBehavior.Behavior use
+    Allows, Behavior, MayAsk, Shows, Snapshot, Source, StartsIn, at_most, refusals_in, takes_at_most
+from RattleBehavior.Budget use RuntimeConfig, Usage, asks, mapped_bytes, usage, usage_after
+from RattleDenotation.Platform use Event
+from RattleDenotation.Program use Program
+from RattleMachine.Fairness use mover
+from RattleMachine.Machine use
+    Outcome, State, Steps, first_step, halted, no_steps, running, schedules, trace_of
+from RattleWasm.Serial use BatchFor, TurnFor, cons, one, recorded, turn
+from RattleWasm.Termination use at, fair, move, run
+from std.Bool use Bool, false
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ {p : Program} {end : Outcome} {events : List Event} (config : RuntimeConfig) where
+  -- Same recurrence as usage, accumulating from the first step. This
+  -- lets us peel a turn off the front even when it is inside a batch.
+  abbrev spent : {a : State} → Steps p a (halted end events) → ℕ → Usage → Usage
+  spent _ zero used = used
+  spent (no_steps _) (suc _) used = used
+  spent (first_step first more) (suc n) used = spent more n (usage_after config (mover first) used)
+
+  later : {a : State} (steps : Steps p a (halted end events)) (n : ℕ) (used : Usage)
+      → spent steps (suc n) used ≡ usage_after config (mover (move steps n)) (spent steps n used)
+  later (no_steps _) zero _ = refl
+  later (no_steps _) (suc _) _ = refl
+  later (first_step _ _) zero _ = refl
+  later (first_step first more) (suc n) used = later more n (usage_after config (mover first) used)
+
+  actual : {a : State} (steps : Steps p a (halted end events)) (n : ℕ)
+      → usage config (run steps) n ≡ spent steps n λ _. 0
+  actual _ zero = refl
+  actual steps (suc n) =
+      ap (usage_after config (mover (move steps n))) (actual steps n) ∙ sym (later steps n λ _. 0)
+
+abbrev pub Fits : Source → State → Usage → Snapshot → Type 0
+Fits src m used seen =
+    Shows m seen.status seen.trace
+    × MayAsk src.config m used seen.ledger.asked
+    × ((maps : ℕ → Bool)
+        → refusals_in maps (λ _. false) (trace_of m) ≤ seen.ledger.refused_maps maps)
+    × ((n : ℕ)
+        → refusals_in (at_most n) (takes_at_most src.config n) (trace_of m)
+          ≤ seen.ledger.refused_maps (at_most n) + seen.ledger.refused_threads)
+
+abbrev pub Covers : Source → State → ℕ → Snapshot → Type 0
+Covers src m prior seen = (used : Usage) → prior ≤ used mapped_bytes → Fits src m used seen
+
+pub record Schedule (src : Source) (m : State) (prior : ℕ) (body : Behavior) : Type 0 where
+  pub end : Outcome
+  pub events : List Event
+  pub steps : Steps src.program m (halted end events)
+  pub clock : ℕ → ℕ
+  pub ordered : (n : ℕ) → clock n ≤ clock (suc n)
+  pub unbounded : (t : ℕ) → (n : ℕ) × t ≤ clock n
+  pub fits : (n : ℕ) (used : Usage)
+      → prior ≤ used mapped_bytes
+      → Fits src (at steps (clock n)) (spent src.config steps (clock n) used) (body n)
+
+pub allowed : {src : Source} {m : State} {body : Behavior}
+    → StartsIn src m
+    → Schedule src m 0 body
+    → Allows src (λ _ _. false) body
+allowed {src} starts it = ∣ record {
+  run = run it.steps;
+  starts = starts;
+  is_fair = fair it.steps;
+  clock = it.clock;
+  never_goes_back = it.ordered;
+  never_stops = it.unbounded;
+  explains = λ n. rw (actual src.config it.steps (it.clock n)) (it.fits n (λ _. 0) omega);
+} ∣₁
+
+abbrev pub next : Source → State → ℕ → ℕ
+next src (running [ t ] _) prior = prior + asks src.config t mapped_bytes
+next _ _ prior = prior
+
+mod _ {src : Source} {prior : ℕ} {body : Behavior} where
+  pub stop : {end : Outcome} {events : List Event}
+      → Covers src (halted end events) prior (body 0)
+      → ((n : ℕ) → body n ≡ body 0)
+      → Schedule src (halted end events) prior body
+  stop {end} {events} ok fixed = record {
+    end = end;
+    events = events;
+    steps = no_steps _;
+    clock = λ n. n;
+    ordered = λ _. omega;
+    unbounded = λ t. (t, omega);
+    fits = done;
+  }
+    where
+      done : (n : ℕ) (used : Usage)
+          → prior ≤ used mapped_bytes
+          → Fits src
+              (at {program = src.program} (no_steps (halted end events)) n)
+              (spent {p = src.program} src.config (no_steps (halted end events)) n used)
+              (body n)
+      done zero = ok
+      done (suc n) = rw (fixed (suc n)) ok
+
+  pub pause : {m : State}
+      → Covers src m prior (body 0)
+      → Schedule src m prior (λ n. body (suc n))
+      → Schedule src m prior body
+  pause {m} ok it = record {
+    end = it.end;
+    events = it.events;
+    steps = it.steps;
+    clock = clock;
+    ordered = ordered;
+    unbounded = λ t. (suc (it.unbounded t).0, (it.unbounded t).1);
+    fits = fits;
+  }
+    where
+      clock : ℕ → ℕ
+      clock zero = 0
+      clock (suc n) = it.clock n
+
+      ordered : (n : ℕ) → clock n ≤ clock (suc n)
+      ordered zero = omega
+      ordered (suc n) = it.ordered n
+
+      fits : (n : ℕ) (used : Usage)
+          → prior ≤ used mapped_bytes
+          → Fits src (at it.steps (clock n)) (spent src.config it.steps (clock n) used) (body n)
+      fits zero = ok
+      fits (suc n) = it.fits n
+
+mod _ {src : Source} {body : Behavior} where
+  pub push : {m b : State} {prior k : ℕ}
+      → TurnFor recorded src.program m b
+      → k ≤ next src m prior
+      → Schedule src b k body
+      → Schedule src m prior body
+  push (turn {t} _ awake action _) bound it = record {
+    end = it.end;
+    events = it.events;
+    steps = first_step (schedules _ _ 0 _ refl awake action) it.steps;
+    clock = λ n. suc (it.clock n);
+    ordered = λ n. omega (it.ordered n);
+    unbounded = λ t. ((it.unbounded t).0, omega ((it.unbounded t).1));
+    fits = λ n used enough. it.fits n (λ r. used r + asks src.config t r) omega;
+  }
+
+  single : {a b : State} {k : ℕ}
+      → TurnFor recorded src.program a b
+      → Schedule src b k body
+      → Schedule src a k body
+  single {k = k} (turn _ awake action kept) rest =
+      push {prior = k} (turn tt awake action kept) omega rest
+
+  pub batch : {m b : State} {prior k : ℕ}
+      → BatchFor recorded src.program m b
+      → k ≤ next src m prior
+      → Schedule src b k body
+      → Schedule src m prior body
+  batch (one t) bound it = push t bound it
+  batch (cons first more) bound it = push first bound (skip more it)
+    where
+      skip : {a b : State} {k : ℕ}
+          → BatchFor recorded src.program a b
+          → Schedule src b k body
+          → Schedule src a k body
+      skip (one t) rest = single t rest
+      skip (cons t tail) rest = single t (skip tail rest)

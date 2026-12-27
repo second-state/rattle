@@ -140,12 +140,36 @@ The [capacity example](../../../../tests/wasm/replay_capacity.rt) requests one b
   --expect 42 --refused-map 4294901761 --refused-map 4294967296 --fuel 116
 ```
 
-Supply one `--refused-map` for each request in execution order, using the original byte count. The report stores these counts in `refused_map_bytes`. This form supports direct exit replay, including requests loaded from statics. It requires every observed call to `wasi::pages::map` to return zero for an oversized request. Executions that reach `memory.grow`, mix successful and failed mappings, use call summaries, overflow or diverge remain outside this rule.
+Supply one `--refused-map` for each refusal in execution order, using the original byte count. The report stores these counts in `refused_map_bytes`. This form supports direct exit replay, including requests loaded from statics. It expects zero host growth unless you also supply `--growth-bytes`. Each oversized request must return zero and each positive request within the runtime limit must succeed. Call summaries, stack overflow and divergence remain outside this rule.
 
 - [Refusal.antt](src/Refusal.antt) observes the Wasm machine independently of MIR replay. It reads the operand at the named allocator call and waits for an explicit return at that depth. A nested return cannot supply the result. Losing the frame or ending with a pending request fails the check. [Loaded.antt](reference/src/Loaded.antt) checks the function name and signature at this index, file encoding, initial memory and compiler declarations.
 - [ReplayMir.antt](src/ReplayMir.antt) runs with a policy that permits nonempty histories. The MIR world must produce exactly the same sequence of `map_refused` events. The silent policy remains mandatory for the silent divergence proof.
 - Refusals enter the observable ledger on return, at steps 37 and 74 in this example. [The MIR budget](../../refinement/behavior/src/Budget.antt) rounds sizes to 4 KiB pages and excludes requests outside its address limit. The raw counts are checked before rounding. No host memory growth is requested on this path. These counts describe guest allocator refusals and make no claim about host exhaustion.
-- `Refusal.Refines` derives one fair MIR explanation for every nondecreasing unbounded sampling of the Wasm behavior. The ledger bounds the number of MIR refusals at each snapshot. Running observations may use MIR time zero. By the terminal observation at step 116 the full MIR trace and the independent meter agree. Tests reject a missing event, reversed order and a changed size with identical rounding.
+- `Refusal.Refines` derives a fair MIR explanation for every nondecreasing unbounded sampling of the Wasm behavior. Each running snapshot must agree on the exact refusal history. Tests reject a missing event, reversed order and a changed size with identical rounding.
+
+### Checking host growth against MIR usage
+
+[The mixed example](../../../../tests/wasm/replay_growth.rt) requests one whole host page between two refusals. It checks the address and releases the mapping. The host retains the added page.
+
+```sh
+./wasm.sh verify-mir tests/wasm/replay_growth.rt build/growth.wasm --stack-size 512 \
+  --expect 42 --refused-map 4294901761 --refused-map 4294967296 --growth-bytes 65536 --fuel 1215
+./wasm.sh recheck-mir tests/wasm/replay_growth.rt build/growth.wasm --stack-size 512 \
+  --expect 42 --refused-map 4294901761 --refused-map 4294967296 --growth-bytes 65536 --fuel 1215
+```
+
+| Wasm step | Observed event | Cumulative bytes requested | Refusals |
+|---:|---|---:|---:|
+| 37 | First oversized request returns zero | 0 | 1 |
+| 382 | `memory.grow` requests one page | 65,536 | 1 |
+| 1,173 | Second oversized request returns zero | 65,536 | 2 |
+| 1,215 | Exit 42 | 65,536 | 2 |
+
+The report records `memory_grow_bytes`, the sum of the actual page operands times 65,536. A growth request counts when the instruction runs, even if it fails. The meter rejects growth outside a pending in-range allocator call. It observes no host unmaps or new threads. The proof still assumes sufficient host resources up to the memory32 limit.
+
+[Timeline.antt](src/Timeline.antt) constructs a clock from actual MIR scheduling steps. It proves that accumulating requests from the front of a finite schedule gives the same usage as [the shared budget](../../refinement/behavior/src/Budget.antt). Each Wasm instruction may spend time at the current MIR state. Each MIR batch advances the clock by its actual turns. The final MIR return waits until the exit instruction. At every running snapshot the requested bytes must fit the previous allowance plus the current awake thread's pending request. A refused map adds no allowance for later growth.
+
+The budget check is stricter than ordinary memory replay. [A 4 KiB mapping](../../../../tests/wasm/replay_pages.rt) returns 42 in all three WasmEdge modes and satisfies the memory relation. The runtime requests a full 64 KiB page. With `--growth-bytes 65536` the independent meter agrees, but the proof of `audited` fails because only 4 KiB is available at that point. The proof never rounds that allowance up to a Wasm page.
 
 ### Counted loops and a complete function call
 
@@ -591,7 +615,8 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] [Replay remapping](#resizing-and-moving-a-mapping) with and without relocation, including refusal.
 - [x] [Release part of a mapping](#releasing-part-of-a-mapping) and preserve the original provenance of remaining pages through reuse.
 - [x] [Account for observable capacity refusals](#checking-memory32-capacity-refusals) before host growth, including multiple requests and static operands.
-- [ ] Relate actual host growth requests to the MIR usage budget, cover mixed outcomes and verify the higher-level heap allocator.
+- [x] [Check host growth against MIR usage](#checking-host-growth-against-mir-usage) at every running snapshot, including successful mappings between refusals.
+- [ ] Resolve the 4 KiB and 64 KiB budget difference, cover growth during remapping and verify the higher-level heap allocator.
 - [x] [Observe the whole pure execution](#observing-the-full-execution) through one fair MIR run for every nondecreasing, unbounded sampling of the Wasm machine.
 - [x] [Prove silent divergence](#proving-silent-divergence) for productive serial invariants, including replayed cycles with branching, calls and live memory.
 - [ ] Define how other traps, resource refusals, observable infinite executions and scheduling relate to MIR. Restrict claims to supported programs until the serial scheduler can justify the required progress properties.

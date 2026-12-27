@@ -127,7 +127,13 @@ def exercise_replay(folder):
          {"exit_status": 42, "stack": 512, "fuel": 1641}),
         ("tests/wasm/replay_capacity.rt", ["--stack-size", "512"], "exited",
          ["--expect", "42", "--refused-map", "4294901761", "--refused-map", "4294967296", "--fuel", "116"],
-         {"exit_status": 42, "stack": 512, "fuel": 116, "refused_map_bytes": [4294901761, 4294967296]}),
+         {"exit_status": 42, "stack": 512, "fuel": 116, "refused_map_bytes": [4294901761, 4294967296],
+          "memory_grow_bytes": 0}),
+        ("tests/wasm/replay_growth.rt", ["--stack-size", "512"], "exited",
+         ["--expect", "42", "--refused-map", "4294901761", "--refused-map", "4294967296",
+          "--fuel", "1215", "--growth-bytes", "65536"],
+         {"exit_status": 42, "stack": 512, "fuel": 1215, "refused_map_bytes": [4294901761, 4294967296],
+          "memory_grow_bytes": 65536}),
         ("tests/wasm/replay_copy.rt", [], "exited", ["--expect", "42"],
          {"exit_status": 42, "stack": 8388608, "fuel": 512}),
     ]:
@@ -142,6 +148,12 @@ def exercise_replay(folder):
         theorem = "Loaded.Verified" if "projected_statics" in fields else "Verified"
         if "refused_map_bytes" in fields:
             theorem = "Loaded.Refusals"
+        if source == "tests/wasm/replay_growth.rt":
+            build("recheck-mir", source, module, *stack, *options[:-2], "--growth-bytes", "4096",
+                  error="nonnegative multiple of 65536")
+            build("recheck-mir", source, module, *stack, *options[:-2],
+                  error="TypeMismatch: in `measured`")
+        if source == "tests/wasm/replay_capacity.rt":
             build("recheck-mir", source, module, *stack, "--expect", "42", "--refused-map", "4294901760",
                   error="above the runtime limit")
             build("recheck-mir", source, module, *stack, "--expect", "42", "--refused-map", "4294901761",

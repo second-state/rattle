@@ -455,7 +455,7 @@ same_image = refl
 
 def reject_replay(theory, claim, change, lemma="checked"):
     (theory / "Lib.antt").write_text(claim)
-    diagnostic = "NoProofFound" if lemma == "checked" else "TypeMismatch"
+    diagnostic = "NoProofFound" if lemma in ("checked", "audited") else "TypeMismatch"
     reference.expect_failure(theory, lemma, "certificate", "sample", diagnostic=diagnostic)
     print(f"AnTT rejected {change} at {lemma} despite the matching sample exit.")
 
@@ -941,15 +941,19 @@ def check_partial_release(theory):
                       "access to a reused page through a hole in a live block")
 
 
-def verify_refusals(theory, module, table, stack, expected, sizes, *, budget, source, statics=None, timeline=""):
-    claim = refusal_claim(module, table, stack, expected, sizes, budget=budget, statics=statics)
-    required = STATIC_CHECKS | {"before_exit", "measured"}
+def verify_refusals(theory, module, table, stack, expected, sizes, *, budget, source, statics=None,
+                    growth=0, timeline=""):
+    claim = refusal_claim(module, table, stack, expected, sizes, growth=growth, budget=budget, statics=statics)
+    required = STATIC_CHECKS | {"before_exit", "measured", "audited"}
     if timeline:
         required.add("timeline")
-        claim = "from native.Bool use eqb\n" + claim + timeline
-    check_claim(theory, module, stack, claim, STATIC_MODULES | {"RattleWasm.Refusal"}, required, source)
+        claim = ("from native.Bool use eqb\nfrom RattleBehavior.Budget use mapped_bytes, unmappings\n"
+                 + claim + timeline)
+    modules = STATIC_MODULES | {"RattleWasm.Refusal", "RattleWasm.Timeline"}
+    check_claim(theory, module, stack, claim, modules, required, source)
     check_modes(module, expected, trap=False)
-    print(f"AnTT and WasmEdge agree for {source.stem}, exit {expected}. Checked map refusals {sizes}.")
+    print(f"AnTT and WasmEdge agree for {source.stem}, exit {expected}. "
+          f"Checked map refusals {sizes} and {growth} bytes of growth requests.")
     return claim
 
 
@@ -979,11 +983,11 @@ timeline = (refl, refl, refl, refl, refl, refl, refl)
         # Mutate each side independently. An incorrect raw size can round to
         # exactly the same ledger entry and leave the exit status unchanged.
         wrong = reference.literal([sizes[0] + 1, sizes[1]])
-        reject_replay(theory, claim.replace("Refusal.last 42 sizes", f"Refusal.last 42 {wrong}"),
+        reject_replay(theory, claim.replace("Refusal.last 42 sizes", f"Refusal.last 42 {wrong}", 1),
                       "a different unrounded refusal size in MIR")
         reversed_sizes = reference.literal(sizes[::-1])
         (theory / "Lib.antt").write_text(
-            claim.replace("≡ Refusal.settled sizes", f"≡ Refusal.settled {reversed_sizes}"))
+            claim.replace("≡ Refusal.complete sizes", f"≡ Refusal.complete {reversed_sizes}"))
         reference.expect_failure(theory, "measured", "certificate", "sample")
         print("AnTT rejected a reordering of the two runtime refusals.")
         # A request read from the data segment uses the same accounting rule.
@@ -994,6 +998,32 @@ timeline = (refl, refl, refl, refl, refl, refl, refl)
         if len(statics) != 1:
             raise SystemExit("missing static request size")
         verify_refusals(theory, module, table, 512, 42, sizes, budget=118, source=loaded, statics=statics)
+
+        # Refuse, grow, release, refuse. The host retains its page after the
+        # guest releases it. Count the growth at the instruction, not on return.
+        source = ROOT / "tests/wasm/replay_growth.rt"
+        table = compile_projected(source, module, 512)
+        timeline = """
+timeline :
+    let seen = Refusal.behavior program page_mapper launch in
+    (duration ≡ 1215)
+    × ((seen 381).ledger.asked mapped_bytes ≡ 0)
+    × ((seen 382).ledger.asked mapped_bytes ≡ 65536)
+    × ((seen 382).ledger.refused_maps (λ _. true) ≡ 1)
+    × ((seen 1172).ledger.refused_maps (λ _. true) ≡ 1)
+    × ((seen 1173).ledger.refused_maps (λ _. true) ≡ 2)
+    × ((seen 1216).ledger.asked mapped_bytes ≡ 65536)
+    × ((seen 1216).ledger.asked unmappings ≡ 0)
+timeline = (refl, refl, refl, refl, refl, refl, refl, refl)
+"""
+        verify_refusals(theory, module, table, 512, 42, sizes, growth=65536, budget=1215,
+                        source=source, timeline=timeline)
+        # MIR budgets 4 KiB, but the same runtime asks for one whole 64 KiB
+        # host page. The unmetered execution check alone accepts this program.
+        source = ROOT / "tests/wasm/replay_pages.rt"
+        table = compile_projected(source, module, 512)
+        claim = refusal_claim(module, table, 512, 42, [], growth=65536, budget=964)
+        reject_replay(theory, claim, "growth beyond the current MIR allowance", "audited")
 
 
 def check_remapping(theory):

@@ -387,12 +387,13 @@ stable = same_end program {budget} launch
 """
 
 
-def refusal_claim(module, table, stack, expected, sizes, *, statics=None, budget=512, binary=None):
+def refusal_claim(module, table, stack, expected, sizes, *, growth=0, statics=None, budget=512, binary=None):
     entry, main, _, header, pages, loaded = static_input(
         module, table, statics or {}, stack, binary=binary, watch_maps=True)
     args = f"entries {main} {stack} items"
     return """use RattleWasm.Refusal
 from RattleWasm.ReplayMir use tracing
+from RattleWasm.ReplayEvent use idle
 """ + header + duration_input(budget) + f"""
 abbrev ticks : ℕ
 ticks = duration
@@ -403,7 +404,7 @@ sizes = {reference.literal(sizes)}
 checked : replay_with (tracing (Statics.src {args}).program) entries program ticks false infer
     (Statics.first {args}) launch ≡ some (Refusal.last {expected} sizes)
 unfolding RattleTrees.Tree.iterate
-checked = simp (pure-bind, root-bind, root-node, root-generate)
+checked = simp (pure-bind, root-bind, root-node, root-generate) steps 32000000
 
 before_exit : outcome (run program (duration - 1) launch) ≡ none
 before_exit = refl
@@ -411,14 +412,19 @@ before_exit = refl
 observed : outcome (run program ticks launch) ≡ some (expected {1024 + stack} {expected})
 observed = refl
 
-measured : Refusal.meter program page_mapper launch (Refusal.settled []) ticks ≡ Refusal.settled sizes
+measured : Refusal.meter program page_mapper launch (Refusal.settled []) ticks ≡ Refusal.complete sizes {growth}
 measured = refl
 
-certificate : Refusal.Execution (Statics.src {args}) program page_mapper launch ticks {expected} sizes
-certificate = Refusal.prove {args} program {entry} {pages} segments page_mapper ticks {expected}
-    sizes omega initialized apart checked observed measured
+audited : Refusal.audit (Statics.src {args}) entries program page_mapper ticks launch
+    (Refusal.settled []) idle 0 (Statics.first {args}) ≡ some (Refusal.last {expected} sizes)
+unfolding RattleTrees.Tree.iterate
+audited = simp (pure-bind, root-bind, root-node, root-generate)
 
-sample : Loaded.Refusals {loaded} page_mapper ticks {expected} sizes
+certificate : Refusal.Execution (Statics.src {args}) program page_mapper launch ticks {expected} sizes {growth}
+certificate = Refusal.prove {args} program {entry} {pages} segments page_mapper ticks {expected}
+    sizes {growth} omega initialized apart checked observed measured audited
+
+sample : Loaded.Refusals {loaded} page_mapper ticks {expected} sizes {growth}
 sample = record {{
     file = Loaded.verify_refusals {loaded} page_mapper encoded aligned packed declared initialized apart fits agrees
         certificate.refines;
@@ -743,15 +749,21 @@ def parse_outcome(parser, argv=None):
                         help="use proved descending calls during exit or overflow replay")
     parser.add_argument("--refused-map", type=int, action="append", metavar="BYTES",
                         help="expect an oversized map_pages refusal in call order (repeatable)")
+    parser.add_argument("--growth-bytes", type=int, metavar="BYTES",
+                        help="check the cumulative bytes requested by memory.grow against MIR usage")
     outcome = parser.add_mutually_exclusive_group(required=True)
     outcome.add_argument("--expect", type=int, help="expected exit byte")
     outcome.add_argument("--overflow", action="store_true", help="expect a refused guest stack frame")
     outcome.add_argument("--cycle", type=int, nargs=2, metavar=("PREFIX", "PERIOD"),
                          help="prove silent divergence from a repeating pair of states (Wasm steps)")
     args = parser.parse_args(argv)
-    if args.refused_map:
+    if args.refused_map or args.growth_bytes is not None:
         if args.expect is None or args.summarize:
-            parser.error("--refused-map requires --expect without --summarize")
+            parser.error("--refused-map and --growth-bytes require --expect without --summarize")
+        args.refused_map = args.refused_map or []
+        args.growth_bytes = args.growth_bytes or 0
+        if args.growth_bytes < 0 or args.growth_bytes % 65536:
+            parser.error("--growth-bytes requires a nonnegative multiple of 65536")
         if any(not 0xffff0000 < n < 2**64 for n in args.refused_map):
             parser.error("--refused-map requires a u64 size above the runtime limit of 4294901760")
     if args.summarize and args.cycle:
@@ -784,14 +796,15 @@ def certify(candidate, module, stack, options):
         modules.update(STATIC_MODULES)
         required.update(STATIC_CHECKS)
         details["projected_statics"] = len(statics)
-    if args.refused_map:
+    if args.growth_bytes is not None:
         claim = refusal_claim(candidate, table, stack, expected, args.refused_map,
-                              statics=statics, budget=args.fuel, binary=module)
+                              growth=args.growth_bytes, statics=statics, budget=args.fuel, binary=module)
         modules.update(STATIC_MODULES)
         required.update(STATIC_CHECKS)
-        modules.add("RattleWasm.Refusal")
-        required.add("measured")
+        modules.update({"RattleWasm.Refusal", "RattleWasm.Timeline"})
+        required.update({"measured", "audited"})
         details["refused_map_bytes"] = args.refused_map
+        details["memory_grow_bytes"] = args.growth_bytes
     elif args.summarize:
         claim, helpers = summary_claim(candidate, table, stack, expected, statics=statics,
                                        budget=args.fuel, binary=module)

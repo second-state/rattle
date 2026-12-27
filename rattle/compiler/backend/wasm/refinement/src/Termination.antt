@@ -12,7 +12,7 @@ from RattleIntegers.Integer use pos
 from RattleLanguage.Options use all
 from RattleLanguage.Syntax use u8
 from RattleLanguage.Value use int
-from RattleMachine.Fairness use Run, access_count, in_calls, is_runnable, missed_writes
+from RattleMachine.Fairness use IsFair, Run, access_count, in_calls, is_runnable, missed_writes
 from RattleMachine.History use Message
 from RattleMachine.Machine use
     Outcome, State, Step, Steps, first_step, halted, no_steps, pauses, returned
@@ -39,12 +39,12 @@ mod _ {program : Program} where
   join (no_steps _) rest = rest
   join (first_step first more) rest = first_step first (join more rest)
 
-  abbrev at : {a b : State} → Steps program a b → ℕ → State
+  abbrev pub at : {a b : State} → Steps program a b → ℕ → State
   at {a} steps zero = a
   at (no_steps end) (suc _) = end
   at (first_step _ more) (suc n) = at more n
 
-  abbrev move : {a b : State} (steps : Steps program a b) (n : ℕ)
+  abbrev pub move : {a b : State} (steps : Steps program a b) (n : ℕ)
       → Step program (at steps n) (at steps (suc n))
   move (no_steps end) zero = pauses end
   move (no_steps end) (suc _) = pauses end
@@ -63,38 +63,44 @@ mod _ {program : Program} where
   settled (first_step _ more) zero impossible = absurd omega
   settled (first_step _ more) (suc n) later = settled more n omega
 
-mod _ (source : Source) (first : State) (starts : StartsIn source first) (end : Outcome)
-    (status : Status) (events : List Event)
-    (shown : Shows (halted end events) status (calls_in events)) (refused : (ℕ → Bool) → ℕ)
-    (covered : (maps spawns : ℕ → Bool) → refusals_in maps spawns events ≤ refused maps)
-    (steps : Steps source.program first (halted end events)) where
-  abbrev run : Run source.program
+mod _ {p : Program} {first : State} {end : Outcome} {events : List Event}
+    (steps : Steps p first (halted end events)) where
+  abbrev pub run : Run p
   run = record { state = at steps; step = move steps }
 
   abbrev clock : ℕ → ℕ
   clock n = depth steps + n
 
-  explains : (n : ℕ) → Explains source run (clock n) (counted status events refused n)
-  explains n = rw (settled steps (clock n) omega).0 (shown, tt, λ maps. covered maps λ _. false,
+  pub fair : IsFair (in_calls λ _ _. false) run
+  fair = record {
+    to_threads = λ id now. (clock now, omega,
+        λ never. absurd (false≢true (
+            sym (
+              ap (λ state. is_runnable (in_calls λ _ _. false) state id)
+                (settled steps (clock now) omega).0)
+            ∙ never)));
+    to_writes = λ now. (depth steps,
+        λ time late.
+          ap (all λ (write : Message). leb (access_count (run.state now)) write.access)
+            (settled steps time late).1);
+  }
+
+mod _ (source : Source) (first : State) (starts : StartsIn source first) (end : Outcome)
+    (status : Status) (events : List Event)
+    (shown : Shows (halted end events) status (calls_in events)) (refused : (ℕ → Bool) → ℕ)
+    (covered : (maps spawns : ℕ → Bool) → refusals_in maps spawns events ≤ refused maps)
+    (steps : Steps source.program first (halted end events)) where
+  explains : (n : ℕ) → Explains source (run steps) (clock steps n) (counted status events refused n)
+  explains n = rw (settled steps (clock steps n) omega).0 (shown, tt,
+      λ maps. covered maps λ _. false,
       λ n. omega (covered (at_most n) (takes_at_most source.config n)))
 
   pub finish_counted : Allows source (λ _ _. false) (counted status events refused)
   finish_counted = ∣ record {
-    run = run;
+    run = run steps;
     starts = starts;
-    is_fair = record {
-      to_threads = λ id now. (clock now, omega,
-          λ never. absurd (false≢true (
-              sym (
-                ap (λ state. is_runnable (in_calls λ _ _. false) state id)
-                  (settled steps (clock now) omega).0)
-              ∙ never)));
-      to_writes = λ now. (depth steps,
-          λ time late.
-            ap (all λ (write : Message). leb (access_count (run.state now)) write.access)
-              (settled steps time late).1);
-    };
-    clock = clock;
+    is_fair = fair steps;
+    clock = clock steps;
     never_goes_back = λ time. omega;
     never_stops = λ target. (target, omega);
     explains = explains;

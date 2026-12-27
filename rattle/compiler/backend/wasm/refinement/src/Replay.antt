@@ -90,7 +90,7 @@ image_at (running ts w) (active st f back) apart ok =
 image_at _ (active _ _ _) _ bad = absurd (false≢true bad)
 image_at _ _ _ bad = absurd (false≢true bad)
 
-abbrev action : Table → Image → ℕ → Bases → State → Wasm → Transfer → Action
+abbrev pub action : Table → Image → ℕ → Bases → State → Wasm → Transfer → Action
 action entries code fuel bases (running [ t ] w) (active st f back) pending =
     decide entries code t f back bases (propose code fuel (active st f back) w.memory t) pending
 action _ _ _ _ (halted _ _) _ idle = wait idle
@@ -111,14 +111,14 @@ follow _ _ _ _ _ _ = none
 -- Expose the next node once before passing the state to the event,
 -- allocation and memory checks. Otherwise each copy of an unresolved
 -- tree root needs the same sequence of rewrites.
-abbrev expose : State → (State → Option Cursor) → Option Cursor
+abbrev pub expose : {A : Type 0} → State → (State → A) → A
 expose (running [ at_node (op o k) ks ] w) next = next (running [ at_node (op o k) ks ] w)
 expose (running [ at_node (ret v) ks ] w) next = next (running [ at_node (ret v) ks ] w)
 expose (running [ at_node (choose a k) ks ] w) next = next (running [ at_node (choose a k) ks ] w)
 expose (running [ at_node fault ks ] w) next = next (running [ at_node fault ks ] w)
 expose m next = next m
 
-exposed : (m : State) (next : State → Option Cursor) → expose m next ≡ next m
+pub exposed : {A : Type 0} (m : State) (next : State → A) → expose m next ≡ next m
 exposed (running [ at_node (op _ _) _ ] _) _ = refl
 exposed (running [ at_node (ret _) _ ] _) _ = refl
 exposed (running [ at_node (choose _ _) _ ] _) _ = refl
@@ -127,11 +127,11 @@ exposed _ _ = refl
 
 -- Evaluate the current Wasm state once before rewriting a suspended MIR
 -- node. Otherwise each use of the state may replay every earlier step.
-abbrev force : Wasm → (Wasm → Option State) → Option State
+abbrev pub force : Wasm → (Wasm → Option State) → Option State
 force (active st f back) next = next (active st f back)
 force s next = next s
 
-forced : (s : Wasm) (next : Wasm → Option State) → force s next ≡ next s
+pub forced : (s : Wasm) (next : Wasm → Option State) → force s next ≡ next s
 forced (active _ _ _) _ = refl
 forced _ _ = refl
 
