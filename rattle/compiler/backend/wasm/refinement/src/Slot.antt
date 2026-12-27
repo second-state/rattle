@@ -109,7 +109,7 @@ accesses a b base id ha hb valid p code opened mem ks callers allocated found aw
     let result = put (put mem base a) base b in
     let location =
       pointer_image opened.memory mem pointer 1 allocated.image id (StackFrame.block base) refl
-        found refl grind_qf in
+        found refl grind_qf refl in
     let cb : ltb b 4294967296 ≡ true = grind_qf only hb in
     let start = store base 1024 [] mem in
     let f = frame (write_to b fetch) [ base, 0 ] true in
@@ -176,7 +176,7 @@ mod _ (size : ℕ) (room : 16 ≤ size) (limit : 1024 + size < 4294967296) (a b 
   inside = grind_qf
 
   abbrev location : PointerImage [ slot ] mem pointer 1
-  location = pointer_image [ slot ] mem pointer 1 allocated.image 0 slot refl refl refl inside
+  location = pointer_image [ slot ] mem pointer 1 allocated.image 0 slot refl refl refl inside refl
 
   abbrev opened : World
   opened = StackFrame.opened base

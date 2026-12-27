@@ -17,7 +17,7 @@ from RattleWasm.Divergence use Progress, progress
 use RattleWasm.Entry
 from RattleWasm.Execution use Gives, exit_of, outcome
 from RattleWasm.Invariant use MemoryRelation, Relation
-from RattleWasm.LinearMemory use BlockImage, ByteImage
+from RattleWasm.LinearMemory use BlockImage, ByteImage, released
 from RattleWasm.Machine use Frame, Image, State as Wasm, Store, active, run, step
 from RattleWasm.Memory use Memory, fits
 from RattleWasm.Packed use Table
@@ -42,13 +42,14 @@ represents uninit _ _ = tt
 represents (byte _ _) _ ok = grind_qf
 
 abbrev same_byte : Memory → Block → ℕ → Bool
-same_byte mem b i = let q = b.addresses.start + i in matches (b.contents q) (mem.contents q)
+same_byte mem b i =
+    let q = b.addresses.start + i in
+    cond (released b.holes q) true (matches (b.contents q) (mem.contents q))
 
 abbrev present : Memory → Block → Bool
 present mem b =
     cond b.live
-      (fits mem b.addresses.start b.addresses.size
-        && elim b.holes [ [] ↦ all_below b.addresses.size (same_byte mem b) | _ ∷ _ ↦ false ])
+      (fits mem b.addresses.start b.addresses.size && all_below b.addresses.size (same_byte mem b))
       true
 
 blocks : (mem : Memory) (bs : List Block)
@@ -59,15 +60,12 @@ blocks mem (b ∷ rest) ok =
     let checked : present mem b ≡ true = grind_qf only ok in
     (λ live.
         let good = rw live at checked in
-        let no_holes : b.holes ≡ [] = grind_qf only good in
-        let valid : all_below b.addresses.size (same_byte mem b) ≡ true =
-          grind_qf only (good, no_holes) in
+        let valid : all_below b.addresses.size (same_byte mem b) ≡ true = grind_qf only good in
         record {
           fits = grind_qf only good;
-          no_holes = no_holes;
-          bytes = λ i small.
+          bytes = λ i small owned.
               represents (b.contents (b.addresses.start + i)) (mem.contents (b.addresses.start + i))
-                (of_all_below b.addresses.size (same_byte mem b) valid i small);
+                (rw owned at (of_all_below b.addresses.size (same_byte mem b) valid i small));
         },
       blocks mem rest (grind_qf only ok))
 

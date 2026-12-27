@@ -12,7 +12,7 @@ The general path targets the output of [ordinary codegen](../src/lib.rt). Both t
 
 [Memory.antt](src/Memory.antt) models a single unshared memory32. An effective address includes the offset before the bounds check. A failing store traps without changing a byte. The model proves a bound on accepted addresses and the little-endian word round trip. [Checks.antt](src/Checks.antt) exercises nested control, malformed accesses, unaligned stores, arithmetic at the page boundary and fuel exhaustion.
 
-[LinearMemory.antt](src/LinearMemory.antt) relates each live, hole-free MIR block to bytes in linear memory. `MemoryImage` checks the memory32 page limit and every live block's bounds and contents. `MemoryStateImage` also requires MIR's `Disjoint` property. A pointer's provenance must name a live block containing the whole access. Given those facts, `pointer_image` derives the Wasm bounds and byte relation for the requested subrange. Initialized bytes agree modulo 256. The relation leaves uninitialized bytes and bytes outside live blocks unconstrained.
+[LinearMemory.antt](src/LinearMemory.antt) relates the remaining bytes of each live MIR block to linear memory, including blocks with [unmapped pages](#releasing-part-of-a-mapping). `MemoryImage` checks the memory32 page limit and every live block's bounds and contents. `MemoryStateImage` also requires MIR's `Disjoint` property. A pointer's provenance must name a live block containing the whole access, and the access must avoid every released range. Given those facts, `pointer_image` derives the Wasm bounds and byte relation for the requested subrange. Initialized bytes agree modulo 256. The relation leaves uninitialized bytes and bytes outside live blocks unconstrained.
 
 For any positive access size, `store_matches` proves that MIR's `perform_memory` succeeds and preserves the state image given a matching Wasm `StoreEffect`. That effect specifies the new bytes, the unchanged bytes outside the interval and the unchanged page count. Disjointness protects neighboring live blocks. MIR's `stays_disjoint` proves the updated memory still has that property. `pointer_after_store` recovers the pointer for a subsequent access. The transition model now covers one-, two-, four- and eight-byte little-endian accesses, with the eight-byte computed write exercised in `Checks.antt`.
 
@@ -96,7 +96,19 @@ The [reuse example](../../../../tests/wasm/replay_reuse.rt) writes 37 at offset 
 ./wasm.sh verify-mir tests/wasm/replay_reuse.rt build/reuse.wasm --stack-size 512 --expect 42 --fuel 2048
 ```
 
-Replay checks the address and original size at entry to the `unmap_pages` call. It schedules the MIR release while the old bytes still agree, then follows the allocator through the matching return. The allocator can now write free-list metadata over the released bytes. At the second mapping the usual memory check requires zeroed bytes and MIR assigns a new block ID. The test pins both results to 65,536 and checks the exit at step 1,778. Using the old pointer in MIR or passing 31 to the Wasm release still gives the same Wasm result and fails replay. Partial releases that leave holes in a live block remain open.
+Replay checks the address and original size at entry to the `unmap_pages` call. It schedules the MIR release while the old bytes still agree, then follows the allocator through the matching return. The allocator can now write free-list metadata over the released bytes. At the second mapping the usual memory check requires zeroed bytes and MIR assigns a new block ID. The test pins both results to 65,536 and checks the exit at step 1,778. Using the old pointer in MIR or passing 31 to the Wasm release still gives the same Wasm result and fails replay.
+
+### Releasing part of a mapping
+
+The [partial release example](../../../../tests/wasm/replay_partial.rt) maps 4,097 bytes, writes 37 to its last byte and 91 to its first, and releases only the first 4,096 bytes. A new mapping at the original address receives a fresh block ID and stores 5. The old pointer to the last byte remains valid. The command returns 42 at step 1,641.
+
+```sh
+./wasm.sh verify-mir tests/wasm/replay_partial.rt build/partial.wasm --stack-size 512 --expect 42 --fuel 1641
+```
+
+[LinearMemory.antt](src/LinearMemory.antt) proves `unmap_matches` for any represented range that starts on a page boundary and ends on a page boundary or at the end of the mapping. The rule permits arbitrary changes inside the released range with the page count and all other bytes unchanged. The replay check separately allows allocator metadata outside live blocks. It checks bounds on the full block and skips only the specific bytes the block no longer owns. A new owner of the same address must satisfy its own byte checks.
+
+A pointer witness rules out overlap with any hole across the entire access. [PointerOffset.antt](src/PointerOffset.antt) carries this evidence into a computed subrange. The tests release a middle page, overwrite it, and reject changes to the bytes immediately before and after it. MIR rejects a read spanning the hole even when both endpoints are live. Reading the reused address through the old block also fails replay despite the same Wasm exit.
 
 ### Resizing and moving a mapping
 
@@ -284,7 +296,7 @@ python3 -B tests/wasm/replay.py tests/wasm/replay_copy.rt --expect 42
 - [Placement.antt](src/Placement.antt) proposes an address at each stack allocation during replay. It looks ahead up to 16 instructions for the prologue's stack-pointer update, rounds the address up to the requested alignment and skips overlapping live slots in allocation order. This heuristic targets ascending frame layouts and can miss valid placements. Replay checks inferred and explicitly supplied addresses against the same MIR operations and Wasm accesses. Explicit lists must be consumed exactly.
 - [ReplayMir.antt](src/ReplayMir.antt) uses the real MIR entry, continuations, silent loop choices and world operations. Every successful step is a scheduled move of the awake thread. The world checks memory access history and the proof preserves disjointness of live blocks.
 - [ReplayEvent.antt](src/ReplayEvent.antt) checks call depth, projected target, parameter types, arguments in operand-stack order, result type and return values. For each load or store it checks the direction, width and effective address including the instruction offset. A delay before the next MIR move can include the remaining parts of the current memory access or a pending [runtime page mapping](#replaying-a-compiled-page-mapping). The initial move admits no delay.
-- At each synchronization point the proof checks the page bound, every live block's bounds and absence of holes, and all initialized bytes. `prefix` extends a proof of the remaining execution through an accepted prefix, absorbing a finite delay into the preceding segment. `prepend` specializes this rule to successful simulation paths. `prove` gives bounded progress and a fair MIR explanation for every successful exit at any fuel.
+- At each synchronization point the proof checks the page bound, every live block's bounds and each initialized byte the block still owns. `prefix` extends a proof of the remaining execution through an accepted prefix, absorbing a finite delay into the preceding segment. `prepend` specializes this rule to successful simulation paths. `prove` gives bounded progress and a fair MIR explanation for every successful exit at any fuel.
 - The certificate checks every packed function against the compiler's MIR semantics and re-encodes the complete module, including inactive functions. The test checks the step immediately before termination and compares the result with WasmEdge interpreter, JIT and AOT.
 
 | Compiled entry | Stack bytes | First terminal step | Exit |
@@ -559,7 +571,8 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] [Replay a successful page mapping](#replaying-a-compiled-page-mapping) through the ordinary compiler and runtime.
 - [x] Replay whole-block release and reuse at the same address with fresh provenance.
 - [x] [Replay remapping](#resizing-and-moving-a-mapping) with and without relocation, including refusal.
-- [ ] Cover partial release, observable mapping failures and the higher-level heap allocator.
+- [x] [Release part of a mapping](#releasing-part-of-a-mapping) and preserve the original provenance of remaining pages through reuse.
+- [ ] Cover observable mapping failures and the higher-level heap allocator.
 - [x] [Observe the whole pure execution](#observing-the-full-execution) through one fair MIR run for every nondecreasing, unbounded sampling of the Wasm machine.
 - [x] [Prove silent divergence](#proving-silent-divergence) for productive serial invariants, including replayed cycles with branching, calls and live memory.
 - [ ] Define how other traps, resource refusals, observable infinite executions and scheduling relate to MIR. Restrict claims to supported programs until the serial scheduler can justify the required progress properties.

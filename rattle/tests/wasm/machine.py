@@ -922,6 +922,25 @@ def check_mappings(theory):
                       "a one-byte-short release")
 
 
+def check_partial_release(theory):
+    source = ROOT / "tests/wasm/replay_partial.rt"
+    with tempfile.TemporaryDirectory() as work:
+        module = Path(work) / "partial.wasm"
+        table = compile_projected(source, module, 512)
+        verify_replay(theory, module, table, 512, 42, budget=1641, exact=1641, source=source)
+        same = replay_claim(module, table, 512, 42, budget=1641, override=[65536, 65536])
+        validate_claim(theory, module, same, set(), {"before_exit"})
+        # A load through the original mapping can still reach its final byte.
+        # It cannot reach the first byte even after a new mapping reuses it.
+        [(main, payload)] = table.items()
+        load = bytes([13, 0, 4, 6, 0, 0])
+        if payload.count(load) != 1:
+            raise SystemExit("missing load through the new owner of the released page")
+        stale = {main: payload.replace(load, bytes([13, 0, 1, 6, 0, 0]))}
+        reject_replay(theory, replay_claim(module, stale, 512, 42, budget=1641),
+                      "access to a reused page through a hole in a live block")
+
+
 def check_remapping(theory):
     for name, steps, bases in [
             ("remap", 1077, [65536, 65536]),
@@ -962,6 +981,7 @@ def check_remapping(theory):
 
 def check_replays(theory):
     check_mappings(theory)
+    check_partial_release(theory)
     check_remapping(theory)
     check_statics(theory)
     check_recursion(theory)

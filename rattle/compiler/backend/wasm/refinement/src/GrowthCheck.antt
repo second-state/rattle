@@ -6,13 +6,14 @@ from RattleDenotation.Operations use on_world, plain
 from RattleDenotation.Program use Program
 from RattleIntegers.Integer use pos
 from RattleLanguage.Bytes use Bytes as MirBytes
-from RattleLanguage.MemoryOp use load, map_pages
+from RattleLanguage.MemoryOp use load, map_pages, unmap_pages
 from RattleLanguage.Syntax use u8
 from RattleLanguage.Target use x86_64
 from RattleLanguage.Value use Pointer, byte, int, uninit
-from RattleMachine.Machine use halts, returned as mir_returned
+from RattleMachine.Machine use State, halts, returned as mir_returned, running
 from RattleMachine.Thread use Computation, at_node
-from RattleMemory.Memory use pointer_into
+from RattleMemory.Memory use Block, load_bytes, perform_memory, pointer_into
+from RattleMemory.Result use done, undefined
 from RattleTrees.Node use op, ret
 from RattleTrees.Proofs.Tree use root-node
 from RattleTrees.Tree use node, pure
@@ -20,15 +21,17 @@ from RattleWasm.ByteAccess use access, one, prepend_access, read, requesting
 from RattleWasm.Entry use world
 from RattleWasm.FrameMemory use Ready, record_one
 from RattleWasm.Growth use Region, grow, mapped, mapping
-from RattleWasm.LinearMemory use empty_image, pointer_image
+from RattleWasm.LinearMemory use
+    MemoryStateImage, empty_image, pointer_image, remove_pages, unmap_matches
 from RattleWasm.Machine use
     Store, active, exited, frame, invalid, launch, returned, run, stopped, trapped
-from RattleWasm.Memory use copy, empty, extend, fill, put
+from RattleWasm.Memory use Memory, copy, empty, extend, fill, put
 from RattleWasm.Module use
     Bytes, Image, and32, and64, call, const, const64, defined, defined_full, div_u64, envelope, eq,
     eqz, exit_host, i64_local, load8, memory_copy, memory_fill, memory_grow, memory_size, mul,
     mul64, return, store8, sub64, xor64
 from RattleWasm.PointerOffset use pointer_offset
+from RattleWasm.Replay use sync
 from RattleWasm.Simulation use Path, finish, last, schedule, segment
 from native.Bool use eqb
 from std.Bool use cond, false, true
@@ -79,7 +82,7 @@ path p target =
       let ptr = pointer_into 0 131071 in
       let sub =
         pointer_image after.memory s.memory ptr 1 memory.image 0 (mapping 65536 65536) refl refl
-          refl refl in
+          refl refl refl in
       let logged = record_one after.history (access one 0 ptr false) first.0.ready.seen in
       let second =
         read one p code after s ptr 1 65536 65535 memory sub refl refl refl []
@@ -237,3 +240,42 @@ wide_wrap :
         [])
     ≡ stopped start (returned [ 42 ])
 wide_wrap = refl
+
+-- Release a middle page and overwrite it. Both neighbors remain live,
+-- including the short last page. One access spanning the hole is invalid
+-- even when its first and last bytes still belong to this block.
+abbrev original : Block
+original = mapping 4096 8193
+
+abbrev split : Block
+split = remove_pages original 8192 4096
+
+abbrev overwritten : Memory
+overwritten = fill (empty 1) 8192 37 4096
+
+abbrev partial : State
+partial = running [] (record world { memory = [ split ] })
+
+middle_page :
+    MemoryStateImage [ original ] (empty 1)
+    → (perform_memory x86_64 (unmap_pages (pointer_into 0 8192) 4096) tt [ original ]
+        ≡ done (tt, [ split ]))
+      × MemoryStateImage [ split ] overwritten
+middle_page state =
+    let p = pointer_into 0 8192 in
+    let at =
+      pointer_image [ original ] (empty 1) p 4096 state.image 0 original refl refl refl refl refl in
+    unmap_matches x86_64 [ original ] (empty 1) overwritten p 4096 state at refl refl refl
+      (record { pages = refl; inside = λ _ _. tt; outside = λ q miss. rw miss refl })
+
+over_hole : load_bytes [ split ] (pointer_into 0 8191) 4098 1 ≡ undefined
+over_hole = refl
+
+inside_hole : sync partial overwritten ≡ true
+inside_hole = refl
+
+before_hole : sync partial (put overwritten 8191 37) ≡ false
+before_hole = refl
+
+after_hole : sync partial (put overwritten 12288 37) ≡ false
+after_hole = refl

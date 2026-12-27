@@ -8,7 +8,7 @@ from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌, ◌%◌
 from RattleLanguage.Bytes use is_inside, range
 from RattleLanguage.Value use Pointer
 from RattleMemory.Memory use Memory as MirMemory
-from RattleWasm.LinearMemory use ByteImage, PointerImage
+from RattleWasm.LinearMemory use ByteImage, PointerImage, clear_subrange
 from RattleWasm.Memory use Memory, fits, within
 from std.Bool use true
 from std.Path use subst, ◌≡◌
@@ -24,7 +24,8 @@ abbrev pub offset_pointer_image :
     → offset + width ≤ size
     → PointerImage mir linear (pointer_offset pointer offset) width
 offset_pointer_image mir linear pointer size witness offset width room =
-    let inside : is_inside (range (pointer.address + offset) width) witness.block.addresses ≡ true =
+    let inner = range (pointer.address + offset) width in
+    let inside : is_inside inner witness.block.addresses ≡ true =
       grind_qf only (witness.inside, room) in
     let bound : fits linear (pointer.address + offset) width ≡ true =
       grind_qf only (witness.fits, room) in
@@ -35,6 +36,8 @@ offset_pointer_image mir linear pointer size witness offset width room =
       found = witness.found;
       live = witness.live;
       inside = inside;
+      clear = clear_subrange witness.block.holes inner
+          (range pointer.address size) (grind_qf only room) witness.clear;
       fits = bound;
       image = witness.image;
       bytes = λ index small.

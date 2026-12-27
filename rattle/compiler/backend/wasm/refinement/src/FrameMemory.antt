@@ -96,7 +96,7 @@ abbrev pub preserved_pointer :
     → PointerImage new after ptr size
 preserved_pointer old new before after ptr size witness kept state =
     pointer_image new after ptr size state.image witness.id witness.block witness.provenance
-      (kept witness.id witness.block witness.found) witness.live witness.inside
+      (kept witness.id witness.block witness.found) witness.live witness.inside witness.clear
 
 keeps : (old mir : Blocks) (before after : Block)
     → Preserves old mir
@@ -167,11 +167,10 @@ push w mem top base ready above nonzero below bound fits =
     let ptr = pointer_into (length w.memory) base in
     let image : BlockImage b mem = record {
       fits = grind_qf only (below, fits, ready.image.image.page_limit);
-      no_holes = refl;
-      bytes = λ _ _. tt;
+      bytes = λ _ _ _. tt;
     } in
     let fresh =
-      allocate_matches x86_64 w.memory mem b 1 ready.image.image image refl (grind_qf only nonzero)
+      allocate_matches x86_64 w.memory mem b 1 ready.image.image image refl refl (grind_qf only nonzero)
         grind_qf (grind_qf only (below, bound)) (clear w.memory top base above below) in
     let alloc = allocate_stack 1 1 in
     let next = w.memory ++ [ b ] in
@@ -224,17 +223,18 @@ pub pop : (target : Target) (old : Blocks) (w : World) (mem : Memory) (base : �
     → Restores (old ++ [ b ]) w.memory
     → b.live ≡ true
     → b.kind ≡ stack
+    → b.holes ≡ []
     → b.addresses ≡ range base 1
     → (after : World) × Ready after mem
       × Restores old after.memory
       × (perform target 0 (plain (free_stack (pointer_into (length old) base) 1)) tt w
           ≡ done (tt, after))
-pop target old w mem base b ready prior live kind addr =
+pop target old w mem base b ready prior live kind intact addr =
     let id = length old in
     let ptr = pointer_into id base in
     let found = prior.kept id b (appended old b) in
     let inside : is_inside (range base 1) b.addresses ≡ true = rw addr grind_qf in
-    let location = pointer_image w.memory mem ptr 1 ready.image.image id b refl found live inside in
+    let location = pointer_image w.memory mem ptr 1 ready.image.image id b refl found live inside (rw intact refl) in
     let released =
       free_matches target w.memory mem ptr 1 ready.image location kind (rw addr refl) in
     let event = record_one w.history (access one id ptr true) ready.seen in

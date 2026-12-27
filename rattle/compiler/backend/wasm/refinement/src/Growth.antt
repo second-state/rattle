@@ -65,10 +65,9 @@ enlarged mir mem delta state limit = record {
         let prior = state.image.blocks id b found live in
         record {
           fits = grind_qf only (prior.fits, limit);
-          no_holes = prior.no_holes;
-          bytes = λ i small.
+          bytes = λ i small owned.
               rw (retained mem delta (b.addresses.start + i) (grind_qf only (prior.fits, small)))
-                (prior.bytes i small);
+                (prior.bytes i small owned);
         };
   };
 }
@@ -134,13 +133,12 @@ allocate w mem delta address size ready region =
     let larger = enlarged w.memory mem delta ready.image region.limit in
     let image : BlockImage b (extend mem delta) = record {
       fits = grind_qf only (region.limit, region.upper);
-      no_holes = refl;
-      bytes = λ i small.
+      bytes = λ i small _.
           fresh mem delta (address + i) (omega only region.lower)
             (omega only (small, region.upper));
     } in
     let alloc =
-      allocate_matches x86_64 w.memory (extend mem delta) b 4096 larger.image image refl
+      allocate_matches x86_64 w.memory (extend mem delta) b 4096 larger.image image refl refl
         (grind_qf only region.nonnull) (grind_qf only region.aligned)
         (grind_qf only (region.limit, region.upper))
         (clear w.memory mem address size ready.image.image region.lower) in
@@ -168,7 +166,7 @@ allocate w mem delta address size ready region =
       };
       pointer =
           pointer_image next (extend mem delta) ptr size alloc.memory (length w.memory) b refl
-            (appended w.memory b) refl grind_qf;
+            (appended w.memory b) refl grind_qf refl;
       writable = refl;
       performed = rw (action, logged.1) refl;
     }

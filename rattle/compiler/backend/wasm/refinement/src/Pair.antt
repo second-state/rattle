@@ -162,11 +162,10 @@ mod _ (size : ℕ) (room : 16 ≤ size) (limit : 1024 + size < 4294967296) (alig
       let first = StackFrame.fresh size room limit in
       let block : BlockImage second_block mem = record {
         fits = grind_qf only (room, limit);
-        no_holes = refl;
-        bytes = λ _ _. tt;
+        bytes = λ _ _ _. tt;
       } in
       let apart : overlap first_block.addresses second_block.addresses ≡ false = grind_qf in
-      allocate_matches x86_64 [ first_block ] mem second_block 4 first.memory block refl
+      allocate_matches x86_64 [ first_block ] mem second_block 4 first.memory block refl refl
         (grind_qf only (room, limit)) alignment (grind_qf only (room, limit)) (rw apart refl)
 
   disjoint : Disjoint [ first_block, second_block ]
@@ -202,7 +201,7 @@ mod _ (size : ℕ) (room : 16 ≤ size) (limit : 1024 + size < 4294967296) (alig
 
   abbrev location : PointerImage opened.memory mem tag 1
   location =
-      pointer_image opened.memory mem tag 1 allocated.image 0 first_block refl refl refl tag_inside
+      pointer_image opened.memory mem tag 1 allocated.image 0 first_block refl refl refl tag_inside refl
 
   abbrev first_request : State
   first_request =
@@ -310,7 +309,7 @@ mod _ (size : ℕ) (room : 16 ≤ size) (limit : 1024 + size < 4294967296) (alig
       let s = store base 1024 [] result in
       let current =
         pointer_image changed.memory result slot 4 memory.image 1 changed_block refl refl refl
-          slot_inside in
+          slot_inside refl in
       let first =
         read (four align4) p (image t) changed s slot 4 base 4 memory current refl alignment refl
           [ pure ] (frame (read_tag t.target) (locals 0) true) [ outer ] (PairMir.load_tag t base)
@@ -319,7 +318,7 @@ mod _ (size : ℕ) (room : 16 ≤ size) (limit : 1024 + size < 4294967296) (alig
         prepend_access first.1 2 λ after.
           let original =
             pointer_image fetched.memory result tag 1 after.image 0 marked_block refl refl refl
-              tag_inside in
+              tag_inside refl in
           let f = frame (decide t.target) (locals (word result (base + 4))) true in
           let second =
             read one p (image t) fetched s tag 1 base 0 after original refl grind_qf omega [ pure ]
@@ -358,7 +357,7 @@ mod _ (size : ℕ) (room : 16 ≤ size) (limit : 1024 + size < 4294967296) (alig
         (prepend_access first 2 λ after_tag.
           let current =
             pointer_image marked.memory tagged slot 4 after_tag.image 1 second_block refl refl refl
-              slot_inside in
+              slot_inside refl in
           let f = frame (save_word t.value (read_word t)) (locals 0) true in
           let second =
             write (four align4) p code marked (store base 1024 [] tagged) slot 4 base 4 after_tag

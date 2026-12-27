@@ -102,7 +102,7 @@ For [commands with statics](refinement/README.md#loading-statics-and-active-data
 
 For [aggregate copies](refinement/README.md#copying-an-aggregate-across-live-blocks), replay matches one MIR access to a sequence of Wasm loads or stores. It checks every part's width and effective address, including writes that leave the bytes unchanged.
 
-The [memory growth rules](refinement/README.md#growing-linear-memory-and-mapping-fresh-pages) relate a fresh region of linear memory to a MIR page mapping and model a refused request. They assume enough host resources up to the memory32 limit. [Page mapping replay](refinement/README.md#replaying-a-compiled-page-mapping) follows the emitted allocator through successful mapping, whole-block release and reuse. Reusing an address requires zeroed bytes and fresh MIR provenance.
+The [memory growth rules](refinement/README.md#growing-linear-memory-and-mapping-fresh-pages) relate a fresh region of linear memory to a MIR page mapping and model a refused request. They assume enough host resources up to the memory32 limit. [Page mapping replay](refinement/README.md#replaying-a-compiled-page-mapping) follows the emitted allocator through successful mapping, whole or partial release and reuse. Reusing an address requires zeroed bytes and fresh MIR provenance.
 
 [Remapping](refinement/README.md#resizing-and-moving-a-mapping) covers shrinking in place, moving the contents to another address and keeping the original block on refusal. A successful remap gives the result fresh provenance even at the original address.
 

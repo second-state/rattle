@@ -110,18 +110,19 @@ leave :
       → Restores (old ++ [ b ]) w.memory
       → b.live ≡ true
       → b.kind ≡ stack
+      → b.holes ≡ []
       → b.addresses ≡ range base 1
       → root tree ≡ op (inl (on_memory (free_stack ptr 1))) finish
       → root (finish tt) ≡ ret (value n)
       → run code (suc ticks) low ≡ delivered s n top mem
       → Continue p code s n top old mem delay
       → Path p code (resumed tree (s.k ∷ s.ks) w) low
-leave p code s old top n w mem b tree finish f ticks delay ready prior live kind addr asks ends runs
+leave p code s old top n w mem b tree finish f ticks delay ready prior live kind intact addr asks ends runs
       tail =
     let base = sub32 top 16 in
     let ptr = pointer_into (length old) base in
     let low = active (store base 1024 [] mem) f (s.f ∷ s.back) in
-    let freed = pop p.declarations.target old w mem base b ready prior live kind addr in
+    let freed = pop p.declarations.target old w mem base b ready prior live kind intact addr in
     let first : Move p (resumed tree (s.k ∷ s.ks) w) (resumed (finish tt) (s.k ∷ s.ks) freed.0) =
       rw asks (
         schedule ready.awake
@@ -239,7 +240,7 @@ leaf entries main size code id index a b ha hb found linked s w mem top ready ab
                   leave p code s w.memory top b after result b2
                     (SlotMir.release a b base at (received b)) (SlotMir.finish a b base at)
                     (record (frame Slot.leave [ base, 0 ] true) { stack = [ byte result base ] }) 5
-                    delay now kept refl refl refl (SlotMir.frees a b base at v ha hb)
+                    delay now kept refl refl refl refl (SlotMir.frees a b base at v ha hb)
                     (SlotMir.returns a b base at v ha hb)
                     (end_slot top room limit code s result b back) tail));
     }
@@ -301,7 +302,7 @@ mod _ (top : ℕ) (room : 1040 ≤ top) (limit : top < 4294967296) (t : Test) (c
       let b = tagged t address in
       let original =
         pointer_image (old ++ [ b ]) before ptr 1 prior_image.image at b refl (appended old b) refl
-          grind_qf in
+          grind_qf refl in
       let location =
         preserved_pointer (old ++ [ b ]) w.memory before mem ptr 1 original kept.kept ready.image in
       let event = record_one w.history (access one at ptr false) ready.seen in
@@ -324,7 +325,7 @@ mod _ (top : ℕ) (room : 1040 ≤ top) (limit : top < 4294967296) (t : Test) (c
           rw (reload address 1 (bytes t.tag) (block address).contents) (
             leave p code s old top (status t) next mem b (k (received t.tag))
               (NestedMir.finish t child address at) (loaded t address mem) 14 delay after kept refl
-              refl refl done.0 done.1 (end_tag mem back) tail))
+              refl refl refl done.0 done.1 (end_tag mem back) tail))
 
   -- The caller spends 15 steps through its first store, then 3
   -- instructions preparing and loading its tag and 15 to return.
@@ -383,7 +384,7 @@ caller entries main size code id index child target space cost t found linked in
     let event = record_one opened.history (access one at ptr true) born.1.seen in
     let location =
       pointer_image opened.memory mem ptr 1 born.1.image.image at (block base) refl
-        (appended w.memory (block base)) refl grind_qf in
+        (appended w.memory (block base)) refl grind_qf refl in
     let byte_ok : t.tag % 256 ≡ (t.tag % 256) % 256 = omega in
     let save =
       write one p code opened (store base 1024 [] mem) ptr 1 base 0 born.1.image location

@@ -139,6 +139,10 @@ def main():
                   "fits store.memory src 1", "copy_source_oob")
     reject_change("machine", "Machine", "fits store.memory dst count",
                   "fits store.memory dst 1", "copy_destination_oob")
+    reject_change("machine", "Replay", "cond (released b.holes q) true",
+                  "cond (released b.holes q) false", "inside_hole")
+    reject_change("machine", "GrowthCheck", "put overwritten 12288 37",
+                  "put overwritten 12287 37", "after_hole")
     reject_change("machine", "Machine", "x ∷ take n xs", "x ∷ take 0 xs", "two_results")
     reject_change("machine", "ReplayEvent", "classify memory_grow = barrier",
                   "classify memory_grow = silent", "growth_barrier")

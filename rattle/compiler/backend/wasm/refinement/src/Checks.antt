@@ -279,7 +279,7 @@ abbrev wasm_pointer : Pointer
 wasm_pointer = pointer_into 0 0
 
 block_image : BlockImage memory_block linear_memory
-block_image = record { fits = grind_qf; no_holes = refl; bytes = λ offset small. refl }
+block_image = record { fits = grind_qf; bytes = λ offset small _. refl }
 
 base_memory_image : MemoryImage mir_memory linear_memory
 base_memory_image = record {
@@ -292,12 +292,12 @@ base_memory_image = record {
 abbrev pointer_image : PointerImage mir_memory linear_memory wasm_pointer 4
 pointer_image =
     locate mir_memory linear_memory wasm_pointer 4 base_memory_image 0 memory_block refl refl refl
-      refl
+      refl refl
 
 abbrev pointer_image_one : PointerImage mir_memory linear_memory wasm_pointer 1
 pointer_image_one =
     locate mir_memory linear_memory wasm_pointer 1 base_memory_image 0 memory_block refl refl refl
-      refl
+      refl refl
 
 -- A computed pointer keeps its block identity while its exact address moves
 -- inside the represented range. The corresponding Wasm32 address does not
@@ -332,7 +332,7 @@ abbrev allocation_block : Block
 allocation_block = new_block pages (range 4 6) λ _. byte 0 no_provenance
 
 abbrev allocation_block_image : BlockImage allocation_block linear_memory
-allocation_block_image = record { fits = refl; no_holes = refl; bytes = λ offset small. refl }
+allocation_block_image = record { fits = refl; bytes = λ offset small _. refl }
 
 allocation : AllocationImage x86_64 mir_memory linear_memory allocation_block 4
 allocation =
@@ -342,7 +342,7 @@ allocation =
     let space : ltb (end_of allocation_block.addresses) (address_space x86_64) ≡ true = grind_qf in
     let clear : all (is_clear_of allocation_block.addresses) mir_memory ≡ true = grind_qf in
     allocate_matches x86_64 mir_memory linear_memory allocation_block 4 base_memory_image
-      allocation_block_image live nonzero aligned space clear
+      allocation_block_image live refl nonzero aligned space clear
 
 loaded_byte :
     ByteImage
@@ -419,7 +419,7 @@ two_images = record { image = allocation.memory; disjoint = two_disjoint }
 abbrev second_pointer : PointerImage two_blocks linear_memory (pointer_into 1 4) 1
 second_pointer =
     locate two_blocks linear_memory (pointer_into 1 4) 1 two_images.image 1 allocation_block refl
-      refl refl refl
+      refl refl refl refl
 
 neighbor : BlockImage memory_block (put linear_memory 4 255)
 neighbor =
@@ -503,12 +503,12 @@ byte_path p =
 abbrev word_pointer : PointerImage two_blocks linear_memory (pointer_into 1 5) 4
 word_pointer =
     locate two_blocks linear_memory (pointer_into 1 5) 4 two_images.image 1 allocation_block refl
-      refl refl refl
+      refl refl refl refl
 
 abbrev whole_pointer : PointerImage two_blocks linear_memory (pointer_into 1 4) 6
 whole_pointer =
     locate two_blocks linear_memory (pointer_into 1 4) 6 two_images.image 1 allocation_block refl
-      refl refl refl
+      refl refl refl refl
 
 abbrev sample_word : ℕ
 sample_word = 0x89ab_cdef
@@ -583,7 +583,7 @@ abbrev wide_memory : MirMemory
 wide_memory = mir_memory ++ [ wide_allocation_block ]
 
 wide_allocation_image : BlockImage wide_allocation_block linear_memory
-wide_allocation_image = record { fits = refl; no_holes = refl; bytes = λ offset small. refl }
+wide_allocation_image = record { fits = refl; bytes = λ offset small _. refl }
 
 wide_allocation : AllocationImage x86_64 mir_memory linear_memory wide_allocation_block 4
 wide_allocation =
@@ -593,7 +593,7 @@ wide_allocation =
     let space : ltb (end_of wide_allocation_block.addresses) (address_space x86_64) ≡ true = grind_qf in
     let clear : all (is_clear_of wide_allocation_block.addresses) mir_memory ≡ true = grind_qf in
     allocate_matches x86_64 mir_memory linear_memory wide_allocation_block 4 base_memory_image
-      wide_allocation_image live nonzero aligned space clear
+      wide_allocation_image live refl nonzero aligned space clear
 
 wide_disjoint : Disjoint wide_memory
 wide_disjoint i j address has_i has_j = grind_qf only (has_i, has_j)
@@ -603,7 +603,7 @@ wide_memory_images = record { image = wide_allocation.memory; disjoint = wide_di
 
 abbrev wide_pointer_image : PointerImage wide_memory linear_memory (pointer_into 1 4) 8
 wide_pointer_image = locate wide_memory linear_memory (pointer_into 1 4) 8
-    wide_memory_images.image 1 wide_allocation_block refl refl refl refl
+    wide_memory_images.image 1 wide_allocation_block refl refl refl refl refl
 
 abbrev wide_value : ℕ
 wide_value = 0x0123_4567_89ab_cdef

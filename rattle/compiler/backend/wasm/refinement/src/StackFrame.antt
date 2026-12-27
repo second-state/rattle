@@ -122,11 +122,10 @@ mod _ (size : ℕ) (room : 16 ≤ size) (limit : 1024 + size < 4294967296) where
   fresh =
       let new : BlockImage (block base) (memory top) = record {
         fits = grind_qf only (room, limit);
-        no_holes = refl;
-        bytes = λ _ _. tt;
+        bytes = λ _ _ _. tt;
       } in
       allocate_matches x86_64 [] (memory top) (block base) 1
-        (empty_image (memory top) (omega only limit)).image new refl (grind_qf only (room, limit))
+        (empty_image (memory top) (omega only limit)).image new refl refl (grind_qf only (room, limit))
         grind_qf (grind_qf only (room, limit)) refl
 
   pub begin : (entries : Table) (main : ℕ) (body : Computation) (next : Pointer → Computation)

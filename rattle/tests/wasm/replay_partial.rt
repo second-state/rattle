@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use core::operations;
+
+fn main() -> u8 {
+    unsafe {
+        let p = operations::map_pages(4097);
+        let last = &raw mut (*(p as *mut [u8; 4097]))[4096];
+        *last = 37;
+        *p = 91;
+        // Keep the short final page live while a new owner takes the first.
+        operations::unmap_pages(p, 4096);
+        let q = operations::map_pages(32);
+        *q = 5;
+        *last + *q
+    }
+}
