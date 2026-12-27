@@ -58,6 +58,7 @@ typed_locals groups = leb 4 128 (length groups) ++ local_entries groups
 pub data Instruction : Type 0 where
   discard unreachable nop block loop if_then otherwise end_block return : Instruction
   sub add mul and32 lt_u ne eq eqz : Instruction
+  memory_size memory_grow : Instruction
   br br_if call local_get local_set local_tee global_get global_set const : ℕ → Instruction
   -- The compiler keeps pointer values in i64 until the final Wasm32
   -- conversion. Wide integers also cross calls and support comparisons.
@@ -171,6 +172,8 @@ opcode (load64_32 hint n) = 53 ∷ exponent hint ∷ leb 4 128 n
 opcode (store64_8 n) = 60 ∷ 0 ∷ leb 4 128 n
 opcode (store64_16 hint n) = 61 ∷ exponent hint ∷ leb 4 128 n
 opcode (store64_32 hint n) = 62 ∷ exponent hint ∷ leb 4 128 n
+opcode memory_size = [ 63, 0 ]
+opcode memory_grow = [ 64, 0 ]
 opcode (const n) = 65 ∷ cond (ltb n 2147483648) (leb 4 64 n) (negative 4 (4294967295 - n))
 opcode eqz = [ 69 ]
 opcode eq = [ 70 ]

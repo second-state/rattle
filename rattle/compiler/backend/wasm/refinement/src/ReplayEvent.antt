@@ -13,7 +13,8 @@ from RattleTrees.Node use op, ret
 from RattleWasm.Machine use Frame, Image, Stack
 from RattleWasm.Module use
     Code, Instruction, LocalType, call, i32_local, i64_local, load16_with, load32_with, load64_with,
-    load8, memory_op, return, signature, store16_with, store32_with, store64_with, store8
+    load8, memory_grow, memory_op, return, signature, store16_with, store32_with, store64_with,
+    store8
 from RattleWasm.Packed use Table
 from RattleWasm.Placement use Bases, infer, supplied
 from native.Bool use eqb, leb
@@ -22,6 +23,7 @@ from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], reverse, ◌∷◌
 from std.Logic use inl, inr
 from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
 
 -- Ordinary proc_exit commands visit main first, reserve index 2 for
 -- finish, then number the remaining projected functions from 3.
@@ -102,8 +104,13 @@ classify (store16_with _ n) = writing 2 n
 classify (store32_with _ n) = writing 4 n
 classify (store64_with _ n) = writing 8 n
 classify (call _) = barrier
+classify memory_grow = barrier
 classify return = barrier
 classify _ = silent
+
+-- Growth must not disappear into an instruction delay, even on failure.
+growth_barrier : classify memory_grow ≡ barrier
+growth_barrier = refl
 
 abbrev event : Code → Event
 event [] = barrier
@@ -166,7 +173,7 @@ placed (at_node (op (inl (on_world (plain (allocate_stack _ _)))) _) _) = alloca
 placed (at_node (op (inl (on_world (plain (map_pages _)))) _) _) = allocate
 placed _ = λ bases _. move 0 bases idle
 
--- Calls, returns and all memory instructions are non-quiet. No unrelated
+-- Calls, returns, loads, stores and memory growth are non-quiet. No unrelated
 -- event can intervene, and a mismatch cannot be paid for by a delay.
 abbrev part : Frame → Bool → ℕ → ℕ → (Transfer → Action) → Transfer → Action
 part f writes address remaining on_match pending =

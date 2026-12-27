@@ -5,13 +5,13 @@
 from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌≤◌
 from RattleLanguage.Options use is_some
 from RattleWasm.Memory use
-    Memory, byte, fits, half, put, put_half, put_word, put_word64, word, word64
+    Memory, byte, extend, fits, half, put, put_half, put_word, put_word64, word, word64
 from RattleWasm.Module use
     Instruction, add, add64, and32, block, br, br_if, call, const, const64, defined_typed, discard,
     end_block, eq, eq64, eqz, extend_i32_u, global_get, global_set, if_then, load16_with,
     load32_with, load64_with, load8, local_count, local_get, local_set, local_tee, loop, lt_u,
-    memory_op, mul, ne, ne64, nop, or64, otherwise, return, shl64, shr_u64, store16_with,
-    store32_with, store64_with, store8, sub, unreachable, wrap_i64
+    memory_grow, memory_op, memory_size, mul, ne, ne64, nop, or64, otherwise, return, shl64,
+    shr_u64, store16_with, store32_with, store64_with, store8, sub, unreachable, wrap_i64
 pub from RattleWasm.Module use Code, Function, Image, defined, exit_host
 from native.Bool use eqb, leb, ltb
 from native.List use drop, get_elem?, length, set, take
@@ -162,6 +162,14 @@ mod _ (image : Image) (store : Store) (f : Frame) (callers : List Frame) where
   dispatch (const n) xs = cond (ltb n 4294967296) (push (n ∷ xs)) invalid
   dispatch (const64 n) xs = cond (ltb n 18446744073709551616) (push (n ∷ xs)) invalid
   dispatch discard (_ ∷ xs) = push xs
+  dispatch memory_size xs = push (store.memory.pages ∷ xs)
+  -- The emitted memory has no declared maximum. Assume sufficient host
+  -- resources up to the memory32 limit. Failure returns i32(-1).
+  dispatch memory_grow (delta ∷ xs) =
+      cond (leb (store.memory.pages + delta) 65536)
+        (active (record store { memory = extend store.memory delta })
+          (record f { stack = store.memory.pages ∷ xs }) callers)
+        (push (4294967295 ∷ xs))
   dispatch (local_get i) xs = lookup f.locals i λ x. push (x ∷ xs)
   dispatch (local_set i) (x ∷ xs) =
       lookup f.locals i

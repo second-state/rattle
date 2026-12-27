@@ -1097,9 +1097,7 @@ def check_options(folder, table):
         raise SystemExit("projecting main did not reach count and its three helpers")
 
 
-def check_access(theory, folder, kind, body, expected):
-    # The MIR path starts at a plain store request. The AnTT image also
-    # specifies the three constants that precede it in _start.
+def assemble_memory(folder, kind, body):
     module = folder / f"{kind}.wasm"
     wat = f"""(module
       (type (func))
@@ -1110,8 +1108,15 @@ def check_access(theory, folder, kind, body, expected):
       (global (mut i32) (i32.const 1040))
       (global (mut i32) (i32.const 1024))
       (func (export "_start") (type 0)
-        i32.const 2 i32.const 3 {body} call 0))"""
+        {body} call 0))"""
     subprocess.run(["wat2wasm", "-", "-o", module], input=wat, text=True, check=True)
+    return module
+
+
+def check_access(theory, folder, kind, body, expected):
+    # The MIR path starts at a plain store request. The AnTT image also
+    # specifies the three constants that precede it in _start.
+    module = assemble_memory(folder, kind, f"i32.const 2 i32.const 3 {body}")
     claim = f"{kind.title()}Check"
     (theory / "Lib.antt").write_text(f"""from RattleWasm.Checks use {claim}, {kind}_path
 from std.List use [], ◌∷◌
@@ -1130,8 +1135,39 @@ checked = record {{ encoded = refl; executes = refl; path = {kind}_path }}
     print(f"AnTT and WasmEdge agree on the {kind} fixture in all three modes, exit {expected}.")
 
 
+def check_growth(theory, folder):
+    fresh = assemble_memory(folder, "fresh", """
+        memory.size memory.grow i32.const 65536 i32.mul i32.load8_u offset=65535 i32.eqz""")
+    boundary = assemble_memory(folder, "boundary", """
+        i32.const 65535 i32.const 42 i32.store8
+        i32.const 1 memory.grow i32.const 1 i32.eq
+        i32.const 0 memory.grow i32.const 2 i32.eq i32.and
+        i32.const -1 memory.grow i32.const -1 i32.eq i32.and
+        memory.size i32.const 2 i32.eq i32.and
+        i32.const 65535 i32.load8_u i32.mul""")
+    if disassemble(fresh)[4][1][:2] != ["memory_size", "memory_grow"]:
+        raise SystemExit("lost the memory index or page operations in disassembly")
+    (theory / "Lib.antt").write_text(f"""from RattleWasm.GrowthCheck use Boundary, Check, path
+from std.List use [], ◌∷◌
+from std.Path use refl
+
+fresh : Check {reference.literal(fresh.read_bytes())}
+fresh = record {{ encoded = refl; executes = refl; matches = path }}
+
+boundary : Boundary {reference.literal(boundary.read_bytes())}
+boundary = record {{ encoded = refl; executes = refl }}
+""")
+    report = check(theory, {"RattleWasm.Growth", "RattleWasm.GrowthCheck", "WasmCertificate"}, declared=True)
+    if not {"fresh", "boundary"} <= set(report["declared"]["WasmCertificate"]):
+        raise SystemExit("missing growth execution proof")
+    check_modes(fresh, 1, trap=False)
+    check_modes(boundary, 42, trap=False)
+    print("AnTT and WasmEdge agree on fresh pages, zero growth and memory32 refusal in all three modes.")
+
+
 def check_accesses(theory):
     with tempfile.TemporaryDirectory() as work:
+        check_growth(theory, Path(work))
         check_access(theory, Path(work), "byte",
                      "i32.const 263 i32.store8 offset=1 i32.load8_u offset=2", 7)
         check_access(theory, Path(work), "word",

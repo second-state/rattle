@@ -1,0 +1,144 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Compute the base address from memory.grow's old page count and
+-- dereference the last byte of the new allocation.
+from RattleDenotation.Operations use on_world, plain
+from RattleDenotation.Program use Program
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes as MirBytes
+from RattleLanguage.MemoryOp use load, map_pages
+from RattleLanguage.Syntax use u8
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use Pointer, byte, int, uninit
+from RattleMachine.Machine use halts, returned as mir_returned
+from RattleMachine.Thread use Computation, at_node
+from RattleMemory.Memory use pointer_into
+from RattleTrees.Node use op, ret
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use node, pure
+from RattleWasm.ByteAccess use access, one, prepend_access, read, requesting
+from RattleWasm.Entry use world
+from RattleWasm.FrameMemory use Ready, record_one
+from RattleWasm.Growth use Region, grow, mapped, mapping
+from RattleWasm.LinearMemory use empty_image, pointer_image
+from RattleWasm.Machine use Store, active, exited, frame, invalid, launch, returned, run, stopped
+from RattleWasm.Memory use empty, extend, put
+from RattleWasm.Module use
+    Bytes, Image, and32, call, const, defined, envelope, eq, eqz, exit_host, load8, memory_grow,
+    memory_size, mul, store8
+from RattleWasm.PointerOffset use pointer_offset
+from RattleWasm.Simulation use Path, finish, last, schedule, segment
+from native.Bool use eqb
+from std.Bool use cond, false, true
+from std.List use [], ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev start : Store
+start = record { globals = [ 1040, 1024 ]; memory = empty 1 }
+
+abbrev code : Image
+code = [ exit_host,
+    defined 0 0 false [ memory_size, memory_grow, const 65536, mul, load8 65535, eqz, call 0 ] ]
+
+abbrev answer : MirBytes → Computation
+answer bytes = pure (int u8 (pos (elim (bytes 0) [ byte n _ ↦ cond (eqb n 0) 1 0 | uninit ↦ 0 ])))
+
+abbrev inspect : Option Pointer → Computation
+inspect none = pure (int u8 (pos 0))
+inspect (some ptr) = node (op (inl (on_world (plain (load (pointer_offset ptr 65535) 1 1)))) answer)
+
+abbrev Matched : Program → Type 0
+Matched p =
+    Path p code (requesting (map_pages 65536) inspect [] world) (run code 1 (launch code start 1))
+
+pub path : (p : Program) → p.declarations.target ≡ x86_64 → Matched p
+path p target =
+    let ready : Ready world start.memory = record {
+      image = empty_image start.memory omega;
+      awake = refl;
+      empty = refl;
+      seen = λ i small. absurd omega;
+    } in
+    let region : Region start.memory 1 65536 65536 = record {
+      limit = omega;
+      positive = omega;
+      nonnull = omega;
+      aligned = refl;
+      lower = omega;
+      upper = omega;
+    } in
+    let pending = frame [ const 65536, mul, load8 65535, eqz, call 0 ] [] false in
+    let first = grow code start pending [] p world inspect [] 1 65536 65536 target ready region in
+    prepend_access first.1 2 λ memory.
+      let after = mapped world 65536 65536 first.0.history in
+      let s = record start { memory = extend start.memory 1 } in
+      let ptr = pointer_into 0 131071 in
+      let sub =
+        pointer_image after.memory s.memory ptr 1 memory.image 0 (mapping 65536 65536) refl refl
+          refl refl in
+      let logged = record_one after.history (access one 0 ptr false) first.0.ready.seen in
+      let second =
+        read one p code after s ptr 1 65536 65535 memory sub refl refl refl []
+          (frame [ eqz, call 0 ] [] false) [] answer logged.0 logged.1 in
+      rw (root-node (op (inl (on_world (plain (load ptr 1 1)))) answer)) (
+        prepend_access second.1 1 λ final.
+          let result = int u8 (pos 1) in
+          rw (root-node (ret result)) (
+            segment {after = last 1} final
+              (schedule refl (halts (at_node (ret result) []) (mir_returned result) refl)) 0
+              (finish (omega, refl))))
+
+abbrev binary : Image → Bytes
+binary = envelope [ 2, 96, 0, 0, 96, 1, 127, 0 ] [ 1, 0 ] [] 1040 1
+
+pub record Check (file : Bytes) : Type 0 where
+  pub encoded : file ≡ binary code
+  pub executes :
+      run code 7 (launch code start 1)
+      ≡ stopped (record start { memory = extend start.memory 1 }) (exited 1)
+  pub matches : (p : Program) → p.declarations.target ≡ x86_64 → Matched p
+
+-- Check both return values and the post-failure size. Only an exact
+-- match passes the sentinel from the old last byte to proc_exit.
+abbrev edges : Image
+edges = [ exit_host,
+    defined 0 0 false [ const 65535, const 42, store8 0, const 1, memory_grow, const 1, eq, const 0,
+      memory_grow, const 2, eq, and32, const 4294967295, memory_grow, const 4294967295, eq, and32,
+      memory_size, const 2, eq, and32, const 65535, load8 0, mul, call 0 ] ]
+
+pub record Boundary (file : Bytes) : Type 0 where
+  pub encoded : file ≡ binary edges
+  pub executes :
+      run edges 25 (launch edges start 1)
+      ≡ stopped (record start { memory = extend (put start.memory 65535 42) 1 }) (exited 42)
+
+underflow : run [] 1 (active start (frame [ memory_grow ] [] false) []) ≡ invalid
+underflow = refl
+
+-- Test the full 4 GiB limit symbolically, including growth by zero.
+abbrev full : Store
+full = record start { memory = empty 65536 }
+
+last_page :
+    run [] 3 (
+      active
+        (record start { memory = empty 65535 })
+        (frame [ const 1, memory_grow, memory_size ] [] false)
+        [])
+    ≡ active
+        (record start { memory = extend (empty 65535) 1 })
+        (record (frame [] [] false) { stack = [ 65536, 65535 ] })
+        []
+last_page = refl
+
+at_limit :
+    run [] 3 (active full (frame [ const 0, memory_grow ] [] true) [])
+    ≡ stopped full (returned [ 65536 ])
+at_limit = refl
+
+past_limit :
+    run [] 3 (active full (frame [ const 1, memory_grow ] [] true) [])
+    ≡ stopped full (returned [ 4294967295 ])
+past_limit = refl

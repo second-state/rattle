@@ -67,6 +67,16 @@ The following rules apply to any matching instruction sequence and MIR fragment.
 | [Conditional with a call in each arm](src/Join.antt) | 16 | Combine the guard, selected call site and closing delimiter. Both paths restore the enclosing stack and labels and resume the same MIR continuation with the selected result. |
 | [Loop control](src/Loop.antt) | 2 to enter, 3 to repeat, 1 to break | Unfold the MIR loop once. On normal completion, crossing `else`, branching to depth 0 and reopening the loop match the silent scheduling step of `iterate`. In the other arm, `br 2` crosses the Wasm conditional, loop and block for a MIR `exit 1`. |
 
+### Growing linear memory and mapping fresh pages
+
+The machine models `memory.size` and `memory.grow` for one unshared memory32 with no declared maximum. It assumes enough host resources for growth up to 65,536 pages. The unsigned page count is added without wrapping. Success returns the previous count. Exceeding the limit returns `i32(-1)` with the original store. A request for zero pages succeeds even at the limit.
+
+[Growth.antt](src/Growth.antt) proves that all old live blocks retain their byte images and that every newly accessible byte is zero, even when the previous contents function was nonzero outside its bounds. A positive, non-null, 4 KiB-aligned subrange of the new space can implement a MIR `map_pages` request. The rule schedules thread 0, derives disjointness, records a write of exactly the requested size and returns a writable pointer with a fresh block ID. Old pointers retain their provenance. The refusal rule resumes MIR with `none` and appends `map_refused size` to its trace.
+
+[GrowthCheck.antt](src/GrowthCheck.antt) connects a MIR mapping request, load and halt to a seven-instruction Wasm fixture. It multiplies the old page count by 65,536 and reads the new page's last byte. A second fixture checks preservation of a sentinel across growth by one, zero and `0xffffffff` pages. The integration test checks both complete binaries and runs them in three WasmEdge modes. The 4 GiB boundary cases run in AnTT only.
+
+These instruction rules cover fresh memory. The [runtime allocator](../../../../library/wasi/src/pages.rt) also maintains free runs, rounds requests, clears reused bytes and reserves the final host page. Standalone growth is a synchronization barrier for pure replay.
+
 ### Counted loops and a complete function call
 
 [Countdown.antt](src/Countdown.antt) proves a loop rule by induction on the `u32` local read by a nonzero guard. Supply an invariant, show that the guard's boolean assignment preserves it and prove that the body reestablishes it with the counter decreased by one. The body has a fixed step count and must make MIR scheduling progress. The zero case exits after the guard and break. It extends an incoming MIR move without adding an artificial pause.
@@ -505,6 +515,7 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] Reuse the recursive hypothesis for [multiple children of the same rank](#proving-bounds-for-recursive-calls), including a compiled two-child helper and its stack refusal.
 - [ ] Generalize recursive call proofs to stateful recursion and children with different ranks.
 - [x] [Load static declarations and active data segments](#loading-statics-and-active-data-segments) for ordinary compiled commands and match the initialized memory before replay.
+- [x] [Relate memory growth to fresh MIR mappings](#growing-linear-memory-and-mapping-fresh-pages), including the explicit refusal event.
 - [ ] Connect heap allocation to ordinary compiled commands.
 - [x] [Observe the whole pure execution](#observing-the-full-execution) through one fair MIR run for every nondecreasing, unbounded sampling of the Wasm machine.
 - [x] [Prove silent divergence](#proving-silent-divergence) for productive serial invariants, including replayed cycles with branching, calls and live memory.

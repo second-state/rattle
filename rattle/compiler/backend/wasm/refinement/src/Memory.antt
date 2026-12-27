@@ -3,7 +3,7 @@
 -- One unshared memory32. Addresses and offsets are added as naturals
 -- before checking the entire access. A store either fits or traps.
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌≤◌
-from native.Bool use eqb, leb
+from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.Path use ◌≡◌
 
@@ -13,6 +13,15 @@ pub record Memory : Type 0 where
 
 abbrev pub empty : ℕ → Memory
 empty pages = record { pages = pages; contents = λ _. 0 }
+
+-- Only accessible bytes have meaning. An arbitrary pre-state can have
+-- nonzero contents outside its bounds. Never expose them on growth.
+abbrev pub extend : Memory → ℕ → Memory
+extend mem delta = record {
+  pages = mem.pages + delta;
+  contents = λ q.
+      cond (eqb delta 0) (mem.contents q) (cond (ltb q (mem.pages * 65536)) (mem.contents q) 0);
+}
 
 abbrev pub fits : Memory → (address width : ℕ) → Bool
 fits mem address width = leb mem.pages 65536 && leb (address + width) (mem.pages * 65536)

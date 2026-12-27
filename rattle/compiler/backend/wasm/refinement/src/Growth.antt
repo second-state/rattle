@@ -1,0 +1,264 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Fresh mappings in a growing, unshared memory32. A single Wasm page
+-- may cover multiple MIR pages. No assumption on inaccessible bytes.
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from RattleDenotation.Operations use plain
+from RattleDenotation.Platform use map_refused
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use overlap, range
+from RattleLanguage.MemoryOp use map_pages
+from RattleLanguage.Options use all
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use Pointer, byte, no_provenance
+from RattleMachine.History use Access, History
+from RattleMachine.Machine use performs
+from RattleMachine.Thread use Caller, Computation
+from RattleMachine.World use World, perform
+from RattleMemory.Memory use
+    Block, Memory as Blocks, is_clear_of, new_block, pages, perform_memory, pointer_into
+from RattleMemory.Proofs.Memory use stays_disjoint
+from RattleMemory.Result use done
+from RattleWasm.ByteAccess use Transition, requesting, resumed
+from RattleWasm.FrameMemory use Ready, appended, older, preserved_pointer, record_one
+from RattleWasm.LinearMemory use
+    BlockImage, MemoryImage, MemoryStateImage, PointerImage, allocate_matches, pointer_image
+from RattleWasm.Machine use Frame, Image, Store, active, step
+from RattleWasm.Memory use Memory, extend
+from RattleWasm.Module use memory_grow, memory_size
+from RattleWasm.Simulation use schedule
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev pub end : Memory → ℕ
+end mem = mem.pages * 65536
+
+pub retained :
+    (mem : Memory) (delta q : ℕ) → q < end mem → (extend mem delta).contents q ≡ mem.contents q
+retained mem delta q below = go (eqb delta 0) refl
+  where
+    go : (b : Bool) → eqb delta 0 ≡ b → (extend mem delta).contents q ≡ mem.contents q
+    go true same = rw same refl
+    go false more = let old : ltb q (end mem) ≡ true = grind_qf in rw (more, old) refl
+
+pub fresh : (mem : Memory) (delta q : ℕ)
+    → end mem ≤ q
+    → q < end (extend mem delta)
+    → (extend mem delta).contents q ≡ 0
+fresh mem delta q lower upper =
+    let more : eqb delta 0 ≡ false = grind_qf in
+    let past : ltb q (end mem) ≡ false = grind_qf in rw (more, past) refl
+
+pub enlarged : (mir : Blocks) (mem : Memory) (delta : ℕ)
+    → MemoryStateImage mir mem
+    → mem.pages + delta ≤ 65536
+    → MemoryStateImage mir (extend mem delta)
+enlarged mir mem delta state limit = record {
+  disjoint = state.disjoint;
+  image = record {
+    page_limit = limit;
+    blocks = λ id b found live.
+        let prior = state.image.blocks id b found live in
+        record {
+          fits = grind_qf only (prior.fits, limit);
+          no_holes = prior.no_holes;
+          bytes = λ i small.
+              rw (retained mem delta (b.addresses.start + i) (grind_qf only (prior.fits, small)))
+                (prior.bytes i small);
+        };
+  };
+}
+
+-- Live blocks fit entirely below the end of the old memory. Dead
+-- blocks impose no restriction and keep their original indices.
+clear : (mir : Blocks) (mem : Memory) (address size : ℕ)
+    → MemoryImage mir mem
+    → end mem ≤ address
+    → all (is_clear_of (range address size)) mir ≡ true
+clear [] _ _ _ _ _ = refl
+clear (b ∷ rest) mem address size image lower =
+    let tail =
+      clear rest mem address size
+        (record { page_limit = image.page_limit; blocks = λ i. image.blocks (suc i) }) lower in
+    let first = go b.live refl in rw (first, tail) refl
+  where
+    go : (live : Bool) → b.live ≡ live → is_clear_of (range address size) b ≡ true
+    go false dead = rw dead refl
+    go true live =
+        let apart : overlap b.addresses (range address size) ≡ false =
+          grind_qf only ((image.blocks 0 b refl live).fits, lower) in
+        rw (live, apart) refl
+
+abbrev pub mapping : (address size : ℕ) → Block
+mapping address size = new_block pages (range address size) λ _. byte 0 no_provenance
+
+abbrev pub mapped : World → ℕ → ℕ → History → World
+mapped w address size h = record w { memory = w.memory ++ [ mapping address size ]; history = h }
+
+-- The mapping may start after alignment padding and end partway through
+-- a Wasm page. Only the requested byte range belongs to its provenance.
+pub record Region (mem : Memory) (delta address size : ℕ) : Type 0 where
+  pub limit : mem.pages + delta ≤ 65536
+  pub positive : 0 < size
+  pub nonnull : 0 < address
+  pub aligned : address % 4096 ≡ 0
+  pub lower : end mem ≤ address
+  pub upper : address + size ≤ end (extend mem delta)
+
+pub record Mapped (w : World) (mem : Memory) (delta address size : ℕ) : Type 0 where
+  pub history : History
+  pub ready : Ready (mapped w address size history) (extend mem delta)
+  pub pointer :
+      PointerImage
+        (mapped w address size history).memory
+        (extend mem delta)
+        (pointer_into (length w.memory) address)
+        size
+  pub writable : pointer.block.writable ≡ true
+  pub performed :
+      perform x86_64 0 (plain (map_pages size)) (some address) w
+      ≡ done (some (pointer_into (length w.memory) address), mapped w address size history)
+
+pub allocate : (w : World) (mem : Memory) (delta address size : ℕ)
+    → Ready w mem
+    → Region mem delta address size
+    → Mapped w mem delta address size
+allocate w mem delta address size ready region =
+    let b = mapping address size in
+    let ptr = pointer_into (length w.memory) address in
+    let next = w.memory ++ [ b ] in
+    let larger = enlarged w.memory mem delta ready.image region.limit in
+    let image : BlockImage b (extend mem delta) = record {
+      fits = grind_qf only (region.limit, region.upper);
+      no_holes = refl;
+      bytes = λ i small.
+          fresh mem delta (address + i) (omega only region.lower)
+            (omega only (small, region.upper));
+    } in
+    let alloc =
+      allocate_matches x86_64 w.memory (extend mem delta) b 4096 larger.image image refl
+        (grind_qf only region.nonnull) (grind_qf only region.aligned)
+        (grind_qf only (region.limit, region.upper))
+        (clear w.memory mem address size ready.image.image region.lower) in
+    let request = map_pages size in
+    let action : perform_memory x86_64 request (some address) w.memory ≡ done (some ptr, next) =
+      rw alloc.allocated refl in
+    let event : Access = record {
+      location = record { block = length w.memory; addresses = range address size };
+      writes = true;
+      is_atomic = false;
+    } in
+    let logged = record_one w.history event ready.seen in
+    record {
+      history = logged.0;
+      ready = record {
+        image = record {
+          image = alloc.memory;
+          disjoint =
+              stays_disjoint x86_64 request (some address) w.memory next (some ptr) action
+                ready.image.disjoint;
+        };
+        awake = ready.awake;
+        empty = ready.empty;
+        seen = logged.2;
+      };
+      pointer =
+          pointer_image next (extend mem delta) ptr size alloc.memory (length w.memory) b refl
+            (appended w.memory b) refl grind_qf;
+      writable = refl;
+      performed = rw (action, logged.1) refl;
+    }
+
+pub keep :
+    {w : World} {mem : Memory} {delta address size : ℕ} (post : Mapped w mem delta address size)
+    (ptr : Pointer) (width : ℕ)
+    → PointerImage w.memory mem ptr width
+    → PointerImage (mapped w address size post.history).memory (extend mem delta) ptr width
+keep {w} {mem} {delta} {address} {size} post ptr width before =
+    preserved_pointer w.memory _ mem (extend mem delta) ptr width before
+      (older w.memory (mapping address size)) post.ready.image
+
+mod _ (code : Image) (s : Store) (f : Frame) (back : List Frame) where
+  pub size_step :
+      step code (active s (record f { code = memory_size ∷ f.code }) back)
+      ≡ active s (record f { stack = s.memory.pages ∷ f.stack }) back
+  size_step = refl
+
+  abbrev pub growing : ℕ → Frame
+  growing delta = record f { code = memory_grow ∷ f.code; stack = delta ∷ f.stack }
+
+  pub grow_step : (delta : ℕ)
+      → s.memory.pages + delta ≤ 65536
+      → step code (active s (growing delta) back)
+        ≡ active
+            (record s { memory = extend s.memory delta })
+            (record f { stack = s.memory.pages ∷ f.stack })
+            back
+  grow_step delta limit =
+      let fits : leb (s.memory.pages + delta) 65536 ≡ true = grind_qf in rw fits refl
+
+  pub refuse_step : (delta : ℕ)
+      → 65536 < s.memory.pages + delta
+      → step code (active s (growing delta) back)
+        ≡ active s (record f { stack = 4294967295 ∷ f.stack }) back
+  refuse_step delta over =
+      let fits : leb (s.memory.pages + delta) 65536 ≡ false = grind_qf in rw fits refl
+
+  pub grow :
+      (p : Program) (w : World) (k : Option Pointer → Computation) (ks : List Caller)
+      (delta address size : ℕ)
+      → p.declarations.target ≡ x86_64
+      → Ready w s.memory
+      → Region s.memory delta address size
+      → (post : Mapped w s.memory delta address size) × Transition p code
+          (requesting (map_pages size) k ks w)
+          (active s (growing delta) back)
+          (resumed
+            (k (some (pointer_into (length w.memory) address)))
+            ks
+            (mapped w address size post.history))
+          (active
+            (record s { memory = extend s.memory delta })
+            (record f { stack = s.memory.pages ∷ f.stack })
+            back)
+  grow p w k ks delta address size target ready region =
+      let post = allocate w s.memory delta address size ready region in
+      let after = mapped w address size post.history in
+      let ptr = pointer_into (length w.memory) address in
+      let action : perform p.declarations.target 0 (plain (map_pages size)) (some address) w
+          ≡ done (some ptr, after) =
+        rw target post.performed in
+      (post,
+        record {
+          before = ready.image;
+          move =
+              schedule ready.awake
+                (performs (plain (map_pages size)) k ks (some address) (some ptr) after action);
+          executes = grow_step delta region.limit;
+          memory = post.ready.image;
+        })
+
+  -- A failed growth leaves the whole store unchanged. In MIR the
+  -- refusal adds a resource event even though it records no access.
+  pub refuse :
+      (p : Program) (w : World) (k : Option Pointer → Computation) (ks : List Caller)
+      (delta size : ℕ)
+      → Ready w s.memory
+      → 65536 < s.memory.pages + delta
+      → Transition p code
+          (requesting (map_pages size) k ks w)
+          (active s (growing delta) back)
+          (resumed (k none) ks (record w { trace = w.trace ++ [ map_refused size ] }))
+          (active s (record f { stack = 4294967295 ∷ f.stack }) back)
+  refuse p w k ks delta size ready over =
+      let after = record w { trace = w.trace ++ [ map_refused size ] } in
+      record {
+        before = ready.image;
+        move = schedule ready.awake (performs (plain (map_pages size)) k ks none none after refl);
+        executes = refuse_step delta over;
+        memory = ready.image;
+      }

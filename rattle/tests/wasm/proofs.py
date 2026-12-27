@@ -115,7 +115,7 @@ def main():
                                       "RattleWasm.FrameChain", "RattleWasm.FrameMemory", "RattleWasm.PointerOffset",
                                       "RattleWasm.StackCall", "RattleWasm.WideWord", "RattleWasm.Wide",
                                       "RattleWasm.DynamicMir", "RattleWasm.Data", "RattleWasm.Statics",
-                                      "RattleWasm.ReplayMir",
+                                      "RattleWasm.Growth", "RattleWasm.GrowthCheck", "RattleWasm.ReplayMir",
                                       "RattleWasm.ReplayEvent", "RattleWasm.Replay", "RattleWasm.Trap",
                                       "RattleWasm.Placement", "RattleWasm.Serial", "RattleWasm.Divergence",
                                       "RattleWasm.Recursion", "RattleWasm.Descend",
@@ -131,6 +131,10 @@ def main():
                   "negative 8 (18446744073709551615 - n)", "wide_signed_encoding")
     reject_change("machine", "Data", "put mem base b", "put mem (suc base) b", "contents")
     reject_change("machine", "Data", "leb top segment.0", "true", "stack_overlap")
+    reject_change("machine", "Memory", "(mem.contents q) 0)", "(mem.contents q) 1)", "fresh")
+    reject_change("machine", "Machine", "push (4294967295 ∷ xs)", "push (0 ∷ xs)", "refuse_step")
+    reject_change("machine", "ReplayEvent", "classify memory_grow = barrier",
+                  "classify memory_grow = silent", "growth_barrier")
     reject_change("machine", "ReplayEvent", "store64_with _ n) = writing 8",
                   "store64_with _ n) = writing 4", "array_replay", diagnostic="NoProofFound")
     reject_change("machine", "ReplayEvent", "load8 n) = reading 1 n",

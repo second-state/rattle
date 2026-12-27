@@ -18,6 +18,7 @@ SIMPLE = {
     "loop": "loop", "if": "if_then", "else": "otherwise", "end": "end_block", "return": "return",
     "i32.add": "add", "i32.sub": "sub", "i32.mul": "mul", "i32.and": "and32", "i32.lt_u": "lt_u",
     "i64.eq": "eq64", "i64.ne": "ne64",
+    "memory.size": "memory_size", "memory.grow": "memory_grow",
     "i32.eq": "eq", "i32.eqz": "eqz", "i32.ne": "ne", "i64.add": "add64", "i64.or": "or64",
     "i64.shl": "shl64", "i64.shr_u": "shr_u64", "i64.extend_i32_u": "extend_i32_u", "i32.wrap_i64": "wrap_i64",
 }
@@ -149,7 +150,7 @@ from RattleWasm.Module use
     const64, defined, defined_typed, eq64, ne64, discard, end_block, eq, eqz, exit_host, extend_i32_u,
     global_get, global_set, i32_local, i64_local, if_then, load8, load32_with, load64_with,
     local_get, local_set, local_tee, loop, lt_u, mul, ne, nop, load16_with, store16_with, or64, otherwise, return, shl64,
-    shr_u64, load64_8, load64_16, load64_32, store64_8, store64_16, store64_32,
+    shr_u64, load64_8, load64_16, load64_32, store64_8, store64_16, store64_32, memory_size, memory_grow,
     store8, store32_with, store64_with, sub, unreachable, wrap_i64
 from RattleWasm.Placement use Bases, infer, supplied
 from RattleWasm.Replay use prove, replay
