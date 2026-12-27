@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#[derive(Drop)]
+struct Record {
+    code: u8,
+    word: u32,
+}
+
+static ITEM: Record = Record { code: 5, word: 37 };
+
+fn main() -> u8 {
+    if ITEM.word == 37 { ITEM.code + 37 } else { 0 }
+}

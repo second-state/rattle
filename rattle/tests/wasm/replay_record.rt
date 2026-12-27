@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#[derive(Drop)]
+struct Record {
+    code: u8,
+    word: u32,
+}
+
+fn main() -> u8 {
+    let mut record = Record { code: 5, word: 37 };
+    let p = &mut record;
+    if p.word == 37 { p.code + 37 } else { 0 }
+}

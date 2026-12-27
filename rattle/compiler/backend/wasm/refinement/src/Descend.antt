@@ -8,8 +8,8 @@ from RattleDenotation.Operations use Invocation, for_frame, reserve
 from RattleDenotation.Program use Program, enter
 from RattleIntegers.Integer use eqb_ℤ, pos, ◌-ℤ◌
 from RattleLanguage.Syntax use
-    Body, Function, Statement, Static, Ty, assign, binary, constant, copy, eq, function, non_null,
-    operand, raw_pointer, return, skip, stack_overflow, strict, sub, u32, u8, usize, ◌⨾◌
+    Body, Function, Statement, Ty, assign, binary, constant, copy, eq, function, non_null, operand,
+    raw_pointer, return, skip, stack_overflow, strict, sub, u32, u8, usize, ◌⨾◌
 from RattleLanguage.Types use scalar
 from RattleLanguage.Value use fits, from_bits, int
 from RattleMachine.Machine use aborted, exhausts, halted, is_asleep, moves, running
@@ -27,7 +27,7 @@ from RattleWasm.Memory use Memory
 from RattleWasm.Module use
     Code, add, allocate, call, const, end_block, eq as equal, global_set, if_then, local_get,
     local_set, local_tee, otherwise, return as leave, sub as minus, unreachable
-from RattleWasm.Packed use Table, lookup
+from RattleWasm.Packed use Item, Table, lookup
 from RattleWasm.Recursion use
     Rule, Short, Site, descend, finish, refused, reply, request, space, start, steps, until, used
 from RattleWasm.Scalar use value
@@ -226,7 +226,7 @@ mod _ (id index result : ℕ) where
     locals = [ suc n, 0, 0, n, result, base ];
   }
 
-  mod _ (kind : Children) (entries : Table) (main stack : ℕ) (items : List Static)
+  mod _ (kind : Children) (entries : Table) (main stack : ℕ) (items : List Item)
       (found : lookup entries id ≡ some (function_body kind id result)) where
     abbrev p : Program
     p = (Statics.src entries main stack items).program
@@ -298,7 +298,7 @@ mod _ (id index result : ℕ) where
   cost twice zero = refl
   cost twice (suc n) = omega (cost twice n)
 
-  mod _ (entries : Table) (main stack : ℕ) (items : List Static) where
+  mod _ (entries : Table) (main stack : ℕ) (items : List Item) where
     pub rule : (kind : Children)
         → lookup entries id ≡ some (function_body kind id result)
         → (image : Image)
@@ -412,7 +412,7 @@ pub record BoundsFor (kind : Children) (p : Program) (image : Image) (id index r
                 (21 * k + 1))
 
 pub prove_for :
-    (kind : Children) (items : List Static) (entries : Table) (main stack : ℕ) (image : Image)
+    (kind : Children) (items : List Item) (entries : Table) (main stack : ℕ) (image : Image)
     (id index result : ℕ)
     → lookup entries id ≡ some (function_body kind id result)
     → get_elem? image index ≡ some (defined 1 (slot kind) true (code kind index result))
@@ -442,7 +442,7 @@ abbrev pub Bounds : Program → Image → ℕ → ℕ → ℕ → Type 0
 Bounds = BoundsFor single
 
 pub prove_with :
-    (items : List Static) (entries : Table) (main stack : ℕ) (image : Image) (id index result : ℕ)
+    (items : List Item) (entries : Table) (main stack : ℕ) (image : Image) (id index result : ℕ)
     → lookup entries id ≡ some (body id result)
     → get_elem? image index ≡ some (defined 1 4 true (code single index result))
     → result < 256

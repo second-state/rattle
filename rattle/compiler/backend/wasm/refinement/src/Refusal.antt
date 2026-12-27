@@ -13,7 +13,7 @@ from RattleDenotation.Program use Program
 from RattleIntegers.Integer use pos
 from RattleLanguage.Options use bind, only_if
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
-from RattleLanguage.Syntax use Static, u8
+from RattleLanguage.Syntax use u8
 from RattleLanguage.Value use int
 from RattleMachine.Machine use State, halted, is_asleep, returned, running
 from RattleMachine.Thread use at_node
@@ -26,7 +26,7 @@ from RattleWasm.Machine use Frame, Image, State as Wasm, Store, active, frame, r
 from RattleWasm.Memory use empty
 from RattleWasm.Module use Bytes, Segments, call, i64_local, memory_grow, return, signature
 from RattleWasm.Observation use Samples, status
-from RattleWasm.Packed use Table
+from RattleWasm.Packed use Item, Table
 from RattleWasm.PageBudget use Basis, Permits, assess, charge, sample
 from RattleWasm.Placement use infer
 from RattleWasm.Replay use
@@ -469,7 +469,7 @@ prove_from mode src entries code index s m ticks n sizes total bound started apa
 
 -- Use the same loader for commands with or without projected statics.
 pub prove :
-    (mode : Basis) (entries : Table) (main stack : ℕ) (items : List Static) (code : Image)
+    (mode : Basis) (entries : Table) (main stack : ℕ) (items : List Item) (code : Image)
     (root pages : ℕ) (segments : Segments) (index : Hooks) (ticks n : ℕ) (sizes : List ℕ)
     (total : ℕ)
     → n < 256

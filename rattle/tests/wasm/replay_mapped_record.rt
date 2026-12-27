@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use core::operations;
+
+struct Payload<T> {
+    prefix: u8,
+    count: T,
+}
+
+struct Row {
+    value: Payload<u32>,
+    flag: u8,
+}
+
+fn main() -> u8 {
+    unsafe {
+        let p = operations::map_pages(32) as *mut Row;
+        (*p).value.count = 37;
+        (*p).value.prefix = 4;
+        (*p).flag = 1;
+        let result = if (*p).value.count == 37 {
+            (*p).value.prefix + (*p).flag + 37
+        } else {
+            0
+        };
+        operations::unmap_pages(p as *mut u8, 32);
+        result
+    }
+}

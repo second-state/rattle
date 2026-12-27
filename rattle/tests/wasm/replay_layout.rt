@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use core::operations;
+
+struct Payload<T> {
+    prefix: u8,
+    count: T,
+}
+
+struct Row {
+    value: Payload<u32>,
+    flag: u8,
+}
+
+fn main() -> u8 {
+    unsafe {
+        if operations::size_of::<Row>() == 12 && operations::align_of::<Row>() == 4 {
+            42
+        } else {
+            0
+        }
+    }
+}

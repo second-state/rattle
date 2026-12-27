@@ -1,22 +1,24 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- Read the scalar fragment of encoding::to_payload(PackedFunction).
+-- Read functions and declarations from encoding::to_payload.
 -- The tags follow compiler/mir/src/{ty,rvalue,operator,body,item}.rt.
 -- Any unsupported tag, truncated field or leftover byte fails the lookup.
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
 from RattleDenotation.Program use Program
+from RattleIntegers.Integer use negsuc, pos, ℤ
 from RattleLanguage.Syntax use
-    BinaryOp, Body, Constant, Constants, Function, GenericArg, Mode, Operand, Place, Rvalue,
-    Statement, Static, Term, Ty, add, addr, address_of, aggregate_constant, align_of, array_term,
-    assign, binary, block, call, const_term, constant, copy, deref, element_of, eq, exit,
-    expose_provenance, field_of, function, further, impl_term, known, load, loop, lt, map_pages,
-    mul, ne, next_constant, no_constants, operand, remap_pages, repeat, repeat_constant, return,
-    scalar_constant, size_of, skip, static_pointer, store, strict, sub, type_term, u16, u32, u64,
-    u8, unaligned, unmap_pages, with_addr, with_exposed_provenance, with_storage, wrapping, ◌⨾◌
+    BinaryOp, Body, Constant, Constants, Function, GenericArg, IntTy, Mode, Operand, Place, Rvalue,
+    Statement, Static, Term, Ty, TypeDefinition, add, addr, address_of, aggregate_constant,
+    align_of, array_term, assign, binary, block, call, const_term, constant, construct, copy, deref,
+    element_of, eq, exit, expose_provenance, extract, field_of, function, further, impl_term, known,
+    load, loop, lt, map_pages, mul, named_term, ne, next_constant, no_constants, operand,
+    remap_pages, repeat, repeat_constant, return, scalar_constant, size_of, skip, static_pointer,
+    store, strict, sub, type_term, u16, u32, u64, u8, unaligned, unmap_pages, with_addr,
+    with_exposed_provenance, with_storage, wrapping, ◌⨾◌
 from RattleWasm.Module use Bytes
 from native.Bool use eqb, ltb
 from native.List use length
-from std.Bool use cond, false, true
+from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 
@@ -72,6 +74,9 @@ select n (pair ∷ rest) = cond (eqb n pair.0) pair.1 (select n rest)
 abbrev tagged : {A : Type 0} → List (ℕ × Read A) → Read A
 tagged cases = byte >>= λ n. select n cases
 
+abbrev integer : Read IntTy
+integer = tagged [ (0, pure u8), (1, pure u16), (2, pure u32), (3, pure u64) ]
+
 abbrev ty : Read Ty
 ty = tagged [
   (0, pure Ty.unit),
@@ -79,19 +84,14 @@ ty = tagged [
   (2, pure Ty.usize),
   (4, pure Ty.raw_pointer),
   (5, pure Ty.non_null),
-  (6,
-      tagged [
-        (0, pure (Ty.int u8)),
-        (1, pure (Ty.int u16)),
-        (2, pure (Ty.int u32)),
-        (3, pure (Ty.int u64)),
-      ]),
+  (6, integer >>= λ it. pure (Ty.int it)),
   (9, number >>= λ index. pure (Ty.generic index)),
 ]
 
 abbrev term : Read Term
 term = tagged [
   (0, ty >>= λ t. pure (type_term t)),
+  (4, do id ← little 8; arguments ← items number; pure (named_term id arguments)),
   (5, little 8 >>= λ n. pure (const_term n)),
   (6, do element ← number; length ← number; pure (array_term element length)),
   (8, do id ← little 8; arguments ← items number; pure (impl_term id arguments)),
@@ -154,6 +154,8 @@ abbrev expression : Read Rvalue
 expression = tagged [
   (0, arg >>= λ a. pure (operand a)),
   (2, do op ← operator; t ← ty; a ← arg; b ← arg; pure (binary op t a b)),
+  (10, do t ← ty; variant ← number; fields ← items arg; pure (construct t variant fields)),
+  (11, do value ← arg; variant ← number; index ← number; pure (extract value variant index)),
   (13, place >>= λ p. pure (load p)),
   (14, place >>= λ p. pure (address_of p)),
   (16, ty >>= λ t. pure (size_of t)),
@@ -268,15 +270,61 @@ repeated = do
   values ← elements
   elim values [ [ value ] ↦ pure (repeat_constant t count value) | _ ↦ fail ]
 
+abbrev flag : Read Bool
+flag = tagged [ (0, pure false), (1, pure true) ]
+
 abbrev declaration : Read Static
 declaration = do
-  _ ← expect 3
   id ← little 8
   terms ← items term
   t ← ty
   value ← tagged [ (0, scalar), (1, aggregate), (5, repeated) ]
-  writable ← tagged [ (0, pure false), (1, pure true) ]
+  writable ← flag
   pure (record { id = id; terms = terms; type = t; initial = value; writable = writable })
 
+abbrev optional : {A : Type 0} → Read A → Read (Option A)
+optional p = tagged [ (0, pure none), (1, p >>= λ value. pure (some value)) ]
+
+abbrev discriminant : Read ℤ
+discriminant = do negative ← flag; n ← little 8; pure (cond negative (negsuc n) (pos n))
+
+-- Field order is independent of declaration order. The layout engine
+-- computes the offsets from these same constraints for each instance.
+abbrev definition : Read TypeDefinition
+definition = do
+  count ← number
+  terms ← items term
+  variants ← items (items ty)
+  orders ← items (items number)
+  discriminants ← items discriminant
+  tag ← optional integer
+  align ← little 8
+  valid ← optional (do first ← little 8; last ← little 8; pure (first, last))
+  hides ← flag
+  pure (record {
+    generics = record { parameter_count = count; terms = terms };
+    variants = variants;
+    repr = record {
+      orders = orders;
+      discriminants = discriminants;
+      tag = tag;
+      align = align;
+      valid = valid;
+    };
+    hides_niche = hides;
+  })
+
+pub data Item : Type 0 where
+  named : ℕ → TypeDefinition → Item
+  global : Static → Item
+
+abbrev pub decode_item : ℕ × Bytes → Option Item
+decode_item row =
+    let reader = tagged [
+      (0, definition >>= λ t. pure (named row.0 t)),
+      (3, declaration >>= λ item. pure (global item)),
+    ] in
+    elim (sized reader row.1) [ some (item, []) ↦ some item | _ ↦ none ]
+
 abbrev pub decode_static : Bytes → Option Static
-decode_static bytes = elim (sized declaration bytes) [ some (item, []) ↦ some item | _ ↦ none ]
+decode_static bytes = elim (decode_item (0, bytes)) [ some (global item) ↦ some item | _ ↦ none ]

@@ -217,7 +217,7 @@ The [machine test](../../../../tests/wasm/machine.py) passes `--project-mir main
 
 [Packed.antt](src/Packed.antt) decodes these bytes into the function table used by the MIR machine. The test proposes the three helper IDs in discovery order. AnTT checks every lookup, including the IDs embedded in the calls, the entry, type terms, parameters, result, all local types and the complete nested bodies. The injective layout for `count` maps MIR local 0 to Wasm local 0, return local 1 to slot 7 and locals 2 through 7 to slots 1 through 6. The unused scratch locals remain uninitialized. Wasm slot 8 holds the saved stack pointer.
 
-After the function rows, the projection prints each directly referenced static once as `["static", id, payload]` in discovery order. The limits are 32 function declarations and 32 statics with at most 4096 payload bytes per item. A generic declaration appears once regardless of how many instances codegen emits. The decoder accepts direct calls with known generic arguments, `Entry::Start` and up to 16 nested body levels including the outermost body. It reads type, array, const and impl terms. Unsupported tags, malformed lengths and trailing bytes fail the lookup.
+After the function rows, the projection prints [named types](#checking-named-type-layouts) as `["type", id, payload]` and directly referenced statics as `["static", id, payload]`. Each group preserves discovery order. The limits are 32 declarations of each kind with at most 4096 payload bytes per item. A generic declaration appears once regardless of how many instances codegen emits. The decoder accepts direct calls with known generic arguments, `Entry::Start` and up to 16 nested body levels including the outermost body. It reads type, named, array, const and impl terms. Unsupported tags, malformed lengths and trailing bytes fail the lookup.
 
 The scalar fragment includes strict and wrapping arithmetic, `repeat`, `size_of`, `align_of`, address operations and the three page operations. For `store`, `address_of` and `load`, the decoder applies each `Field`, `Element`, `Further` or `Unaligned` projection in order. Decoding a place still requires the MIR machine to resolve its type and validate the access.
 
@@ -406,7 +406,30 @@ python3 -B tests/wasm/replay.py tests/wasm/replay_copy.rt --expect 42
 
 Each branching module includes both arms. One uses a loaded word as the argument of a recursive call. The other calls a separate function. Both paths reload a live caller byte after the call. A further test allocates a byte and a word in every recursive frame and reads the saved byte after each child returns. The tests cross builds with different computed indices or recursive arguments, shift an all-zero array, overlap allocations and edit an unused function. All of these changes preserve the sample exit and must fail the corresponding proof.
 
-Replay covers a concrete run of each closed command. The general theorem is conditional on successful replay and a matching machine outcome. It assumes the ordinary `proc_exit` layout and projected function order. Missing or extra placements, unsupported operations and exhausted fuel before termination cannot establish the certificate.
+Replay covers a concrete run of each closed command. The general theorem is conditional on successful replay and a matching machine outcome. It assumes the ordinary `proc_exit` layout and the projected root first. Missing or extra placements, unsupported operations and exhausted fuel before termination cannot establish the certificate.
+
+### Checking named type layouts
+
+```sh
+./wasm.sh verify-mir tests/wasm/replay_nested.rt build/nested.wasm --stack-size 512 --expect 42 --fuel 81
+./wasm.sh recheck-mir tests/wasm/replay_nested.rt build/nested.wasm --stack-size 512 --expect 42 --fuel 81
+./wasm.sh verify-mir tests/wasm/replay_mapped_record.rt build/record.wasm --stack-size 512 \
+  --expect 42 --fuel 1312 --growth-bytes 65536 --growth-budget wasm
+```
+
+The [projection](../../../cli/wasm/src/projection.rt) follows named terms in functions, statics and the type definitions themselves. Each type row uses the ID of the named declaration in the compiler unit. [Loaded.antt](reference/src/Loaded.antt) requires the independent decoder to agree with the compiler's `type_definition_of` on the same bytes. This includes generic parameters, variants, field types, field orders, discriminants, tag, alignment, validity range and niche flag. The report counts type declarations in `projected_types` and statics in `projected_statics`.
+
+[Statics.antt](src/Statics.antt) installs these definitions in the program before loading statics or scheduling any thread. MIR instantiates the type terms and calculates field offsets. The actual Wasm accesses must agree with the resulting addresses. Aggregate construction and extraction use MIR's value semantics. The direct call boundary still requires the supported scalar arguments and results.
+
+| Program | Check | Steps |
+|---|---|---:|
+| [Stack record](../../../../tests/wasm/replay_record.rt) | The second field, a `u32`, starts at offset 0. The first field, a `u8`, starts at offset 4 | 65 |
+| [Static record](../../../../tests/wasm/replay_static_record.rt) | The same field order determines the initialized bytes before the first instruction | 39 |
+| [Nested fields](../../../../tests/wasm/replay_nested.rt) | A `Pair<u32>` inside a `Row` is constructed, stored in parts and read through a reference | 81 |
+| [Layout queries](../../../../tests/wasm/replay_layout.rt) | Computing a size of 12 and alignment of 4 requires an inner definition only reachable through the outer type | 28 |
+| [Mapped record](../../../../tests/wasm/replay_mapped_record.rt) | Nested field accesses between a page mapping and its release also satisfy the Wasm growth budget | 1,312 |
+
+Reversing the field order in the packed declaration alone breaks the stack replay. For static data it already breaks the initial byte comparison. Removing the inner definition prevents the layout query from completing even though the Wasm file contains the same constants.
 
 ### Loading statics and active data segments
 
@@ -421,7 +444,7 @@ python3 -B tests/wasm/replay.py tests/wasm/replay_static_loop.rt --cycle 9 2
 
 [The example](../../../../tests/wasm/replay_static.rt) reads a four-byte word, two elements of the same array and a zero-initialized byte. With a 64,512-byte stack the first static starts at address 65,536, so the file must provide a second page. The execution report records three projected statics.
 
-- [Loaded.antt](reference/src/Loaded.antt) parses each packed declaration with the compiler's own format and checks the item ID against the projection. The [independent decoder](src/Packed.antt) must produce the same list of statics. It accepts scalar initializers and arrays of explicit or repeated scalars.
+- [Loaded.antt](reference/src/Loaded.antt) parses each packed declaration with the compiler's own format and checks the embedded static ID against the projection. The [independent decoder](src/Packed.antt) must produce the same declarations. It accepts scalar initializers, aggregates of scalars and arrays of repeated scalars.
 - [Statics.antt](src/Statics.antt) proposes aligned addresses above the stack using the MIR type layouts. MIR's `initial_memory` checks the placement and builds the initial blocks, including access permissions. [Data.antt](src/Data.antt) applies the actual active segments to zero-filled memory in file order. The proof checks segment bounds, stack separation, block disjointness and every initialized byte before execution. Zero-filled objects may have no segment.
 - [ReplayMir.antt](src/ReplayMir.antt) allows a finite sequence of real MIR turns at a synchronization point. A Wasm load can encode the static address as an offset. Up to 32 consecutive type-table reservations and static lookups can therefore follow a turn without spending another Wasm instruction. Commands without statics use the same policy because array types may also need table reservations. Loads, stores, calls and frame reservations retain their own checks. The final theorem relates the entire file to the compiler's MIR semantics with the loaded statics attached.
 
@@ -652,7 +675,8 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] Relate the dynamic array place in the projected fixture to Wasm effective addresses and prove when its in-block offset preserves the access.
 - [x] [Resolve generic direct calls](#resolving-generic-calls-and-raw-pointers) across multiple specializations and interleaved runtime calls.
 - [x] Replay raw pointer arithmetic, exposed addresses and unaligned loads and stores.
-- [ ] Extend the checked type environment to named aggregates and trait method dispatch.
+- [x] [Check named type layouts](#checking-named-type-layouts) for stack, static and mapped aggregates, including nested generic fields.
+- [ ] Resolve trait methods against checked impl declarations.
 - [x] Exercise two independently computed `usize` operands in the projected fixture and carry their strict addition into the dynamic `Element` address.
 - [x] Execute the computed-array body in the Wasm machine model, including the minimal i64 address instruction subset.
 - [x] Extract the computed-array fixture's complete MIR request sequence through its stack release and return.

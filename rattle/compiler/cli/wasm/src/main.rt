@@ -4,7 +4,7 @@
 //! `wasm MIR...` takes the options of `link`, and writes a module that runs the crate's `main`.
 //! Each `--export PATH` among them makes a function of the crate one that the host can call by its name.
 //! With an export, the crate needs no `main`.
-//! `wasm --project-mir PATH` prints packed functions and directly referenced statics.
+//! `wasm --project-mir PATH` prints packed functions, statics and their named types.
 //! `wasm-witness` also prints the MIR projection for the external checker. Neither step proves it.
 
 #![targets("x86_64-linux")]
@@ -148,6 +148,9 @@ fn write_module(
     if let Some(projection) = projected {
         for (id, bytes) in projection.functions {
             println!("[{id}, {bytes:?}]");
+        }
+        for (id, bytes) in projection.types {
+            println!("[\"type\", {id}, {bytes:?}]");
         }
         for (id, bytes) in projection.statics {
             println!("[\"static\", {id}, {bytes:?}]");

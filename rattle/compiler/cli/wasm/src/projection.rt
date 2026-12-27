@@ -5,31 +5,55 @@
 
 use base::ItemId;
 use codegen::Unit;
-use mir::{AllStatements, Declaration, FunctionRef, GenericArg, Rvalue, Statement};
+use mir::{AllStatements, Declaration, FunctionRef, GenericArg, List, Rvalue, Statement, Term};
 
 pub struct Projection {
     pub functions: Vec<(u64, Vec<u8>)>,
+    pub types: Vec<(u64, Vec<u8>)>,
     pub statics: Vec<(u64, Vec<u8>)>,
+}
+
+// Only named terms require type declarations. Follow references made
+// by other definitions too, keeping each packed declaration once.
+fn collect_types(terms: List<'_, Term<'_>>, ids: &mut Vec<ItemId>) -> Result<(), String> {
+    for term in terms {
+        if let Term::Named(id, _) = term && !ids.contains(&id) {
+            if ids.len() >= 32 {
+                return Err(String::from("error: too many named types in MIR projection"));
+            }
+            ids.push(id);
+        }
+    }
+    Ok(())
 }
 
 // Codegen indexes static declarations by the id stored inside them.
 // Keep their packed initializers independent from the emitted data bytes.
-fn declaration(units: &[Unit], id: ItemId) -> Result<Vec<u8>, String> {
+fn declaration(
+    units: &[Unit],
+    id: ItemId,
+    is_static: bool,
+    types: &mut Vec<ItemId>,
+) -> Result<Vec<u8>, String> {
     let mut found = None;
     for unit in units {
         for it in unit.declarations() {
-            if let Declaration::Static(item) = it.item().get() && item.id == id {
-                if found.is_some() {
-                    return Err(String::from("error: duplicate static in MIR projection"));
-                }
-                found = Some(it.item());
+            let terms = match it.item().get() {
+                Declaration::Static(item) if is_static && item.id == id => item.terms,
+                Declaration::Type(item) if !is_static && it.id() == id => item.generics.terms,
+                _ => continue,
+            };
+            if found.is_some() {
+                return Err(String::from("error: duplicate declaration in MIR projection"));
             }
+            collect_types(terms, types)?;
+            found = Some(it.item());
         }
     }
-    let packed = found.ok_or_else(|| String::from("error: missing static in MIR projection"))?;
+    let packed = found.ok_or_else(|| String::from("error: missing declaration in MIR projection"))?;
     let bytes = encoding::to_payload(packed);
     if bytes.len() > 4096 {
-        return Err(String::from("error: static too large for MIR projection"));
+        return Err(String::from("error: declaration too large for MIR projection"));
     }
     Ok(bytes)
 }
@@ -38,6 +62,7 @@ fn declaration(units: &[Unit], id: ItemId) -> Result<Vec<u8>, String> {
 /// for this diagnostic even for recursive or unexpectedly large programs.
 pub fn project(units: &[Unit], root: ItemId) -> Result<Projection, String> {
     let mut ids = vec![root];
+    let mut type_ids = Vec::new();
     let mut static_ids = Vec::new();
     let mut result = Vec::new();
     while result.len() < ids.len() {
@@ -58,6 +83,7 @@ pub fn project(units: &[Unit], root: ItemId) -> Result<Projection, String> {
         if bytes.len() > 4096 {
             return Err(String::from("error: MIR function too large for projection"));
         }
+        collect_types(packed.get().generics.terms, &mut type_ids)?;
         for statement in AllStatements::new(packed.get().body) {
             if let Statement::Call(_, target, _) = statement {
                 let FunctionRef::Function(next, args) = target else {
@@ -87,7 +113,12 @@ pub fn project(units: &[Unit], root: ItemId) -> Result<Projection, String> {
     }
     let mut statics = Vec::new();
     for id in static_ids {
-        statics.push((id.to_bits(), declaration(units, id)?));
+        statics.push((id.to_bits(), declaration(units, id, true, &mut type_ids)?));
     }
-    Ok(Projection { functions: result, statics })
+    let mut types = Vec::new();
+    while types.len() < type_ids.len() {
+        let id = type_ids[types.len()];
+        types.push((id.to_bits(), declaration(units, id, false, &mut type_ids)?));
+    }
+    Ok(Projection { functions: result, types, statics })
 }

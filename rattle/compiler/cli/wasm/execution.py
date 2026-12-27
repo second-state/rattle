@@ -130,18 +130,28 @@ def disassemble(module):
     return entry, functions, symbols, names, bodies, wat
 
 
+# encoding::to_payload starts with a little-endian length and the
+# Declaration tag. AnTT independently reads and checks each payload.
+DECLARATION_TAGS = {"type": 0, "static": 3}
+
+
 def projected_tables(output):
     """Only numeric data from the compiler can enter a proof."""
-    functions, statics = {}, {}
+    functions, declarations = {}, {}
+    counts = dict.fromkeys(DECLARATION_TAGS, 0)
     for line in output.splitlines():
         row = json.loads(line)
         if not isinstance(row, list):
             raise ValueError("invalid MIR projection row")
-        if len(row) == 3 and row[0] == "static":
-            table = statics
-            _, key, payload = row
-        elif len(row) == 2 and not statics:
+        if len(row) == 3 and isinstance(row[0], str) and row[0] in DECLARATION_TAGS:
+            table = declarations
+            kind, key, payload = row
+            counts[kind] += 1
+            if counts[kind] > 32:
+                raise ValueError(f"too many projected {kind}s")
+        elif len(row) == 2 and not declarations:
             table = functions
+            kind = None
             key, payload = row
         else:
             raise ValueError("invalid MIR projection row")
@@ -150,17 +160,17 @@ def projected_tables(output):
         if (not isinstance(payload, list) or not 4 <= len(payload) <= 4096
                 or any(type(b) is not int or not 0 <= b < 256 for b in payload)):
             raise ValueError("invalid packed MIR")
+        if kind and (len(payload) < 5 or payload[4] != DECLARATION_TAGS[kind]):
+            raise ValueError("unexpected packed declaration tag")
         table[key] = bytes(payload)
     if not 1 <= len(functions) <= 32:
         raise ValueError("expected 1 to 32 projected MIR functions")
-    if len(statics) > 32:
-        raise ValueError("too many projected statics")
-    return functions, statics
+    return functions, declarations
 
 
 def projection(output):
-    functions, statics = projected_tables(output)
-    if statics:
+    functions, declarations = projected_tables(output)
+    if declarations:
         raise ValueError("expected a function-only projection")
     return functions
 
@@ -312,7 +322,7 @@ def wat_bytes(text):
     return bytes(result)
 
 
-def static_input(module, table, statics, stack, *, binary=None, watch_maps=False):
+def static_input(module, table, declarations, stack, *, binary=None, watch_maps=False):
     entry, main, bodies, wat, header = image_input(module, table, binary=binary, watch_maps=watch_maps)
     memory = re.findall(r"^  \(memory \(;0;\) (\d+)\)", wat, re.MULTILINE)
     if len(memory) != 1:
@@ -322,11 +332,11 @@ def static_input(module, table, statics, stack, *, binary=None, watch_maps=False
     for address, encoded in re.findall(r'^  \(data \(;\d+;\) \(i32.const (-?\d+)\) "(.*)"\)', wat, re.MULTILINE):
         payload = wat_bytes(encoded)
         segments.append(f"({int(address) % (1 << 32)}, {reference.literal(payload)})")
-    rows = [f"({key}, {reference.literal(data)})" for key, data in statics.items()]
+    rows = [f"({key}, {reference.literal(data)})" for key, data in declarations.items()]
     args = f"entries {main} {stack} items"
     loaded = f"bytes entries rows {main} {stack} items program {entry} {pages} segments labels"
     common = """use Rattle.mir.specs.Constants
-from RattleLanguage.Syntax use Static
+from RattleWasm.Packed use Item
 from RattleMemory.Result use done
 use RattleWasm.Data
 from RattleWasm.File use with_data
@@ -346,7 +356,7 @@ segments = {reference.literal(segments)}
 encoded : with_data program {entry} {stack} {pages} segments labels ≡ some bytes
 encoded = refl
 
-abbrev items : List Static
+abbrev items : List Item
 items = elim (Statics.decoded rows) [ some xs ↦ xs | none ↦ [] ]
 
 packed : Statics.decoded rows ≡ some items
@@ -356,6 +366,8 @@ declared : Loaded.declarations rows ≡ some items
 {reference.UNFOLDING}
     Shape.bool Shape.u128 Shape.single Shapes.declaration Shapes.static Shapes.constant
     Grammar.declaration Grammar.static Grammar.constant Parser.u128 Constants.constants_of
+    Shape.i64 Shape.option Shapes.type_definition Shapes.repr
+    Parser.i64 Parser.option Parser.pair Grammar.type_definition Grammar.repr
 declared = refl
 
 initialized : Statics.initial {args} ≡ done (Statics.blocks {args})
@@ -469,12 +481,12 @@ sample = Loaded.verify {loaded} encoded aligned packed declared initialized apar
 """
 
 
-def static_claim(module, table, statics, stack, expected, *, cycle=None, budget=512, binary=None):
+def static_claim(module, table, declarations, stack, expected, *, cycle=None, budget=512, binary=None):
     if cycle and (cycle[0] < 0 or cycle[1] < 1 or sum(cycle) > budget):
         raise ValueError("invalid static cycle bounds")
     if cycle:
         budget = cycle[0]
-    entry, main, _, header, pages, loaded = static_input(module, table, statics, stack, binary=binary)
+    entry, main, _, header, pages, loaded = static_input(module, table, declarations, stack, binary=binary)
     args = f"entries {main} {stack} items"
     common = header + duration_input(budget)
     proof = f"""(Statics.src {args}) (Statics.policy {args}) entries program (Statics.first {args}) launch"""
@@ -812,7 +824,7 @@ def certify(candidate, module, stack, options):
                                      allow_abbrev=False, add_help=False)
     args = parse_outcome(parser, options)
     work = candidate.parent
-    table, statics = projected_tables((work / "witness").read_text())
+    table, declarations = projected_tables((work / "witness").read_text())
     details = {
         "mir_execution_checked": True,
         "projected_functions": len(table),
@@ -821,14 +833,17 @@ def certify(candidate, module, stack, options):
     modules = set()
     required = set()
     expected = "overflow" if args.overflow else args.expect
-    if statics:
+    if declarations:
         modules.update(STATIC_MODULES)
         required.update(STATIC_CHECKS)
-        details["projected_statics"] = len(statics)
+        for kind, tag in DECLARATION_TAGS.items():
+            count = sum(payload[4] == tag for payload in declarations.values())
+            if count:
+                details[f"projected_{kind}s"] = count
     if args.growth_bytes is not None:
         claim = refusal_claim(candidate, table, stack, expected, args.refused_map,
                               growth=args.growth_bytes, growth_budget=args.growth_budget,
-                              statics=statics, budget=args.fuel, binary=module)
+                              statics=declarations, budget=args.fuel, binary=module)
         modules.update(STATIC_MODULES)
         required.update(STATIC_CHECKS)
         modules.update({"RattleWasm.Refusal", "RattleWasm.Timeline", "RattleWasm.ReplayRange",
@@ -838,13 +853,13 @@ def certify(candidate, module, stack, options):
         details["memory_grow_bytes"] = args.growth_bytes
         details["growth_budget"] = args.growth_budget
     elif args.summarize:
-        claim, helpers = summary_claim(candidate, table, stack, expected, statics=statics,
+        claim, helpers = summary_claim(candidate, table, stack, expected, statics=declarations,
                                        budget=args.fuel, binary=module)
         modules.update(SUMMARY_MODULES)
         required.add("summarized")
         details["recursive_helpers"] = helpers
-    elif statics:
-        claim = static_claim(candidate, table, statics, stack, expected, cycle=args.cycle,
+    elif declarations:
+        claim = static_claim(candidate, table, declarations, stack, expected, cycle=args.cycle,
                              budget=args.fuel, binary=module)
     elif args.cycle:
         claim = cycle_claim(candidate, table, stack, *args.cycle, binary=module)

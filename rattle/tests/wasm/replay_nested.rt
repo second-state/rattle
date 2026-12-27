@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#[derive(Drop)]
+struct Pair<T> {
+    prefix: u8,
+    payload: T,
+}
+
+#[derive(Drop)]
+struct Row {
+    pair: Pair<u32>,
+    flag: u8,
+}
+
+fn main() -> u8 {
+    let mut value = Row { pair: Pair { prefix: 4, payload: 37 }, flag: 1 };
+    let p = &mut value;
+    if p.pair.payload == 37 { p.pair.prefix + p.flag + 37 } else { 0 }
+}

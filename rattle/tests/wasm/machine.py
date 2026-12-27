@@ -2,6 +2,7 @@
 """Compare the machine model with ordinary codegen and three WasmEdge execution modes."""
 
 from dataclasses import dataclass
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -336,7 +337,7 @@ def compile_tables(source, module, stack):
 def compile_projected(source, module, stack):
     table, statics = compile_tables(source, module, stack)
     if statics:
-        raise ValueError(f"unexpected static declaration in {source}")
+        raise ValueError(f"unexpected declaration in {source}")
     return table
 
 
@@ -382,7 +383,8 @@ def verify_statics(theory, module, table, statics, stack, expected, *, cycle=Non
     check_claim(theory, module, stack, claim, modules, required, source)
     check_modes(module, 134 if overflow else expected, trap=overflow)
     status = "stack overflow" if overflow else f"exit {expected}"
-    print(f"AnTT and WasmEdge agree for {len(statics)} static item(s), stack {stack}, {status}.")
+    print(f"AnTT and WasmEdge agree for {source.stem if source else module.stem}, "
+          f"{len(statics)} declaration(s), stack {stack}, {status}.")
 
 
 def verify_replay(theory, module, table, stack, expected, *, budget=512, exact=None,
@@ -1180,6 +1182,51 @@ def check_raw_places(theory):
         reject_replay(theory, replay_claim(module, stricter, 512, 42), "an aligned MIR load at offset one")
 
 
+def check_records(theory):
+    with tempfile.TemporaryDirectory() as work:
+        module = Path(work) / "record.wasm"
+        for name, count, steps in [("record", 1, 65), ("static_record", 2, 39),
+                                   ("nested", 2, 81), ("layout", 2, 28), ("mapped_record", 2, 1312)]:
+            source = ROOT / f"tests/wasm/replay_{name}.rt"
+            table, rows = compile_tables(source, module, 512)
+            if len(rows) != count:
+                raise SystemExit(f"missing or repeated declarations for {name}")
+            if name == "mapped_record":
+                verify_refusals(theory, module, table, 512, 42, [], growth=65536, growth_budget="wasm",
+                                budget=steps, source=source, statics=rows)
+                continue
+            verify_statics(theory, module, table, rows, 512, 42, budget=steps, source=source)
+            if name == "layout":
+                # Only Row is named by main. The field type Payload<u32>
+                # is reachable through Row's own generic terms.
+                key, payload = next(iter(rows.items()))
+                try:
+                    projected_tables(json.dumps(["static", key, list(payload)]))
+                except ValueError as error:
+                    if "unexpected packed declaration tag" not in str(error):
+                        raise
+                else:
+                    raise SystemExit("accepted a type labeled as a static")
+                rows.popitem()
+                reject_replay(theory, static_claim(module, table, rows, 512, 42),
+                              "a missing nested definition in size_of and align_of")
+            elif name in ("record", "static_record"):
+                # The compiler stored the u32 before the u8. Alter the
+                # declaration alone, preserving the field types and code.
+                key = next(iter(rows))
+                order = bytes.fromhex("03 02 00 00 00 01 00")
+                if rows[key].count(order) != 1:
+                    raise SystemExit("missing reordered fields in Record")
+                rows[key] = rows[key].replace(order, order[:-2] + bytes([0, 1]))
+                claim = static_claim(module, table, rows, 512, 42)
+                if name == "record":
+                    reject_replay(theory, claim, "a different stack field order")
+                else:
+                    (theory / "Lib.antt").write_text(claim.split("abbrev launch : State")[0])
+                    reference.expect_failure(theory, "agrees")
+                    print("AnTT rejected a different field order in the static initializer.")
+
+
 def check_replays(theory):
     check_instances(theory)
     check_raw_places(theory)
@@ -1191,6 +1238,7 @@ def check_replays(theory):
     check_remapping(theory)
     check_statics(theory)
     check_recursion(theory)
+    check_records(theory)
     with tempfile.TemporaryDirectory() as work:
         folder = Path(work)
         module, table = build(folder, DYNAMIC_POINTER_SOURCE, 64, name="dynamic", functions=1)

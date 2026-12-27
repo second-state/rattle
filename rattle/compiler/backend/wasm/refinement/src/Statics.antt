@@ -7,7 +7,7 @@ from RattleBehavior.Behavior use Source, StartsIn
 from RattleDenotation.Context use type_layout
 from RattleDenotation.Program use Program
 from RattleLanguage.Options use bind, traverse
-from RattleLanguage.Syntax use Static
+from RattleLanguage.Syntax use Static, TypeDefinition
 from RattleLanguage.Target use x86_64
 from RattleLanguage.Types use instantiate
 from RattleMachine.Machine use State, running
@@ -23,7 +23,7 @@ from RattleWasm.Machine use Image, State as Wasm, launch, run
 from RattleWasm.Memory use empty
 from RattleWasm.Mir use entry_call
 from RattleWasm.Module use Segments
-from RattleWasm.Packed use Table, decode_static
+from RattleWasm.Packed use Item, Table, decode_item, global, named
 from RattleWasm.Placement use infer
 from RattleWasm.Replay use prove_from, replay_with
 from RattleWasm.ReplayMir use Policy, serial
@@ -36,11 +36,26 @@ from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from std.Path use refl, ◌≡◌
 
-abbrev pub attach : List Static → Source → Source
-attach items src = record src { program = record src.program { statics = items } }
+abbrev globals : List Item → List Static
+globals [] = []
+globals (global item ∷ rest) = item ∷ globals rest
+globals (_ ∷ rest) = globals rest
 
-abbrev pub decoded : Table → Option (List Static)
-decoded rows = traverse (λ row. decode_static row.1) rows
+abbrev definitions : List Item → ℕ → Option TypeDefinition
+definitions [] _ = none
+definitions (named index t ∷ rest) id = cond (eqb id index) (some t) (definitions rest id)
+definitions (_ ∷ rest) id = definitions rest id
+
+abbrev pub attach : List Item → Source → Source
+attach items src = record src {
+  program = record src.program {
+    declarations = record src.program.declarations { types = definitions items };
+    statics = globals items;
+  };
+}
+
+abbrev pub decoded : Table → Option (List Item)
+decoded = traverse decode_item
 
 -- The layout only proposes addresses. The actual loader checks types,
 -- initializers, alignment, address space and non-overlap independently.
@@ -62,7 +77,7 @@ abbrev pub entry : Image → ℕ → ℕ → ℕ → Segments → Wasm
 entry code root stack pages segments =
     launch code (store (1024 + stack) 1024 [] (load (empty pages) segments)) root
 
-mod _ (entries : Table) (main stack : ℕ) (items : List Static) where
+mod _ (entries : Table) (main stack : ℕ) (items : List Item) where
   abbrev pub src : Source
   src = attach items (source entries main stack)
 
@@ -71,7 +86,7 @@ mod _ (entries : Table) (main stack : ℕ) (items : List Static) where
 
   abbrev places : Placement x86_64
   places = record {
-    of_static = addresses src.program (1024 + stack) items;
+    of_static = addresses src.program (1024 + stack) (globals items);
     of_nans = λ _. 0;
     of_function = λ _ _. (0, omega);
     of_table = λ _ _. (0, omega);

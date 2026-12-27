@@ -1,15 +1,14 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- Check static declarations with the same compiler formats as functions.
+-- Check type and static declarations with the compiler's packed formats.
 -- Two rejected parsers cannot establish successful initialization.
 from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
 from Rattle.encoding.specs.File use read_all
 from Rattle.mir.specs.Formats.PackedPackedDeclaration use format
-from Rattle.mir.specs.Items use static_of
+from Rattle.mir.specs.Items use static_of, type_definition_of
 from Rattle.mir.types use item-Declaration as Declaration
 from RattleBehavior.Behavior use Source
 from RattleLanguage.Options use only_if, traverse
-from RattleLanguage.Syntax use Static
 from RattleMemory.Result use done
 from RattleWasm.Data use load, separate, valid
 from RattleWasm.File use with_data
@@ -17,7 +16,7 @@ use RattleWasm.Machine
 from RattleWasm.Memory use empty
 from RattleWasm.Module use Bytes, Image, Segments
 from RattleWasm.Observation use Refines
-from RattleWasm.Packed use Table
+from RattleWasm.Packed use Item, Table, global, named
 from RattleWasm.PageBudget use Basis
 use RattleWasm.Refusal
 from RattleWasm.Replay use sync
@@ -30,16 +29,17 @@ from std.List use List, []
 from std.Option use Option, none, some
 from std.Path use subst, ◌≡◌
 
-abbrev read : ℕ × Bytes → Option Static
+abbrev read : ℕ × Bytes → Option Item
 read row = elim (read_all format row.1) [
-  | some (Declaration.Static item) ↦ only_if (eqb item.id row.0) (static_of item)
+  | some (Declaration.«Type» t) ↦ some (named row.0 (type_definition_of t))
+  | some (Declaration.Static item) ↦ only_if (eqb item.id row.0) (global (static_of item))
   | _ ↦ none
 ]
 
-abbrev pub declarations : Table → Option (List Static)
+abbrev pub declarations : Table → Option (List Item)
 declarations = traverse read
 
-mod _ (bytes : Bytes) (entries rows : Table) (main stack : ℕ) (items : List Static) (code : Image)
+mod _ (bytes : Bytes) (entries rows : Table) (main stack : ℕ) (items : List Item) (code : Image)
     (root pages : ℕ) (segments : Segments) (labels : List Bytes) where
   pub record Checked (claim : Source → Type 0) : Type 0 where
     pub emitted : with_data code root stack pages segments labels ≡ some bytes

@@ -141,6 +141,12 @@ def exercise_replay(folder):
         ("tests/wasm/replay_generic.rt", ["--stack-size", "512"], "exited",
          ["--expect", "42", "--fuel", "109"],
          {"exit_status": 42, "stack": 512, "fuel": 109, "projected_functions": 3}),
+        ("tests/wasm/replay_static_record.rt", ["--stack-size", "512"], "exited",
+         ["--expect", "42", "--fuel", "39"],
+         {"exit_status": 42, "stack": 512, "fuel": 39, "projected_statics": 1, "projected_types": 1}),
+        ("tests/wasm/replay_nested.rt", ["--stack-size", "512"], "exited",
+         ["--expect", "42", "--fuel", "81"],
+         {"exit_status": 42, "stack": 512, "fuel": 81, "projected_types": 2}),
         ("tests/wasm/replay_copy.rt", [], "exited", ["--expect", "42"],
          {"exit_status": 42, "stack": 8388608, "fuel": 512}),
     ]:
@@ -152,7 +158,8 @@ def exercise_replay(folder):
             raise SystemExit(f"execution proof changed ordinary codegen for {source}")
         original = evidence.read_bytes()
         report = json.loads(original)
-        theorem = "Loaded.Verified" if "projected_statics" in fields else "Verified"
+        has_items = "projected_statics" in fields or "projected_types" in fields
+        theorem = "Loaded.Verified" if has_items else "Verified"
         if "refused_map_bytes" in fields:
             theorem = "Loaded.Refusals"
             basis = "PageBudget.host_pages" if fields["growth_budget"] == "wasm" else "PageBudget.exact"
