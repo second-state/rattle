@@ -110,6 +110,8 @@ For [larger values](refinement/README.md#passing-large-values-through-memory), r
 
 For [bulk memory operations](refinement/README.md#copying-and-filling-mir-byte-ranges), one Wasm `memory.copy` can match both a MIR load and a MIR store. Replay checks both addresses and the byte count, including overlapping copies.
 
+For [single-threaded atomics](refinement/README.md#replaying-atomic-operations-on-one-thread), replay checks the Wasm accesses against the MIR atomic request. Updates such as `fetch_add` must read and write the same location with the same width.
+
 [Named aggregates](refinement/README.md#checking-named-type-layouts) carry their packed type definitions into the MIR layout engine. Replay checks field accesses on the stack, in static data and in mapped memory, including nested generic fields and explicit field reordering.
 
 For [aggregate copies](refinement/README.md#copying-an-aggregate-across-live-blocks), replay matches one MIR access to a sequence of Wasm loads or stores. It checks every part's width and effective address, including writes that leave the bytes unchanged.

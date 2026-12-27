@@ -116,7 +116,7 @@ def main():
                                       "RattleWasm.FrameChain", "RattleWasm.FrameMemory", "RattleWasm.PointerOffset",
                                       "RattleWasm.StackCall", "RattleWasm.WideWord", "RattleWasm.Wide",
                                       "RattleWasm.DynamicMir", "RattleWasm.Data", "RattleWasm.Statics",
-                                      "RattleWasm.Growth", "RattleWasm.GrowthCheck", "RattleWasm.ReplayMir",
+                                      "RattleWasm.Growth", "RattleWasm.GrowthCheck", "RattleWasm.ReplayMir", "RattleWasm.Atomics",
                                       "RattleWasm.Instances", "RattleWasm.Abi", "RattleWasm.ReplayEvent",
                                       "RattleWasm.Replay", "RattleWasm.Trap",
                                       "RattleWasm.Placement", "RattleWasm.Serial", "RattleWasm.Divergence",

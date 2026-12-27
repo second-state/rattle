@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use core::sync::atomic::{AtomicU8, Ordering};
+
+static VALUE: AtomicU8 = AtomicU8::new(1);
+
+fn main() -> u8 {
+    VALUE.store(42, Ordering::Release);
+    VALUE.load(Ordering::Acquire)
+}

@@ -650,6 +650,26 @@ For a copy between two live ranges, [ReplayEvent.antt](src/ReplayEvent.antt) mat
 | [Mapping](../../../../tests/wasm/replay_bulk_map.rt) | Fill, copy and release with `--growth-bytes 65536 --growth-budget wasm` | 1,361 |
 | [Equal bytes](../../../../tests/wasm/replay_bulk_equal.rt) | Changing either address or the count fails replay even when every byte stays 42 | 129 |
 
+### Replaying atomic operations on one thread
+
+```sh
+./wasm.sh verify-mir tests/wasm/replay_atomic_add.rt build/add.wasm --stack-size 512 --expect 42 --fuel 105
+```
+
+In the absence of other threads, the [compiler](../src/intrinsics.rt) uses ordinary Wasm loads and stores for atomics. [ReplayEvent.antt](src/ReplayEvent.antt) checks their effective addresses and widths. For a read-modify-write operation the load starts a pending update. Only silent instructions may precede the matching store at the same call depth. The store consumes a **single** MIR atomic request. A failed compare-exchange still writes the old value in Wasm.
+
+[ReplayMir.antt](src/ReplayMir.antt) chooses the most recent message. The MIR [progress lemma](../../../../logic/semantics/machine/src/Proofs/Progress.antt) proves that this choice passes over no write. The [world transition](../../../../logic/semantics/machine/src/World.antt) checks alignment, permissions, the message history and the requested ordering. [Atomics.antt](src/Atomics.antt) proves that the transition preserves disjoint live blocks for both acquire-release and sequentially consistent operations. A fence can take a MIR turn with the preceding batch even when it emits no Wasm instruction.
+
+| Program | What the check covers | Wasm steps |
+|---|---|---:|
+| [Byte](../../../../tests/wasm/replay_atomic_bytes.rt) | Release store and acquire load in a static | 90 |
+| [Stack](../../../../tests/wasm/replay_atomic_seq.rt) | Sequentially consistent operations on a local u32 | 147 |
+| [Swap](../../../../tests/wasm/replay_atomic_swap.rt) | The old and new u64 values | 105 |
+| [Add](../../../../tests/wasm/replay_atomic_add.rt) | A fetch returning 20 and a later read of 22 | 105 |
+| [Compare-exchange](../../../../tests/wasm/replay_atomic_cas.rt) | A failed attempt followed by a successful update | 239 |
+
+Replacing either access in `fetch_add` with a 16-bit operation preserves the returned value and all bytes in memory. Both files still exit 42 and fail replay. This argument assumes a single scheduled thread and does not justify interleavings with other threads.
+
 ### Refusing a frame reservation
 
 [Trap.antt](src/Trap.antt) uses the same replay prefix as successful commands. At the end of the prefix the awake MIR thread must be about to reserve a frame. The Wasm caller depth and all live memory must still agree. The current Wasm instructions must compare the remaining stack with the requested size and enter the `unreachable` arm. The proof checks a representable stack pointer at or above the 1024-byte base and a strict shortage of room.
@@ -828,6 +848,7 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] Check [small aggregate parameters and results](#passing-aggregates-across-calls), including zero-sized values, mixed widths and returned pointers.
 - [x] [Relate indirect argument and result slots](#passing-large-values-through-memory) for aggregates larger than 32 bytes to MIR values.
 - [x] [Replay bulk copies and fills](#copying-and-filling-mir-byte-ranges) while preserving individual MIR accesses.
+- [x] [Replay atomic operations on one thread](#replaying-atomic-operations-on-one-thread) with the MIR message history.
 - [x] [Prove return and overflow bounds](#proving-bounds-for-recursive-calls) for pure calls that descend one rank at each recursive branch.
 - [x] [Compose proved calls with replay](#composing-replay-with-call-proofs) across live memory and multiple call sites in a returning command.
 - [x] [Compose a stack refusal with returning calls](#composing-replay-with-call-proofs) and derive the overflow behavior of the complete command.

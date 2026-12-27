@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use core::sync::atomic::{AtomicU32, Ordering};
+
+static VALUE: AtomicU32 = AtomicU32::new(20);
+
+fn main() -> u8 {
+    let x = VALUE.fetch_add(2, Ordering::SeqCst);
+    (x + VALUE.load(Ordering::Acquire)) as u8
+}

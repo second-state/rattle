@@ -5,7 +5,8 @@
 -- come from the program, the denotation and the current world.
 from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
 from RattleDenotation.Operations use
-    Request, RequestAnswer, for_frame, for_tables, on_world, plain, remap_pages, reserve
+    Request, RequestAnswer, atomic, fence, for_frame, for_tables, on_world, plain, remap_pages,
+    reserve
 from RattleDenotation.Program use Program, enter
 from RattleLanguage.MemoryOp use
     MemoryAnswer, MemoryOp, allocate_stack, find_static, load, map_pages, store, unmap_pages
@@ -15,6 +16,7 @@ from RattleLanguage.Value use Pointer
 from RattleMachine.Fairness use passed_over
 from RattleMachine.History use History, record_access
 from RattleMachine.Machine use State, halted, halts, is_asleep, moves, performs, returned, running
+from RattleMachine.Proofs.Progress use nothing_newer
 from RattleMachine.Thread use
     Caller, Computation, Thread, at_node, calls, chooses, reserves, returns
 from RattleMachine.World use RequestChoice, World, perform, perform_plain, plain_access
@@ -23,6 +25,7 @@ from RattleMemory.Proofs.Memory use Disjoint, IfDone, if_done-bind, stays_disjoi
 from RattleMemory.Result use Result, assumed, done, ◌>>=◌
 from RattleTrees.Node use choose, fin, op, ret
 from RattleTrees.Tree use root
+use RattleWasm.Atomics
 from RattleWasm.Serial use
     Admits, BatchFor, TraceMode, TurnFor, append, one, recorded, silent_only, turn
 from std.Bool use Bool, cond, false, true
@@ -130,6 +133,10 @@ mod _ (p : Program) (base : ℕ) (w : World) where
   dispatch (at_node (op (inl (on_world (remap_pages ptr size wanted))) k) ks) =
       resume k ks
         (perform p.declarations.target 0 (remap_pages ptr size wanted) (destination base) w)
+  dispatch (at_node (op (inl (on_world (atomic order o ptr size))) k) ks) =
+      resume k ks (perform p.declarations.target 0 (atomic order o ptr size) 0 w)
+  dispatch (at_node (op (inl (on_world fence)) k) ks) =
+      resume k ks (perform p.declarations.target 0 fence tt w)
   dispatch (at_node (choose (fin zero) k) ks) =
       some (running [ at_node (root (k (0, silent))) ks ] w)
   dispatch (at_node (ret v) (k ∷ ks)) = some (running [ at_node (root (k v)) ks ] w)
@@ -150,6 +157,11 @@ mod _ (p : Program) (base : ℕ) (w : World) where
   sound mode (at_node (op (inl (on_world (remap_pages ptr size wanted))) k) ks) allowed awake =
       performed mode p w (remap_pages ptr size wanted) (destination base) refl
         (remap_preserves p w ptr size wanted (destination base)) k ks allowed awake
+  sound mode (at_node (op (inl (on_world (atomic order o ptr size))) k) ks) allowed awake =
+      performed mode p w (atomic order o ptr size) 0 (nothing_newer w ptr size)
+        (Atomics.preserves p.declarations.target ptr size order o w) k ks allowed awake
+  sound mode (at_node (op (inl (on_world fence)) k) ks) allowed awake =
+      performed mode p w fence tt refl (λ d. d) k ks allowed awake
   sound mode (at_node (choose (fin zero) k) ks) allowed awake =
       (turn allowed awake (moves (chooses (fin 0) k ks (0, silent))) refl, λ d. d)
   sound mode (at_node (ret v) (k ∷ ks)) allowed awake =
@@ -253,6 +265,8 @@ single_turn mode p = record {
 abbrev lookup : State → Bool
 lookup (running [ at_node (op (inl (reserve for_tables)) _) _ ] _) = true
 lookup (running [ at_node (op (inl (on_world (plain (find_static _)))) _) _ ] _) = true
+-- A fence emits no instruction, but publishes the actual MIR view.
+lookup (running [ at_node (op (inl (on_world fence)) _) _ ] _) = true
 lookup _ = false
 
 mod _ (mode : TraceMode) (p : Program) where

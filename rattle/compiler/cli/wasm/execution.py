@@ -781,7 +781,7 @@ sample = (Reference.verify (Reference.diverges certificate),
 
 REPLAY_MODULES = SIMULATION | reference.REFERENCE | {
     "RattleWasm.Packed", "RattleWasm.Command", "RattleWasm.File", "RattleWasm.Entry", "RattleWasm.Status",
-    "WasmCertificate", "RattleWasm.Placement", "RattleWasm.Replay", "RattleWasm.ReplayMir",
+    "WasmCertificate", "RattleWasm.Placement", "RattleWasm.Replay", "RattleWasm.ReplayMir", "RattleWasm.Atomics",
     "RattleWasm.Instances", "RattleWasm.Abi", "RattleWasm.ReplayEvent", "RattleWasm.Serial", "RattleWasm.Divergence",
 }
 

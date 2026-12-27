@@ -1,0 +1,105 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Preservation for the real MIR atomic transition. The serial policy
+-- chooses the most recent message. It still checks permissions, ordering,
+-- initialization, history and the result of the operation.
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Operations use AtomicOp, atomic
+from RattleLanguage.Bytes use Bytes, overwrite, range, read_number
+from RattleLanguage.MemoryOp use store
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use Ordering, acquire_release, seq_cst
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use Pointer, uninit
+from RattleMachine.History use
+    History, Message, insert_message, learn, message_at_age, messages_at, record_access,
+    set_messages
+from RattleMachine.World use
+    World, access_at, before_seq_cst, may_write, needs_a_number, perform, perform_atomic, reads,
+    skips_nothing_fenced, written
+from RattleMemory.Memory use Memory, load_bytes, store_bytes
+from RattleMemory.Proofs.Memory use Disjoint, IfDone, if_done-bind, stays_disjoint
+from RattleMemory.Result use assume, done, require, required, ◌>>=◌
+from native.List use length
+from std.Bool use cond, false, not, true, ◌||◌
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use refl, subst, ◌≡◌
+
+mod _ (t : Target) (p : Pointer) (size : ℕ) where
+  stored : (before after : Memory) (bytes : Bytes)
+      → store_bytes before p size size bytes ≡ done after
+      → Disjoint before
+      → Disjoint after
+  stored before after bytes ok =
+      stays_disjoint t (store p size size bytes) tt before after tt (rw ok refl)
+
+  abbrev keeps : {A : Type 0} → A × World → Type 0
+  keeps pair = Disjoint pair.1.memory
+
+  access : (o : AtomicOp) (w : World)
+      → Disjoint w.memory
+      → IfDone (perform_atomic t 0 o p size 0 w) keeps
+  access o w prior = if_done-bind keeps (load_bytes w.memory p size size) _ λ current _.
+      if_done-bind keeps (required (access_at p size false true)) _ λ read _.
+        let messages = messages_at read.location current w.history in
+        if_done-bind keeps (message_at_age (w.history.views 0) 0 messages) _ λ found _.
+          if_done-bind keeps
+            (require
+              (not (needs_a_number o) || is_some (read_number t.endianness size found.bytes)))
+            _
+            λ _ _.
+              let acquired = cond (reads o) (learn 0 found.view w.history) w.history in
+              if_done-bind keeps
+                (cond (may_write o) (store_bytes w.memory p size size current) (done w.memory)) _
+                λ _ _.
+                  cases (written t.endianness o size found.bytes)
+                    (λ absent.
+                      rw absent (if_done-bind keeps (record_access 0 read acquired) _ λ _ _. prior))
+                    λ bytes present. rw present (
+                      if_done-bind keeps (insert_message found 0 messages) _ λ _ _.
+                        let new : History → Message = λ history. record {
+                          access = length w.history.accesses;
+                          bytes = overwrite (range 0 size) bytes λ _. uninit;
+                          view = history.views 0;
+                          is_update = reads o;
+                        } in
+                        let finish =
+                          λ (history : History) (inserted : List Message) (memory : Memory).
+                            done (found.bytes,
+                              record w {
+                                memory = memory;
+                                history = set_messages read.location inserted history;
+                              }) in
+                        let save = λ (history : History) (inserted : List Message).
+                          store_bytes w.memory p size size bytes >>= finish history inserted in
+                        let commit = λ (history : History).
+                          insert_message (new history) 0 messages >>= save history in
+                        if_done-bind keeps
+                          (record_access 0 (record read { writes = true }) acquired) commit
+                          λ history _.
+                            if_done-bind keeps (insert_message (new history) 0 messages)
+                              (save history)
+                              λ inserted _.
+                                if_done-bind keeps (store_bytes w.memory p size size bytes)
+                                  (finish history inserted)
+                                  λ memory ok. stored w.memory memory bytes ok prior)
+    where
+      cases : {A : Type 0} (answer : Option Bytes)
+          → (answer ≡ none → A)
+          → ((b : Bytes) → answer ≡ some b → A)
+          → A
+      cases none absent _ = absent refl
+      cases (some b) _ present = present b refl
+
+  pub preserves : (order : Ordering) (o : AtomicOp) (w : World)
+      → Disjoint w.memory
+      → IfDone (perform t 0 (atomic order o p size) 0 w) keeps
+  preserves acquire_release o w prior =
+      if_done-bind keeps (perform_atomic t 0 o p size 0 w) _
+        λ pair ok. subst (λ r. IfDone r keeps) ok (access o w prior)
+  preserves seq_cst o w prior =
+      let before = before_seq_cst t 0 o w in
+      if_done-bind keeps (assume (skips_nothing_fenced w p size 0)) _ λ _ _.
+        if_done-bind keeps (perform_atomic t 0 o p size 0 before) _
+          λ pair ok. subst (λ r. IfDone r keeps) ok (access o before prior)

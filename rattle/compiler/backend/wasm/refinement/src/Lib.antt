@@ -54,6 +54,7 @@ pub mod Checks
 pub mod WideWord
 pub mod Wide
 pub mod DynamicMir
+pub mod Atomics
 pub mod ReplayMir
 pub mod Instances
 pub mod Abi

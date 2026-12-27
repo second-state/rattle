@@ -8,15 +8,16 @@ from RattleDenotation.Program use Program
 from RattleIntegers.Integer use negsuc, pos, ℤ
 from RattleLanguage.Syntax use
     Arms, BinaryOp, Body, BulkOp, Constant, Constants, Function, FunctionRef, GenericArg, Impl,
-    ImplConstant, IntTy, Mode, Operand, Place, Rvalue, Statement, Static, Term, Ty, TypeDefinition,
-    UnaryOp, add, addr, address_of, aggregate_constant, align_of, apply_term, arm, array_term,
-    assign, binary, bit_cast, block, bulk, call, cast, const_term, constant, construct, copy, deref,
-    element_of, eq, exit, expose_provenance, extract, field_of, function, further, impl_term, known,
-    load, loop, lt, map_pages, method, mul, named_term, ne, next_constant, no_constants, operand,
-    otherwise, part_term, remap_pages, repeat, repeat_constant, return, saturating, saturating_cast,
-    scalar_constant, size_of, skip, static_pointer, store, strict, sub, switch, truncating_cast,
-    type_term, u16, u32, u64, u8, unaligned, unary, unmap_pages, variant_at, variant_of, with_addr,
-    with_exposed_provenance, with_storage, wrapping, ◌⨾◌
+    ImplConstant, IntTy, Intrinsic, Mode, Operand, Ordering, Place, Rvalue, Statement, Static, Term,
+    Ty, TypeDefinition, UnaryOp, add, addr, address_of, aggregate_constant, align_of, apply_term,
+    arm, array_term, assign, binary, bit_cast, block, bulk, call, cast, const_term, constant,
+    construct, copy, deref, element_of, eq, exit, expose_provenance, extract, field_of, function,
+    further, impl_term, known, load, loop, lt, map_pages, method, mul, named_term, ne,
+    next_constant, no_constants, operand, otherwise, part_term, remap_pages, repeat,
+    repeat_constant, return, saturating, saturating_cast, scalar_constant, size_of, skip,
+    static_pointer, store, strict, sub, switch, truncating_cast, type_term, u16, u32, u64, u8,
+    unaligned, unary, unmap_pages, variant_at, variant_of, with_addr, with_exposed_provenance,
+    with_storage, wrapping, ◌⨾◌
 from RattleWasm.Module use Bytes
 from native.Bool use eqb, ltb
 from native.List use length
@@ -158,7 +159,13 @@ place = do
   let base = deref pointer t
   elim count [ zero ↦ pure base | suc n ↦ sized (projections base n) ]
 
-abbrev intrinsic_value : Read RattleLanguage.Syntax.Intrinsic
+abbrev ordering : Read Ordering
+ordering = tagged [ (0, pure Ordering.acquire_release), (1, pure Ordering.seq_cst) ]
+
+abbrev ordered : (Ordering → Ty → Intrinsic) → Read Intrinsic
+ordered op = do order ← ordering; t ← ty; pure (op order t)
+
+abbrev intrinsic_value : Read Intrinsic
 intrinsic_value = tagged [
   (4, ty >>= λ t. pure (repeat t)),
   (11, pure addr),
@@ -167,6 +174,12 @@ intrinsic_value = tagged [
   (14, pure with_exposed_provenance),
   (15, pure map_pages),
   (16, pure unmap_pages),
+  (17, ordered Intrinsic.atomic_load),
+  (18, ordered Intrinsic.atomic_store),
+  (19, ordered Intrinsic.swap),
+  (20, ordered Intrinsic.compare_exchange),
+  (21, operator >>= λ op. ordered (Intrinsic.fetch op)),
+  (22, pure Intrinsic.fence),
   (27, pure remap_pages),
 ]
 

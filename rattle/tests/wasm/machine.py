@@ -1429,7 +1429,35 @@ def check_switches(theory):
                           "a branch table bypassing the selected arm's call")
 
 
+def check_atomics(theory):
+    with tempfile.TemporaryDirectory() as work:
+        for name, ticks in [("bytes", 90), ("seq", 147), ("swap", 105), ("add", 105), ("cas", 239)]:
+            source = ROOT / f"tests/wasm/replay_atomic_{name}.rt"
+            module = Path(work) / f"{name}.wasm"
+            table, rows = compile_tables(source, module, 512)
+            verify_statics(theory, module, table, rows, 512, 42, budget=ticks, source=source)
+            if name != "add":
+                continue
+
+            # All high bytes are zero, so a half-width access on either
+            # side of the update still returns 20 and leaves 22 in memory.
+            body = module.read_bytes()
+            for before, after, label in [
+                    ("28 02 00", "2f 01 00", "load"),
+                    ("36 02 00", "3b 01 00", "store")]:
+                old, new = bytes.fromhex(before), bytes.fromhex(after)
+                # The two ordering branches in fetch_add precede the
+                # ordinary load helper, which must stay unchanged.
+                if body.count(old) != (4 if label == "load" else 2):
+                    raise SystemExit(f"unexpected word {label} count")
+                module.write_bytes(body.replace(old, new, 2))
+                check_modes(module, 42, trap=False)
+                reject_replay(theory, static_claim(module, table, rows, 512, 42),
+                              f"a short atomic {label}")
+
+
 def check_records(theory):
+    check_atomics(theory)
     check_switches(theory)
     with tempfile.TemporaryDirectory() as work:
         module = Path(work) / "record.wasm"
