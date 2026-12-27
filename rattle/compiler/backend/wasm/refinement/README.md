@@ -496,9 +496,29 @@ For ordinary returning commands the checker computes a finite part of the MIR tr
 - [Fragment.antt](src/Fragment.antt) relates each finite tree to the original interaction tree. Sequencing preserves equality. Loop expansion uses the tree's iteration law and keeps the silent choice between iterations. At the bound it retains the remaining tree as a suspended subtree.
 - [Preview.antt](src/Preview.antt) constructs these proofs for MIR bodies and calls. The Wasm step count bounds each loop expansion. A suspended subtree cannot supply a scheduling step. An unsupported operation on an inactive branch can stay suspended.
 - [Snapshot.antt](src/Snapshot.antt) projects the pending fragment, callers and world back to the MIR machine. Every successful step must have the same result as the original scheduler, including its memory history.
-- [Compute.antt](src/Compute.antt) uses the same instruction decisions and batch boundaries as [Replay.antt](src/Replay.antt). It records a memory check at each move. For large statics each check must reduce to the same proved initial comparison after checking dynamic blocks. The proof checks the entire list and derives the original `scan` equation. The ordinary simulation and file correspondence theorems then apply unchanged.
+- [Compute.antt](src/Compute.antt) uses the same instruction decisions and batch boundaries as [Replay.antt](src/Replay.antt). It records a memory check at each move. The proof discharges the whole list, either directly, by reusing the initial comparison for protected statics, or by tracking changes between moves. All three methods derive the original `scan` equation. The ordinary simulation and file correspondence theorems then apply unchanged.
 
 A zero-sized stack object still receives a fresh MIR block. Its address follows the alignment rule in [the compiler](../src/function.rt). MIR checks each zero-byte access even when codegen emits no load or store. The replay keeps an explicit zero-length bulk transfer pending for its Wasm instruction. Changing the allocator argument from 1 to 2 preserves the sample exit in all three WasmEdge modes and fails the call check.
+
+### Checking heap memory between moves
+
+The [Box example](../../../../tests/wasm/replay_box.rt) allocates a byte, reads it back and drops the box. Its projection includes 267 functions, 31 named types, three impls, three thread locals and 13 statics. AnTT checks all 22,200 Wasm steps, including the allocator, and derives exit 42 from the original MIR execution.
+
+```sh
+./wasm.sh verify-mir tests/wasm/replay_box.rt build/box.wasm --stack-size 8192 --expect 42 --fuel 22200
+./wasm.sh recheck-mir tests/wasm/replay_box.rt build/box.wasm --stack-size 8192 --expect 42 --fuel 22200
+./wasm.sh verify-mir tests/wasm/replay_sparse.rt build/sparse.wasm --stack-size 512 --expect 42 --fuel 922
+```
+
+For ordinary return proofs of modules containing `memory.grow`, the checker splits the work into three declarations.
+
+- `effects` uses [Dirty.antt](src/Dirty.antt) to compare the proposed memory after **every** instruction with the actual machine memory. Stores, copies and fills contribute destination ranges even during a Wasm delay. Growth retains old bytes and supplies zeros up to the new end. The zero suffix starts at the initial end of memory and advances past each write.
+- `compared` uses [Delta.antt](src/Delta.antt) to check each live block against its previous image at the same MIR block ID. The candidate byte function must equal the actual MIR contents. Every byte in the block affected by either the MIR overwrite or a Wasm write is checked again. The proof preserves the other bytes and requires every old hole to remain released. A fresh mapping must have the MIR zero initializer. The checker inspects the part below the proven zero suffix, including reused addresses. A moved mapping or incompatible block gets a full comparison.
+- `checked` uses [Incremental.antt](src/Incremental.antt) to discharge every pre-move synchronization in the finite MIR execution. A successful move resets the range list and starts tracking writes with that move's Wasm instruction. The original scheduler still checks loads, pointer provenance, disjointness and memory history.
+
+The [sparse mapping](../../../../tests/wasm/replay_sparse.rt) writes 41 then 37 at the end of 2 MiB. Changing 41 to 40 leaves both the final bytes and the exit unchanged. AnTT rejects the intermediate mismatch. A second test releases the first 4 KiB of a 960 KiB mapping and reuses that address. Changing the allocator's fill byte to 1 fails the new owner's image check even though the program overwrites the only byte it reads.
+
+The proof covers each accepted execution. It does not establish allocator correctness for every request sequence. Large copies, remaps or reused ranges may still exceed the kernel's computation budget. The separate growth-budget and refusal checks use their own replay path.
 
 ### Checking named type layouts
 
@@ -970,7 +990,8 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] Include growth requests made during remapping in the cumulative host ledger.
 - [x] [Bound the difference between 4 KiB and 64 KiB page budgets](#allowing-whole-wasm-pages) for cumulative host growth.
 - [x] [Compute finite MIR trees](#computing-finite-mir-executions) and replay the compiled creation, inspection and drop of an empty vector.
-- [ ] Verify the higher-level heap allocator.
+- [x] [Check heap memory between moves](#checking-heap-memory-between-moves) and replay allocation, dereference and drop of a box.
+- [ ] Prove the higher-level heap allocator correct for arbitrary request sequences.
 - [x] [Observe the whole pure execution](#observing-the-full-execution) through one fair MIR run for every nondecreasing, unbounded sampling of the Wasm machine.
 - [x] [Prove silent divergence](#proving-silent-divergence) for productive serial invariants, including replayed cycles with branching, calls and live memory.
 - [ ] Define how other traps, resource refusals, observable infinite executions and scheduling relate to MIR. Restrict claims to supported programs until the serial scheduler can justify the required progress properties.

@@ -1,0 +1,305 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Incremental memory guards. The MIR side proposes one overwrite,
+-- independently of the Wasm writes. Compare the candidate byte function
+-- with the whole actual block and recheck the union of both write sets.
+from Prim.Native.Nat use ℕ, min, zero, suc, ◌+◌, ◌-◌, ◌<◌
+from RattleLanguage.Bytes use Bytes, Range, in_range, is_inside, overlap, overwrite, range
+from RattleLanguage.Options use all, any
+from RattleLanguage.Value use Pointer, byte, no_provenance, to_block
+from RattleMemory.Memory use Block, is_pages
+from RattleWasm.Dirty use Valid, touched
+from RattleWasm.LinearMemory use matches, released
+from RattleWasm.Memory use Memory, fits
+from RattleWasm.Replay use present, same_byte
+from native.Bool use all_below, all_below_of_forall, eqb, leb, of_all_below
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev agrees : Memory → Block → ℕ → Bool
+agrees m b q = cond (released b.holes q) true (matches (b.contents q) (m.contents q))
+
+mod _ (m : Memory) (b : Block) where
+  abbrev check : Range → Bool
+  check r =
+      cond (overlap r b.addresses)
+        (all_below r.size
+          λ i. let q = r.start + i in cond (in_range b.addresses q) (agrees m b q) true)
+        true
+
+  checked : (r : Range) (q : ℕ)
+      → in_range b.addresses q ≡ true
+      → in_range r q ≡ true
+      → check r ≡ true
+      → agrees m b q ≡ true
+  checked r q inside hit ok =
+      let both : overlap r b.addresses ≡ true = grind_qf only (inside, hit) in
+      let yes =
+        of_all_below r.size
+          (λ i. cond (in_range b.addresses (r.start + i)) (agrees m b (r.start + i)) true)
+          (rw both at ok) (q - r.start) (grind_qf only hit) in
+      let at_q : r.start + (q - r.start) ≡ q = grind_qf only hit in rw (at_q, inside) at yes
+
+  inspect : (rs : List Range) (q : ℕ)
+      → in_range b.addresses q ≡ true
+      → all check rs ≡ true
+      → (touched rs q ≡ false → agrees m b q ≡ true)
+      → agrees m b q ≡ true
+  inspect [] q _ _ before = before refl
+  inspect (r ∷ rs) q inside ok before =
+      go (in_range r q) refl
+        λ miss. inspect rs q inside (grind_qf only ok) λ clear. before (rw (miss, clear) refl)
+    where
+      go : (inside_r : Bool)
+          → in_range r q ≡ inside_r
+          → (in_range r q ≡ false → agrees m b q ≡ true)
+          → agrees m b q ≡ true
+      go true hit _ = checked r q inside hit (grind_qf only ok)
+      go false miss next = next miss
+
+pub data Patch : Type 0 where
+  unchanged mapped : Patch
+  replace : ℕ → Range → Bytes → Patch
+
+abbrev pub store : Pointer → ℕ → Bytes → Patch
+store ptr zero _ = unchanged
+store ptr (suc n) bytes = elim ptr.provenance [
+  | to_block id ↦ replace id (range ptr.address (suc n)) bytes
+  | _ ↦ unchanged
+]
+
+abbrev fresh_mapping : Patch → Bool
+fresh_mapping mapped = true
+fresh_mapping _ = false
+
+abbrev update : Patch → ℕ → Bytes → Bytes
+update unchanged _ read = read
+update mapped _ read = read
+update (replace id r bytes) i read = cond (eqb id i) (overwrite r bytes read) read
+
+abbrev include : Patch → ℕ → List Range → List Range
+include unchanged _ rs = rs
+include mapped _ rs = rs
+include (replace id r _) i rs = cond (eqb id i) (r ∷ rs) rs
+
+outside : (patch : Patch) (i : ℕ) (read : Bytes) (rs : List Range) (q : ℕ)
+    → touched (include patch i rs) q ≡ false
+    → (touched rs q ≡ false) × (update patch i read q ≡ read q)
+outside unchanged _ _ _ _ ok = (ok, refl)
+outside mapped _ _ _ _ ok = (ok, refl)
+outside (replace id r bytes) i read rs q ok = go (eqb id i) refl
+  where
+    go : (hit : Bool)
+        → eqb id i ≡ hit
+        → (touched rs q ≡ false) × (update (replace id r bytes) i read q ≡ read q)
+    go false miss = (rw miss at ok, rw miss refl)
+    go true hit =
+        let clear = rw hit at ok in
+        let miss : in_range r q ≡ false = grind_qf only clear in
+        (grind_qf only clear, rw (hit, miss) refl)
+
+-- When a mapping loses pages, every byte previously released must
+-- remain released in the old block. A new owner is checked separately.
+abbrev covered : List Range → Range → Bool
+covered holes r = any (is_inside r) holes
+
+inside_hole : (holes : List Range) (r : Range) (q : ℕ)
+    → covered holes r ≡ true
+    → in_range r q ≡ true
+    → released holes q ≡ true
+inside_hole [] r q ok hit = grind_qf only ok
+inside_hole (h ∷ rest) r q ok hit = let more = inside_hole rest r q in grind_qf only (ok, hit, more)
+
+remain : (old holes : List Range) (q : ℕ)
+    → all (covered holes) old ≡ true
+    → released old q ≡ true
+    → released holes q ≡ true
+remain [] holes q ok hit = grind_qf only hit
+remain (r ∷ rs) holes q ok hit =
+    let here = inside_hole holes r q in
+    let later = remain rs holes q in grind_qf only (here, later, ok, hit)
+
+transfer : (old holes : List Range) (q : ℕ) (v : Bool)
+    → all (covered holes) old ≡ true
+    → cond (released old q) true v ≡ true
+    → cond (released holes q) true v ≡ true
+transfer old holes q v ok prior = grind_qf only (remain old holes q ok, prior)
+
+abbrev compatible : Block → Block → Bool
+compatible a b =
+    a.live
+    && eqb a.addresses.start b.addresses.start
+    && eqb a.addresses.size b.addresses.size
+    && all (covered b.holes) a.holes
+
+abbrev pub Test : Type 0
+Test = Bool × Bytes
+
+abbrev expect : Block → Test
+expect b = (true, b.contents)
+
+abbrev full : Memory → Block → Test
+full m b = (present m b, b.contents)
+
+abbrev zeros : Bytes
+zeros _ = byte 0 no_provenance
+
+abbrev owned :
+    (holes : List Range) (q : ℕ) (v : Bool) → v ≡ true → cond (released holes q) true v ≡ true
+owned holes q v proof = go (released holes q)
+  where
+    go : (b : Bool) → cond b true v ≡ true
+    go true = refl
+    go false = proof
+
+mod _ (old : Memory) (rs : List Range) (top : ℕ) (m : Memory) (ok : Valid old rs top m) where
+  fresh : (b : Block)
+      → b.live ≡ true
+      → fits m b.addresses.start b.addresses.size ≡ true
+      → zeros ≡ b.contents
+      → all_below (min b.addresses.size (top - b.addresses.start)) (same_byte m b) ≡ true
+      → present m b ≡ true
+  fresh b live valid blank low =
+      rw (live, valid)
+        (all_below_of_forall b.addresses.size (same_byte m b)
+          λ i small. go i small (leb top (b.addresses.start + i)) refl)
+    where
+      go : (i : ℕ)
+          → i < b.addresses.size
+          → (high : Bool) → leb top (b.addresses.start + i) ≡ high
+          → same_byte m b i ≡ true
+      go i small false below =
+          of_all_below (min b.addresses.size (top - b.addresses.start)) (same_byte m b) low i
+            (grind_qf only (below, small))
+      go i small true above =
+          let q = b.addresses.start + i in
+          let clear = ok.2 q (grind_qf only above) (grind_qf only (valid, small)) in
+          owned b.holes q _ (rw (sym blank, clear) refl)
+
+  carry : (patch : Patch) (id : ℕ) (a b : Block)
+      → present old a ≡ true
+      → compatible a b ≡ true
+      → b.live ≡ true
+      → fits m b.addresses.start b.addresses.size ≡ true
+      → update patch id a.contents ≡ b.contents
+      → all (check m b) (include patch id rs) ≡ true
+      → present m b ≡ true
+  carry patch id a b prior same live valid bytes checked_all =
+      rw (live, valid)
+        (all_below_of_forall b.addresses.size (same_byte m b) λ i small.
+          inspect m b (include patch id rs) (b.addresses.start + i) (grind_qf only small)
+            checked_all (kept i small))
+    where
+      kept : (i : ℕ)
+          → i < b.addresses.size
+          → touched (include patch id rs) (b.addresses.start + i) ≡ false
+          → same_byte m b i ≡ true
+      kept i small clear =
+          let q = b.addresses.start + i in
+          let untouched = outside patch id a.contents rs q clear in
+          let before : all_below a.addresses.size (same_byte old a) ≡ true =
+            grind_qf only (prior, same) in
+          let equal : a.addresses.start + i ≡ q = grind_qf only same in
+          let agrees_before =
+            of_all_below a.addresses.size (same_byte old a) before i
+              (grind_qf only (small, same)) in
+          let was = ok.1 q (grind_qf only (prior, same, small)) untouched.0 in
+          let mir = ap (λ (f : Bytes). f q) (sym bytes) ∙ untouched.1 in
+          transfer a.holes b.holes q _ (grind_qf only same)
+            (rw (mir, was) (rw equal at agrees_before))
+
+abbrev first : List Block → Option Block
+first [] = none
+first (a ∷ _) = some a
+
+abbrev rest : List Block → List Block
+rest [] = []
+rest (_ ∷ xs) = xs
+
+abbrev before : Memory → Option Block → Bool
+before _ none = true
+before m (some a) = present m a
+
+mod _ (patch : Patch) (rs : List Range) (top : ℕ) (m : Memory) where
+  abbrev candidate : ℕ → Option Block → Block → Test
+  candidate id (some a) b =
+      cond (compatible a b)
+        (fits m b.addresses.start b.addresses.size && all (check m b) (include patch id rs),
+          update patch id a.contents)
+        (full m b)
+  candidate _ none b =
+      cond (fresh_mapping patch && is_pages b.kind)
+        (fits m b.addresses.start b.addresses.size
+            && all_below (min b.addresses.size (top - b.addresses.start)) (same_byte m b),
+          zeros)
+        (full m b)
+
+  abbrev compare : Bool → ℕ → Option Block → Block → Test
+  compare proposal id prior b = cond (proposal && b.live) (candidate id prior b) (expect b)
+
+  abbrev pub tests : Bool → ℕ → List Block → List Block → List Test
+  tests _ _ _ [] = []
+  tests proposal id prior (b ∷ bs) =
+      compare proposal id (first prior) b ∷ tests proposal (suc id) (rest prior) bs
+
+  mod _ (old : Memory) (ok : Valid old rs top m) where
+    sound : (id : ℕ) (prior : Option Block) (b : Block)
+        → before old prior ≡ true
+        → b.live ≡ true
+        → candidate id prior b ≡ expect b
+        → present m b ≡ true
+    sound id (some a) b was live eq = go (compatible a b) refl
+      where
+        go : (use_old : Bool) → compatible a b ≡ use_old → present m b ≡ true
+        go false skip = ap (λ (t : Test). t.0) (rw skip at eq)
+        go true use_a =
+            let both = rw use_a at eq in
+            let checks = ap (λ (t : Test). t.0) both in
+            carry old rs top m ok patch id a b was use_a live (grind_qf only checks)
+              (ap (λ (t : Test). t.1) both) (grind_qf only checks)
+    sound id none b _ live eq = go (fresh_mapping patch && is_pages b.kind) refl
+      where
+        go :
+            (mapping : Bool) → fresh_mapping patch && is_pages b.kind ≡ mapping → present m b ≡ true
+        go false skip = ap (λ (t : Test). t.0) (rw skip at eq)
+        go true page =
+            let both = rw page at eq in
+            let checks = ap (λ (t : Test). t.0) both in
+            fresh old rs top m ok b live (grind_qf only checks) (ap (λ (t : Test). t.1) both)
+              (grind_qf only checks)
+
+    one : (id : ℕ) (prior : Option Block) (b : Block)
+        → before old prior ≡ true
+        → compare true id prior b ≡ compare false id prior b
+        → present m b ≡ true
+    one id prior b was eq = go b.live refl
+      where
+        go : (v : Bool) → b.live ≡ v → present m b ≡ true
+        go false dead = rw dead refl
+        go true live = sound id prior b was live (rw live (rw live at eq))
+
+    split : (prior : List Block)
+        → all (present old) prior ≡ true
+        → (before old (first prior) ≡ true) × (all (present old) (rest prior) ≡ true)
+    split [] _ = (refl, refl)
+    split (a ∷ more) was = (grind_qf only was, grind_qf only was)
+
+    pub verified : (id : ℕ) (prior bs : List Block)
+        → all (present old) prior ≡ true
+        → tests true id prior bs ≡ tests false id prior bs
+        → all (present m) bs ≡ true
+    verified id prior [] _ _ = refl
+    verified id prior (b ∷ bs) was eq =
+        let earlier = split prior was in
+        let now = one id (first prior) b earlier.0 (ap head eq) in
+        rw now (verified (suc id) (rest prior) bs earlier.1 (ap tail eq))
+      where
+        head : List Test → Test
+        head (test ∷ _) = test
+        head [] = (false, zeros)
+
+        tail : List Test → List Test
+        tail (_ ∷ xs) = xs
+        tail [] = []

@@ -457,7 +457,8 @@ same_image = refl
 
 def reject_replay(theory, claim, change, lemma="checked", *, diagnostic="TypeMismatch"):
     (theory / "Lib.antt").write_text(claim)
-    reference.expect_failure(theory, lemma, "certificate", "sample", diagnostic=diagnostic)
+    dependents = ("checked", "certificate", "sample") if lemma == "compared" else ("certificate", "sample")
+    reference.expect_failure(theory, lemma, *dependents, diagnostic=diagnostic)
     print(f"AnTT rejected {change} at {lemma} despite the matching sample exit.")
 
 
@@ -985,6 +986,22 @@ def check_static_updates(theory):
         print("AnTT rejected the changed unread static outside the protected array.")
 
 
+def check_box(theory):
+    with tempfile.TemporaryDirectory() as work:
+        source = ROOT / "tests/wasm/replay_box.rt"
+        module = Path(work) / "box.wasm"
+        table, rows = compile_tables(source, module, 8192)
+        claim = static_claim(module, table, rows, 8192, 42, budget=22200)
+        claim += """
+exact : duration ≡ 22200
+exact = refl
+"""
+        check_claim(theory, module, 8192, claim, STATIC_MODULES,
+                    STATIC_CHECKS | {"effects", "compared", "before_exit", "exact"}, source)
+        check_modes(module, 42, trap=False)
+        print("AnTT and WasmEdge agree on Box allocation, dereference and drop in 22200 steps.")
+
+
 def check_empty_vec(theory):
     with tempfile.TemporaryDirectory() as work:
         source = ROOT / "tests/wasm/replay_empty_vec.rt"
@@ -1163,6 +1180,7 @@ def check_static_addresses(theory):
 
 
 def check_initializers(theory):
+    check_box(theory)
     check_empty_vec(theory)
     check_repeated_static(theory)
     check_static_stack(theory)
@@ -1289,6 +1307,7 @@ fn main() -> u8 { LOW + fetch() }
 
 
 def check_mappings(theory):
+    check_sparse_mapping(theory)
     source = ROOT / "tests/wasm/replay_pages.rt"
     with tempfile.TemporaryDirectory() as work:
         folder = Path(work)
@@ -1355,6 +1374,24 @@ def check_partial_release(theory):
         stale = {main: payload.replace(load, bytes([13, 0, 1, 6, 0, 0]))}
         reject_replay(theory, replay_claim(module, stale, 512, 42, budget=1641),
                       "access to a reused page through a hole in a live block")
+
+        # Scale the same access pattern to fifteen Wasm pages. The original
+        # owner keeps the tail while another block reuses its first page.
+        large = module.with_suffix(".rt")
+        large.write_text(source.read_text().replace("4097", "983040").replace("[4096]", "[983039]")
+                         .replace("short final page", "final page"))
+        table = compile_projected(large, module, 512)
+        verify_replay(theory, module, table, 512, 42, budget=1589, exact=1589, source=large)
+        # Make the allocator fill the reused range with ones. The program
+        # writes 5 before reading the first byte and never reads the others.
+        original = module.read_bytes()
+        clear = bytes.fromhex("22 02 41 00 20 01 10 12")
+        if original.count(clear) != 1:
+            raise SystemExit("missing the fill argument in wasi::pages::clear")
+        module.write_bytes(original.replace(clear, bytes.fromhex("22 02 41 01 20 01 10 12")))
+        check_modes(module, 42, trap=False)
+        reject_replay(theory, replay_claim(module, table, 512, 42, budget=1589),
+                      "nonzero bytes handed to the new owner of a released page", "compared")
 
 
 def verify_refusals(theory, module, table, stack, expected, sizes, *, budget, source, statics=None,
@@ -1456,6 +1493,22 @@ timeline = (refl, refl, refl, refl, refl, refl, refl, refl)
         reject_replay(theory, excessive, "a second page beyond the rounded budget", "audited", diagnostic="NoProofFound")
 
 
+def check_sparse_mapping(theory):
+    source = ROOT / "tests/wasm/replay_sparse.rt"
+    with tempfile.TemporaryDirectory() as work:
+        module = Path(work) / "sparse.wasm"
+        table = compile_projected(source, module, 512)
+        verify_replay(theory, module, table, 512, 42, budget=922, exact=922, source=source)
+        original = module.read_bytes()
+        before = bytes.fromhex("41 29 3a 00 00")
+        if original.count(before) != 1:
+            raise SystemExit("missing intermediate store at the end of the mapping")
+        module.write_bytes(original.replace(before, bytes.fromhex("41 28 3a 00 00")))
+        check_modes(module, 42, trap=False)
+        reject_replay(theory, replay_claim(module, table, 512, 42, budget=922),
+                      "an overwritten byte at offset 2097151", "compared")
+
+
 def check_full_page(theory):
     source = ROOT / "tests/wasm/replay_fullpage.rt"
     with tempfile.TemporaryDirectory() as work:
@@ -1535,7 +1588,8 @@ def check_remapping(theory):
             changed = module.with_name("changed.wasm")
             changed.write_bytes(original.replace(bytes.fromhex(before), bytes.fromhex(after)))
             check_modes(changed, 42, trap=False)
-            reject_replay(theory, replay_claim(changed, table, 512, 42, budget=steps), change)
+            reject_replay(theory, replay_claim(changed, table, 512, 42, budget=steps), change,
+                          "compared" if name == "move" else "checked")
 
 
 def check_methods(theory):

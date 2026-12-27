@@ -1,0 +1,148 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Compute the ranges written between two synchronization points. Every
+-- proposed effect must reproduce the entire memory of the next Wasm state.
+from Prim.Native.Nat use ℕ, max, zero, suc, ◌+◌, ◌≤◌, ◌<◌
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Options use any
+from RattleWasm.Growth use end, fresh, retained
+from RattleWasm.Machine use Image, Stack, State, active, invalid, step, stopped
+from RattleWasm.Memory use
+    Memory, copy, empty, extend, fill, put, put_half, put_word, put_word128, put_word64
+from RattleWasm.Module use
+    Instruction, memory_copy, memory_fill, memory_grow, memory_op, store128_with, store16_with,
+    store32_with, store64_with, store8
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+abbrev pub memory : State → Memory
+memory (active st _ _) = st.memory
+memory (stopped st _) = st.memory
+memory invalid = empty 0
+
+pub data Effect (m : Memory) : Type 0 where
+  same : Effect m
+  grow : ℕ → Effect m
+  write : (r : Range) (next : Memory)
+      → next.pages ≡ m.pages
+      → ((q : ℕ) → in_range r q ≡ false → next.contents q ≡ m.contents q)
+      → Effect m
+
+mod _ (m : Memory) where
+  pub diff : (a n q k : ℕ) → k < n → in_range (range a n) q ≡ false → eqb (a + k) q ≡ false
+  diff a n q k small clear = grind_qf only (small, clear)
+
+  abbrev pub change : Instruction → Stack → Effect m
+  change (store8 off) (x ∷ p ∷ _) =
+      let a = p + off in
+      write (range a 1) (put m a x) refl
+        λ q miss. let no : eqb a q ≡ false = grind_qf only miss in rw no refl
+  change (store16_with _ off) (x ∷ p ∷ _) =
+      let a = p + off in
+      write (range a 2) (put_half m a x) refl λ q miss.
+        let no : eqb a q ≡ false = grind_qf only miss in rw (diff a 2 q 1 omega miss, no) refl
+  change (store32_with _ off) (x ∷ p ∷ _) =
+      let a = p + off in
+      write (range a 4) (put_word m a x) refl λ q miss.
+        let no : eqb a q ≡ false = grind_qf only miss in
+        rw (diff a 4 q 3 omega miss, diff a 4 q 2 omega miss, diff a 4 q 1 omega miss, no) refl
+  change (store64_with _ off) (x ∷ p ∷ _) =
+      let a = p + off in write (range a 8) (put_word64 m a x) refl λ _ miss. rw miss refl
+  change (store128_with _ off) (x ∷ p ∷ _) =
+      let a = p + off in write (range a 16) (put_word128 m a x) refl λ _ miss. rw miss refl
+  change memory_fill (n ∷ x ∷ a ∷ _) = write (range a n) (fill m a x n) refl λ _ miss. rw miss refl
+  change memory_copy (n ∷ src ∷ a ∷ _) =
+      write (range a n) (copy m a src n) refl λ _ miss. rw miss refl
+  change memory_grow (delta ∷ _) = cond (leb (m.pages + delta) 65536) (grow delta) same
+  change _ _ = same
+
+abbrev pub propose : (s : State) → Effect (memory s)
+propose (active st f _) = elim f.code [
+  | inst ∷ _ ↦ change st.memory (memory_op inst) f.stack
+  | [] ↦ same
+]
+propose _ = same
+
+-- The zero suffix is only asserted for accessible bytes. The initial
+-- memory may have arbitrary contents even just beyond its last page.
+abbrev pub Zeros : ℕ → Memory → Type 0
+Zeros top m = (q : ℕ) → top ≤ q → q < end m → m.contents q ≡ 0
+
+abbrev pub touched : List Range → ℕ → Bool
+touched rs q = any (λ r. in_range r q) rs
+
+abbrev pub Kept : Memory → List Range → Memory → Type 0
+Kept old rs m = (q : ℕ) → q < end old → touched rs q ≡ false → m.contents q ≡ old.contents q
+
+abbrev pub Valid : Memory → List Range → ℕ → Memory → Type 0
+Valid old rs top m = (end old ≤ end m) × Kept old rs m × Zeros top m
+
+pub reset : (m : Memory) (top : ℕ) → Zeros top m → Valid m [] top m
+reset m top ok = (omega, λ _ _ _. refl, ok)
+
+pub begin : (m : Memory) → Valid m [] (end m) m
+begin m = reset m (end m) λ q lo hi. omega
+
+mod _ {m : Memory} where
+  abbrev after : Effect m → Memory
+  after same = m
+  after (grow n) = extend m n
+  after (write _ next _ _) = next
+
+  abbrev pub ranges : Effect m → List Range → List Range
+  ranges (write r _ _ _) rs = r ∷ rs
+  ranges _ rs = rs
+
+  abbrev pub bound : Effect m → ℕ → ℕ
+  bound (write r _ _ _) top = max top (end_of r)
+  bound _ top = top
+
+  preserve : (old : Memory) (rs : List Range) (top : ℕ) (e : Effect m)
+      → Valid old rs top m
+      → Valid old (ranges e rs) (bound e top) (after e)
+  preserve old rs top same ok = ok
+  preserve old rs top (grow n) ok = (omega ok.0,
+      λ q small clear. retained m n q (omega ok.0) ∙ ok.1 q small clear,
+      λ q above fits. split q above fits (ltb q (end m)) refl)
+    where
+      split : (q : ℕ)
+          → top ≤ q
+          → q < end (extend m n)
+          → (b : Bool) → ltb q (end m) ≡ b
+          → (extend m n).contents q ≡ 0
+      split q above fits true was =
+          retained m n q (grind_qf only was) ∙ ok.2 q above (grind_qf only was)
+      split q above fits false new = fresh m n q (grind_qf only new) fits
+  preserve old rs top (write r next pages miss) ok = (rw pages ok.0,
+      λ q small clear. miss q (grind_qf only clear) ∙ ok.1 q small (grind_qf only clear),
+      λ q above fits. miss q (grind_qf only above) ∙ ok.2 q (omega above) (rw pages at fits))
+
+mod _ (code : Image) where
+  abbrev states : Bool → ℕ → State → List Memory
+  states _ zero _ = []
+  states predicted (suc n) s =
+      let next = step code s in
+      cond predicted (after (propose s)) (memory next) ∷ states predicted n next
+
+  abbrev pub Checked : ℕ → State → Type 0
+  Checked n s = states true n s ≡ states false n s
+
+  pub follows : (n : ℕ) (s : State) (old : Memory) (rs : List Range) (top : ℕ)
+      → Checked (suc n) s
+      → Valid old rs top (memory s)
+      → Valid old (ranges (propose s) rs) (bound (propose s) top) (memory (step code s))
+        × Checked n (step code s)
+  follows n s old rs top ok kept =
+      (subst (Valid old (ranges (propose s) rs) (bound (propose s) top)) (ap first ok)
+          (preserve old rs top (propose s) kept),
+        ap rest ok)
+    where
+      first : List Memory → Memory
+      first (m ∷ _) = m
+      first [] = empty 0
+
+      rest : List Memory → List Memory
+      rest (_ ∷ xs) = xs
+      rest [] = []

@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use core::operations;
+
+fn main() -> u8 {
+    unsafe {
+        let p = operations::map_pages(2097152);
+        if p as usize == 0 {
+            return 1;
+        }
+        let last = &raw mut (*(p as *mut [u8; 2097152]))[2097151];
+        // The intermediate value matters at the next synchronization,
+        // even though the second store overwrites it before any load.
+        *last = 41;
+        *last = 37;
+        *p = 5;
+        *p + *last
+    }
+}

@@ -1,0 +1,214 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Validate the guards of the ordinary finite replay incrementally.
+-- Delayed instructions contribute their writes, even when they have
+-- no matching MIR operation. Only a synchronization resets the log.
+from Prim.Native.Nat use ℕ, zero, suc
+from RattleDenotation.Operations use atomic, on_world, plain
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Range
+from RattleLanguage.MemoryOp use map_pages, store
+from RattleLanguage.Options use all
+from RattleLanguage.Target use Target
+from RattleMachine.History use messages_at
+from RattleMachine.Machine use State, running
+from RattleMachine.Thread use at_node
+from RattleMachine.World use World, access_at, written
+from RattleMemory.Memory use Block, load_bytes
+from RattleMemory.Result use done
+from RattleTrees.Node use op
+use RattleWasm.Compute
+from RattleWasm.Compute use Mark, chosen, mark, project, start, valid
+use RattleWasm.Delta
+from RattleWasm.Delta use Patch, Test, tests, unchanged, verified
+use RattleWasm.Dirty
+from RattleWasm.Dirty use Valid, bound, follows, memory, propose, ranges, reset
+from RattleWasm.Growth use end
+from RattleWasm.Machine use Image, State as Wasm, active, step
+from RattleWasm.Memory use Memory
+from RattleWasm.Packed use Table
+from RattleWasm.Placement use Bases
+from RattleWasm.Replay use Cursor, Extra, action, cursor, extra, present, scan, sync
+from RattleWasm.ReplayEvent use Action, move, wait
+from RattleWasm.ReplayMir use lookups
+from RattleWasm.Serial use TraceMode
+from RattleWasm.Snapshot use Checked, Snapshot, batch, found, state, then_checked
+from native.Bool use leb
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌≡◌
+
+-- A proposal cannot authorize a store. Delta.verified requires equality
+-- of its result with the actual byte function at the next move.
+abbrev patch : Target → State → Patch
+patch _ (running [ at_node (op (inl (on_world (plain (map_pages _)))) _) _ ] _) = Delta.mapped
+patch _ (running [ at_node (op (inl (on_world (plain (store ptr n _ bytes)))) _) _ ] _) =
+    Delta.store ptr n bytes
+patch target (running [ at_node (op (inl (on_world (atomic _ o ptr n))) _) _ ] w) =
+    elim (load_bytes w.memory ptr n n) [
+      | done current ↦ elim (access_at ptr n false true) [
+        | some a ↦ elim (messages_at a.location current w.history) [
+          | msg ∷ _ ↦ elim (written target.endianness o n msg.bytes) [
+            | some delta ↦ Delta.store ptr n delta
+            | none ↦ unchanged
+          ]
+          | [] ↦ unchanged
+        ]
+        | none ↦ unchanged
+      ]
+      | _ ↦ unchanged
+    ]
+patch _ _ = unchanged
+
+abbrev blocks : State → List Block
+blocks (running _ w) = w.memory
+blocks _ = []
+
+pub record History : Type 0 where
+  pub prior : List Block
+  pub before : Memory
+  pub change : Patch
+  pub writes : List Range
+  pub top : ℕ
+
+abbrev begin : List Block → Memory → ℕ → Patch → History
+begin bs m top change = record { prior = bs; before = m; change = change; writes = []; top = top }
+
+abbrev advance : History → Wasm → History
+advance h s =
+    let effect = propose s in record h { writes = ranges effect h.writes; top = bound effect h.top }
+
+abbrev Ready : History → Memory → Type 0
+Ready h m = (all (present h.before) h.prior ≡ true) × Valid h.before h.writes h.top m
+
+abbrev Row : Type 0
+Row = Bool × List Test
+
+abbrev row : History → Memory → State → Bool → Row
+row h mem (running _ w) proposal = (cond proposal (leb mem.pages 65536) true,
+    tests h.change h.writes h.top mem proposal 0 h.prior w.memory)
+row _ _ _ proposal = (proposal, [])
+
+pub guard : (h : History) (mem : Memory) (m : State)
+    → Ready h mem
+    → row h mem m true ≡ row h mem m false
+    → sync m mem ≡ true
+guard h mem (running _ w) ready ok =
+    let limit = ap (λ (r : Row). r.0) ok in
+    let current =
+      verified h.change h.writes h.top mem h.before ready.1 0 h.prior w.memory ready.0
+        (ap (λ (r : Row). r.1) ok) in
+    rw (current, limit) refl
+guard _ _ _ _ bad = absurd (false≢true (ap (λ (r : Row). r.0) (sym bad)))
+
+pub saved : (m : State) (mem : Memory) → sync m mem ≡ true → all (present mem) (blocks m) ≡ true
+saved (running _ w) mem ok = grind_qf only ok
+saved _ _ _ = refl
+
+abbrev head : List Row → Row
+head [] = (false, [])
+head (r ∷ _) = r
+
+abbrev tail : List Row → List Row
+tail [] = []
+tail (_ ∷ rs) = rs
+
+abbrev Ledger : Type 0 → List Bool → Type 0
+Ledger pre guards = (rows : Bool → List Row) × (pre → rows true ≡ rows false → valid guards ≡ true)
+
+abbrev skip : {pre : Type 0} → Ledger pre []
+skip = (λ _. [], λ _ _. refl)
+
+abbrev proceed :
+    {o : Option Cursor} {k : Cursor → Option State} {pre : Type 0} (attempt : Checked project o)
+    (next : (x : Mark) → Compute.Result (k (project x)))
+    → ((x : Mark) → Ledger pre (next x).1)
+    → Ledger pre (Compute.proceed {k = k} attempt next).1
+proceed (some x, _) _ rest = rest x
+proceed (none, _) _ _ = skip
+
+mod _ (limit : ℕ) (p : Program) (mode : TraceMode) (tls : ℕ → ℕ) (entries : Table)
+    (code : Image) where
+  -- In a fused copy the store is the second request.
+  abbrev effect : Extra → ℕ → Snapshot → Patch
+  effect none _ m = patch p.declarations.target (state m)
+  effect (some _) base m = elim (batch limit p mode tls base m).0 [
+    | some x ↦ patch p.declarations.target (state x)
+    | none ↦ unchanged
+  ]
+
+  abbrev Pre : ℕ → Wasm → History → Type 0
+  Pre n s h = Ready h (memory s) × Dirty.Checked code n s
+
+  abbrev follow :
+      (n : ℕ) (delay : Bool) (bases : Bases) (m : Snapshot) (s : Wasm) (a : Action) (h : History)
+      → ((x : Mark) (later : History)
+          → Ledger
+              (Pre n (step code s) later)
+              (Compute.walk limit p mode tls sync entries code n true (step code s) x).1)
+      → Ledger
+          (Pre (suc n) s h)
+          (Compute.follow limit p mode tls sync entries code delay bases m s a
+            (scan sync (lookups mode p tls 32) entries code n true (step code s))
+            (Compute.walk limit p mode tls sync entries code n true (step code s))).1
+  follow n true bases m s (wait t) h next =
+      let more = next (mark t bases m) (advance h s) in
+      (more.0,
+        λ pre.
+          let safe = follows code n s h.before h.writes h.top pre.1 pre.0.1 in
+          more.1 ((pre.0.0, safe.0), safe.1))
+  follow n delay bases m (active st f back) (move base rest t) h next =
+      let s = active st f back in
+      let extra_step = extra code s (state m) in
+      let now = blocks (state m) in
+      let fresh = begin now st.memory h.top (effect extra_step base m) in
+      let later = advance fresh s in
+      let k = scan sync (lookups mode p tls 32) entries code n true (step code s) in
+      let more =
+        proceed {k = k} {pre = Pre n (step code s) later}
+          (then_checked {k = λ y. some (cursor t rest y)}
+            (chosen limit p mode tls extra_step base m) λ x. found project (mark t rest x) refl)
+          (Compute.walk limit p mode tls sync entries code n true (step code s))
+          λ x. next x later in
+      (λ proposal. row h st.memory (state m) proposal ∷ more.0 proposal,
+        λ pre eq.
+          let accepted = guard h st.memory (state m) pre.0 (ap head eq) in
+          let safe = follows code n s st.memory [] h.top pre.1 (reset st.memory h.top pre.0.1.2) in
+          let checked =
+            more.1 ((saved (state m) st.memory accepted, safe.0), safe.1) (ap tail eq) in
+          rw accepted checked)
+  follow _ _ _ _ _ _ _ _ = skip
+
+  abbrev audit : (n : ℕ) (delay : Bool) (s : Wasm) (cur : Mark) (h : History)
+      → Ledger (Pre n s h) (Compute.walk limit p mode tls sync entries code n delay s cur).1
+  audit zero _ _ (mark _ _ _) _ = skip
+  audit (suc n) delay s (mark t bs m) h =
+      follow n delay bs m s (action p.declarations entries code n bs (state m) s t) h
+        (audit n true (step code s))
+
+  mod _ (main : ℕ) (bs : Bases) (w : World) (ticks : ℕ) (s : Wasm) where
+    abbrev rows : Bool → List Row
+    rows =
+        (audit ticks false s (start main bs w)
+          (begin w.memory (memory s) (end (memory s)) unchanged)).0
+
+    abbrev pub CheckedMoves : Type 0
+    CheckedMoves = rows true ≡ rows false
+
+    pub replay : (last : State)
+        → all (present (memory s)) w.memory ≡ true
+        → Dirty.Checked code ticks s
+        → (Compute.walk limit p mode tls sync entries code ticks false s (start main bs w)).0
+          ≡ some last
+        → CheckedMoves
+        → scan sync (lookups mode p tls 32) entries code ticks false s (project (start main bs w))
+          ≡ some last
+    replay last initial checked ran compared =
+        let log =
+          audit ticks false s (start main bs w)
+            (begin w.memory (memory s) (end (memory s)) unchanged) in
+        let valid_now = log.1 ((initial, Dirty.begin (memory s)), checked) compared in
+        (Compute.walk limit p mode tls sync entries code ticks false s (start main bs w)).2
+          valid_now last ran

@@ -104,7 +104,9 @@ The checker can [split large initial images](refinement/README.md#checking-large
 
 For [repeated static arrays](refinement/README.md#loading-repeated-arrays), AnTT proves that encoding the element once gives the same loader result. The sample reads the last record of an 82,432-byte array and rejects a load from an equal neighboring record.
 
-The [empty vector example](refinement/README.md#computing-finite-mir-executions) checks creation, inspection and drop across a projection of 145 functions. Ordinary return proofs compute finite MIR trees and prove that every scheduled step agrees with the original MIR machine. The [thread-local example](refinement/README.md#looking-up-thread-local-storage) also checks lazy zero initialization and updates across calls. The [function pointer example](refinement/README.md#taking-a-function-address) checks the active element segment and the pointer values passed to a direct callee. Heap allocation and indirect calls remain open.
+The [empty vector example](refinement/README.md#computing-finite-mir-executions) checks creation, inspection and drop across a projection of 145 functions. Ordinary return proofs compute finite MIR trees and prove that every scheduled step agrees with the original MIR machine. The [thread-local example](refinement/README.md#looking-up-thread-local-storage) also checks lazy zero initialization and updates across calls. The [function pointer example](refinement/README.md#taking-a-function-address) checks the active element segment and the pointer values passed to a direct callee. Indirect calls remain open.
+
+The [Box example](refinement/README.md#checking-heap-memory-between-moves) checks a heap allocation, dereference and drop in 22,200 Wasm steps. The proof rechecks changed bytes at each synchronization and preserves the image of untouched memory, including large page mappings. This covers the actual allocator path in the command. A general allocator proof remains open.
 
 [Switch replay](refinement/README.md#following-a-switch) follows the MIR arm selected by the real value. It checks variant tags, optional pointer niches, constant branches and dense Wasm branch tables.
 

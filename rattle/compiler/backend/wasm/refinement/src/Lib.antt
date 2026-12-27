@@ -67,6 +67,9 @@ pub mod Abi
 pub mod ReplayEvent
 pub mod Replay
 pub mod ReplayRange
+pub mod Dirty
+pub mod Delta
+pub mod Incremental
 pub mod Protected
 pub mod Summary
 pub mod SummaryCall

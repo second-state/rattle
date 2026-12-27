@@ -233,6 +233,8 @@ from RattleWasm.Placement use Bases, infer, supplied
 from RattleWasm.Replay use prove, replay, sync
 from RattleWasm.Serial use silent_only
 use RattleWasm.Compute
+use RattleWasm.Dirty
+use RattleWasm.Incremental
 from RattleWasm.Simulation use last
 from RattleWasm.Status use expected
 from RattleWasm.Termination use terminal
@@ -283,12 +285,12 @@ launch = initial program {entry} {stack}
 
 
 def replay_input(module, table, stack, budget, *, overflow=False, override=None, at=None, binary=None):
-    entry, main, _, header = command_input(module, table, stack, binary=binary)
+    entry, main, bodies, header = command_input(module, table, stack, binary=binary)
     span = "duration - 7" if overflow else "duration"
     if at is not None:
         span = str(at)
     placements = "infer" if override is None else f"supplied {reference.literal(override)}"
-    return entry, main, header + f"""
+    return entry, main, bodies, header + f"""
 abbrev duration : ℕ
 duration = elapsed program {budget} launch
 
@@ -307,13 +309,32 @@ bases = {placements}
 """
 
 
+def incremental(goal, program, tls, main, bases, world, expected, initial):
+    """Keep the Wasm effects, synchronized bytes and MIR result in separate kernel checks."""
+    run = f"ticks {program} silent_only {tls} entries program {main} {bases} {world} ticks launch"
+    return f"""effects : Dirty.Checked program ticks launch
+effects = refl
+
+compared : Incremental.CheckedMoves {run}
+compared = refl
+
+{goal}
+checked = Incremental.replay {run} (last {expected}) {initial} effects refl compared"""
+
+
 def replay_claim(module, table, stack, expected, *, budget=512, override=None, binary=None):
-    entry, main, header = replay_input(module, table, stack, budget, override=override, binary=binary)
+    entry, main, bodies, header = replay_input(module, table, stack, budget, override=override, binary=binary)
+    program = f"(source entries {main} {stack}).program"
+    goal = f"""checked : replay {program} entries program ticks false bases
+    (Entry.initial {main}) (initial program {entry} {stack}) ≡ some (last {expected})"""
+    if any("memory_grow" in body for body in bodies.values()):
+        proof = incremental(goal, program, "(λ _. 0)", main, "bases", "Entry.world", expected, "refl")
+    else:
+        proof = f"""{goal}
+checked = Compute.replay ticks {program} silent_only (λ _. 0) sync entries program
+    {main} bases Entry.world ticks launch (last {expected}) true refl refl refl"""
     return header + f"""
-checked : replay (source entries {main} {stack}).program entries program ticks false bases
-    (Entry.initial {main}) (initial program {entry} {stack}) ≡ some (last {expected})
-checked = Compute.replay ticks (source entries {main} {stack}).program silent_only (λ _. 0) sync entries program
-    {main} bases Entry.world ticks launch (last {expected}) true refl refl refl
+{proof}
 
 before_exit : outcome (run program (duration - 1) (initial program {entry} {stack})) ≡ none
 before_exit = refl
@@ -563,6 +584,10 @@ def static_return(args, main, stack, pages, expected, replay, declarations, bodi
     goal = f"checked : {replay} ≡ some (last {expected})"
     compute = f"Compute.replay ticks (Statics.src {args}).program silent_only (Statics.tls {args} locations)"
     first = f"(Statics.first {args} locations)"
+    if any("memory_grow" in body for body in bodies.values()):
+        return incremental(goal, f"(Statics.src {args}).program", f"(Statics.tls {args} locations)",
+                           main, "infer", f"(Compute.initial_world {first})", expected,
+                           f"(Incremental.saved {first} (Dirty.memory launch) agrees)")
     if static_extent(declarations) < 512:
         return f"""{goal}
 checked = {compute} sync entries program {main} infer
@@ -845,7 +870,7 @@ stable = Summary.stable program launch duration {budget} {result}.code bounded
 
 
 def overflow_claim(module, table, stack, *, budget=512, guard_at=None, binary=None):
-    entry, main, header = replay_input(module, table, stack, budget, overflow=True, at=guard_at, binary=binary)
+    entry, main, _, header = replay_input(module, table, stack, budget, overflow=True, at=guard_at, binary=binary)
     return """from RattleBehavior.Behavior use overflowed
 from RattleWasm.Execution use trap
 from RattleWasm.Termination use terminal_status
@@ -879,7 +904,7 @@ sample = (Reference.verify (Reference.overflows certificate), certificate.refine
 def cycle_claim(module, table, stack, prefix, period, *, binary=None):
     if prefix < 0 or period <= 0:
         raise ValueError("a cycle requires a nonnegative prefix and positive period")
-    entry, main, header = replay_input(module, table, stack, prefix, at=prefix, binary=binary)
+    entry, main, _, header = replay_input(module, table, stack, prefix, at=prefix, binary=binary)
     return """from RattleBehavior.Behavior use running
 from RattleWasm.Divergence use Active
 from RattleWasm.Termination use terminal_status
@@ -914,6 +939,7 @@ sample = (Reference.verify (Reference.diverges certificate),
 REPLAY_MODULES = SIMULATION | reference.REFERENCE | {
     "RattleWasm.Packed", "RattleWasm.Command", "RattleWasm.File", "RattleWasm.Entry", "RattleWasm.Status",
     "RattleWasm.Fragment", "RattleWasm.Preview", "RattleWasm.Snapshot", "RattleWasm.Compute",
+    "RattleWasm.Incremental", "RattleWasm.Dirty", "RattleWasm.Delta",
     "WasmCertificate", "RattleWasm.Placement", "RattleWasm.Replay", "RattleWasm.ReplayMir", "RattleWasm.Atomics",
     "RattleWasm.Instances", "RattleWasm.Abi", "RattleWasm.ReplayEvent", "RattleWasm.Serial", "RattleWasm.Divergence",
 }

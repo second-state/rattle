@@ -36,15 +36,15 @@ require f false _ = refuse f
 pub data Mark : Type 0 where
   mark : Transfer → Bases → Snapshot → Mark
 
-abbrev project : Mark → Cursor
+abbrev pub project : Mark → Cursor
 project (mark t bs m) = cursor t bs (state m)
 
 -- Record the guard at each move, without forcing a large static image
 -- while computing the next instruction. The whole list must be true.
-abbrev valid : List Bool → Bool
+abbrev pub valid : List Bool → Bool
 valid = all λ b. b
 
-abbrev Result : Option State → Type 0
+abbrev pub Result : Option State → Type 0
 Result expected =
     (end : Option State) × (checks : List Bool) × (valid checks ≡ true
       → (m : State) → end ≡ some m
@@ -53,7 +53,7 @@ Result expected =
 abbrev replace : {o v : Option State} → o ≡ v → Result v → Result o
 replace eq c = (c.0, c.1, λ good y ok. eq ∙ c.2 good y ok)
 
-abbrev proceed : {o : Option Cursor} {k : Cursor → Option State}
+abbrev pub proceed : {o : Option Cursor} {k : Cursor → Option State}
     → Checked project o
     → ((x : Mark) → Result (k (project x)))
     → Result (bind o k)
@@ -77,11 +77,11 @@ abbrev pub initial_world : State → World
 initial_world (running _ w) = w
 initial_world _ = world
 
-abbrev start : (main : ℕ) (bs : Bases) (w : World) → Mark
+abbrev pub start : (main : ℕ) (bs : Bases) (w : World) → Mark
 start main bs w = mark idle bs (live (request (inr (entry_call main)) value) [] w)
 
 mod _ (limit : ℕ) (p : Program) (mode : TraceMode) (tls : ℕ → ℕ) where
-  abbrev chosen : (e : Extra) (base : ℕ) (m : Snapshot)
+  abbrev pub chosen : (e : Extra) (base : ℕ) (m : Snapshot)
       → Checked state ((choose_batch (lookups mode p tls 32) e).take base (state m))
   chosen none base m = batch limit p mode tls base m
   chosen (some test) base m =
@@ -89,7 +89,7 @@ mod _ (limit : ℕ) (p : Program) (mode : TraceMode) (tls : ℕ → ℕ) where
         λ x. require state (test (state x)) (batch limit p mode tls 0 x)
 
   mod _ (check : Guard) (entries : Table) (code : Image) where
-    abbrev follow :
+    abbrev pub follow :
         (delay : Bool) (bases : Bases) (m : Snapshot) (s : Wasm) (a : Action)
         (k : Cursor → Option State)
         → ((x : Mark) → Result (k (project x)))

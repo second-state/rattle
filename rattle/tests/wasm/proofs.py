@@ -126,6 +126,7 @@ def main():
                                       "RattleWasm.Summary", "RattleWasm.SummaryCall", "RattleWasm.SummaryGuard",
                                       "RattleWasm.Cycle", "RattleWasm.Observation", "RattleWasm.Refusal",
                                       "RattleWasm.Timeline", "RattleWasm.ReplayRange", "RattleWasm.Protected",
+                                      "RattleWasm.Dirty", "RattleWasm.Delta", "RattleWasm.Incremental",
                                       "RattleWasm.PageBudget"}
     report = check(THEORY / "src", required, ROOT / "build/wasm/proofs/refinement.json")
     print(f"AnTT accepted {report['sums']['admitted']} declarations without holes or axioms.")
@@ -177,6 +178,10 @@ def main():
                   "select b (body right m) (body left m)", "statement")
     reject_change("machine", "Compute", "r.0, b ∷ r.1", "r.0, true ∷ r.1",
                   "record_check", diagnostic="NoProofFound")
+    reject_change("machine", "Dirty", "ranges (write r _ _ _) rs = r ∷ rs",
+                  "ranges (write r _ _ _) rs = rs", "preserve", diagnostic="NoProofFound")
+    reject_change("machine", "Delta", "cond (eqb id i) (r ∷ rs) rs",
+                  "cond (eqb id i) (range r.start (r.size - 1) ∷ rs) rs", "outside", diagnostic="NoProofFound")
     reject_change("machine", "Placement", "floor code 16 (active st f back)",
                   "floor code 0 (active st f back)", "inferred", diagnostic="NoProofFound")
     reject_change("machine", "Trap", "run code 7 (active st f back)",

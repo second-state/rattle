@@ -12,14 +12,13 @@ from RattleLanguage.Proofs.Options use bind_found, only_if_found
 from RattleMachine.Machine use State, running
 from RattleMachine.Thread use new_thread
 from RattleMemory.Memory use Block, new_block, static
+use RattleWasm.Dirty
+from RattleWasm.Dirty use Effect, grow, memory, write
 from RattleWasm.Entry use world
-from RattleWasm.Machine use Image, Stack, State as Wasm, active, invalid, step, stopped
-from RattleWasm.Memory use
-    Memory, copy, empty, extend, fill, fits, put, put_half, put_word, put_word128, put_word64
+from RattleWasm.Growth use retained
+from RattleWasm.Machine use Image, State as Wasm, active, step
+from RattleWasm.Memory use Memory, empty, extend, fits
 from RattleWasm.Mir use entry_call
-from RattleWasm.Module use
-    Instruction, memory_copy, memory_fill, memory_grow, memory_op, store128_with, store16_with,
-    store32_with, store64_with, store8
 from RattleWasm.Packed use Table
 from RattleWasm.Placement use Bases
 from RattleWasm.Replay use
@@ -30,7 +29,7 @@ from RattleWasm.ReplayMir use PolicyFor
 use RattleWasm.ReplayRange
 from RattleWasm.ReplayRange use cached, matches_prefix
 from RattleWasm.Serial use TraceMode
-from native.Bool use all_below, all_below_of_forall, eqb, leb, ltb, of_all_below
+from native.Bool use all_below, all_below_of_forall, leb, of_all_below
 from native.List use drop, take
 from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
@@ -53,11 +52,6 @@ abbrev pub placed : ℕ → (ℕ → Bytes) → List Description → State
 placed main read items =
     running [ new_thread (entry_call main) ] (record world { memory = blocks read 0 items })
 
-abbrev memory : Wasm → Memory
-memory (active st _ _) = st.memory
-memory (stopped st _) = st.memory
-memory invalid = empty 0
-
 mod _ (lo hi : ℕ) where
   abbrev Inside : ℕ → Type 0
   Inside q = (lo ≤ q) × (q < hi)
@@ -79,63 +73,17 @@ mod _ (lo hi : ℕ) where
     allow false _ _ = same
     allow true next ok = (next, ok refl)
 
-    pub away : (a n q : ℕ) → misses a n ≡ true → Inside q → leb a q && ltb q (a + n) ≡ false
-    away a n q clear inside = grind_qf only (clear, inside.0, inside.1)
-
-    diff : (a n q k : ℕ) → k < n → misses a n ≡ true → Inside q → eqb (a + k) q ≡ false
-    diff a n q k small clear inside = grind_qf only (small, clear, inside.0, inside.1)
-
-    pub old8 : (a x : ℕ) → misses a 1 ≡ true → Keeps m (put m a x)
-    old8 a x ok q inside =
-        let no : eqb a q ≡ false = grind_qf only (ok, inside.0, inside.1) in rw no refl
-
-    pub old16 : (a x : ℕ) → misses a 2 ≡ true → Keeps m (put_half m a x)
-    old16 a x ok q inside =
-        let no : eqb a q ≡ false = grind_qf only (ok, inside.0, inside.1) in
-        rw (diff a 2 q 1 omega ok inside, no) refl
-
-    pub old32 : (a x : ℕ) → misses a 4 ≡ true → Keeps m (put_word m a x)
-    old32 a x ok q inside =
-        let no : eqb a q ≡ false = grind_qf only (ok, inside.0, inside.1) in
-        rw (diff a 4 q 3 omega ok inside, diff a 4 q 2 omega ok inside,
-            diff a 4 q 1 omega ok inside, no)
-          refl
-
-    pub old_pages : (delta : ℕ) → leb hi (m.pages * 65536) ≡ true → Keeps m (extend m delta)
-    old_pages delta enough q inside =
-        let old : ltb q (m.pages * 65536) ≡ true = grind_qf only (enough, inside.1) in
-        rw old (choose (eqb delta 0) _)
-      where
-        choose : (b : Bool) (v : ℕ) → cond b v v ≡ v
-        choose true _ = refl
-        choose false _ = refl
-
-    abbrev change : Instruction → Stack → Update m
-    change (store8 off) (x ∷ p ∷ _) = let a = p + off in allow (misses a 1) (put m a x) (old8 a x)
-    change (store16_with _ off) (x ∷ p ∷ _) =
-        let a = p + off in allow (misses a 2) (put_half m a x) (old16 a x)
-    change (store32_with _ off) (x ∷ p ∷ _) =
-        let a = p + off in allow (misses a 4) (put_word m a x) (old32 a x)
-    change (store64_with _ off) (x ∷ p ∷ _) =
-        let a = p + off in
-        allow (misses a 8) (put_word64 m a x) λ ok q inside. rw (away a 8 q ok inside) refl
-    change (store128_with _ off) (x ∷ p ∷ _) =
-        let a = p + off in
-        allow (misses a 16) (put_word128 m a x) λ ok q inside. rw (away a 16 q ok inside) refl
-    change memory_fill (n ∷ x ∷ a ∷ _) =
-        allow (misses a n) (fill m a x n) λ ok q inside. rw (away a n q ok inside) refl
-    change memory_copy (n ∷ src ∷ a ∷ _) =
-        allow (misses a n) (copy m a src n) λ ok q inside. rw (away a n q ok inside) refl
-    change memory_grow (delta ∷ _) =
-        allow (leb hi (m.pages * 65536)) (extend m delta) (old_pages delta)
-    change _ _ = same
+    abbrev change : Effect m → Update m
+    change Dirty.same = same
+    change (write r next _ keep) =
+        allow (misses r.start r.size) next
+          λ ok q inside. keep q (grind_qf only (ok, inside.0, inside.1))
+    change (grow delta) =
+        allow (leb hi (m.pages * 65536)) (extend m delta)
+          λ enough q inside. retained m delta q (grind_qf only (enough, inside.1))
 
   abbrev propose : (s : Wasm) → Update (memory s)
-  propose (active st f _) = elim f.code [
-    | inst ∷ _ ↦ change st.memory (memory_op inst) f.stack
-    | [] ↦ same st.memory
-  ]
-  propose s = same (memory s)
+  propose s = change (memory s) (Dirty.propose s)
 
   mod _ (code : Image) where
     -- Both lists follow the same actual steps. At each position compare
