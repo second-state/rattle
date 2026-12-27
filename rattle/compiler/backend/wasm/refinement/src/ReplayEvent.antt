@@ -1,0 +1,132 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Synchronize at real calls, returns, loads and stores. Neither the branch
+-- taken nor the number of recursive calls is supplied by the witness.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from RattleDenotation.Operations use call as invoke, on_world, plain
+from RattleLanguage.MemoryOp use allocate_stack, load, map_pages, store
+from RattleLanguage.Value use Value, bool, int, ptr, to_bits, unit
+from RattleMachine.Thread use Thread, at_node
+from RattleTrees.Node use op, ret
+from RattleWasm.Machine use Frame, Image, Stack, defined
+from RattleWasm.Module use
+    Code, call, defined_locals, load32_with, load64_with, load8, return, store32_with, store64_with,
+    store8
+from RattleWasm.Packed use Table
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], reverse, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+
+-- Ordinary proc_exit commands visit main first, reserve index 2 for
+-- finish, then number the remaining projected functions from 3.
+abbrev helper : Table → ℕ → ℕ → Bool
+helper [] _ _ = false
+helper ((id, _) ∷ rest) index target =
+    cond (eqb index 3) (eqb id target) (helper rest (index - 1) target)
+
+abbrev linked : Table → ℕ → ℕ → Bool
+linked [] _ _ = false
+linked ((main, _) ∷ rest) index id = cond (eqb index 1) (eqb main id) (helper rest index id)
+
+abbrev word : Value → ℕ → Bool
+word (int t n) x = eqb (to_bits t n) x
+word (bool b) x = eqb (cond b 1 0) x
+word (ptr p) x = eqb p.address x
+word _ _ = false
+
+abbrev arguments : List Value → Stack → Bool
+arguments [] _ = true
+arguments (v ∷ rest) (x ∷ xs) = word v x && arguments rest xs
+arguments _ _ = false
+
+abbrev arity : Image → ℕ → ℕ → Bool
+arity image index count = elim (get_elem? image index) [
+  | some (defined n _ _ _) ↦ eqb n count
+  | some (defined_locals n _ _ _) ↦ eqb n count
+  | _ ↦ false
+]
+
+abbrev result : Value → Bool → Stack → Bool
+result unit false [] = true
+result v true (x ∷ _) = word v x
+result _ _ _ = false
+
+abbrev quiet : Code → Bool
+quiet (load8 _ ∷ _) = false
+quiet (load32_with _ _ ∷ _) = false
+quiet (load64_with _ _ ∷ _) = false
+quiet (store8 _ ∷ _) = false
+quiet (store32_with _ _ ∷ _) = false
+quiet (store64_with _ _ ∷ _) = false
+quiet (call _ ∷ _) = false
+quiet (return ∷ _) = false
+quiet [] = false
+quiet _ = true
+
+-- At load and store requests check the actual instruction, including the
+-- effective address from the operand stack after any i64 narrowing.
+abbrev read_at : Frame → ℕ → ℕ → Bool
+read_at f a width = elim f.stack [
+  | q ∷ _ ↦ elim f.code [
+    | load8 n ∷ _ ↦ eqb width 1 && eqb a (q + n)
+    | load32_with _ n ∷ _ ↦ eqb width 4 && eqb a (q + n)
+    | load64_with _ n ∷ _ ↦ eqb width 8 && eqb a (q + n)
+    | _ ↦ false
+  ]
+  | [] ↦ false
+]
+
+abbrev write_at : Frame → ℕ → ℕ → Bool
+write_at f a width = elim f.stack [
+  | _ ∷ q ∷ _ ↦ elim f.code [
+    | store8 n ∷ _ ↦ eqb width 1 && eqb a (q + n)
+    | store32_with _ n ∷ _ ↦ eqb width 4 && eqb a (q + n)
+    | store64_with _ n ∷ _ ↦ eqb width 8 && eqb a (q + n)
+    | _ ↦ false
+  ]
+  | _ ↦ false
+]
+
+-- A return with no caller halts MIR and starts the WASI exit routine.
+abbrev ready : Table → Image → Thread → Frame → Bool
+ready entries image (at_node (op (inr (invoke target args _)) _) _) f = elim f.code [
+  | call i ∷ _ ↦
+      linked entries i target.id && arity image i (length args) && arguments (reverse args) f.stack
+  | _ ↦ false
+]
+ready _ _ (at_node (ret v) (_ ∷ _)) f = elim f.code [
+  | return ∷ _ ↦ result v f.result f.stack
+  | _ ↦ false
+]
+ready _ _ (at_node (ret v) []) f = elim f.code [
+  | call i ∷ _ ↦ eqb i 2 && result v true f.stack
+  | _ ↦ false
+]
+ready _ _ (at_node (op (inl (on_world (plain (load p size _)))) _) _) f = read_at f p.address size
+ready _ _ (at_node (op (inl (on_world (plain (store p size _ _)))) _) _) f =
+    write_at f p.address size
+ready _ _ _ f = quiet f.code
+
+-- Each fresh allocation consumes exactly one placement. The MIR world
+-- validates size, alignment, liveness and provenance.
+pub data Action : Type 0 where
+  reject wait : Action
+  move : ℕ → List ℕ → Action
+
+abbrev allocate : List ℕ → Action
+allocate [] = reject
+allocate (base ∷ rest) = move base rest
+
+abbrev placed : Thread → List ℕ → Action
+placed (at_node (op (inl (on_world (plain (allocate_stack _ _)))) _) _) = allocate
+placed (at_node (op (inl (on_world (plain (map_pages _)))) _) _) = allocate
+placed _ = move 0
+
+abbrev pub decide : Table → Image → Thread → Frame → List Frame → List ℕ → Action
+decide entries code (at_node node ks) f back bases =
+    let t = at_node node ks in
+    cond (eqb (length ks) (length back))
+      (cond (ready entries code t f) (placed t bases) (cond (quiet f.code) wait reject)) reject

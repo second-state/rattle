@@ -1,0 +1,191 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Bounded execution of the two machines. The only hints are the bases
+-- of fresh allocations. A successful replay derives a simulation path.
+from Prim.Native.Nat use zero, suc, ℕ, ◌%◌, ◌+◌, ◌<◌
+from RattleDenotation.Program use Program
+from RattleLanguage.Options use all, bind, only_if
+from RattleLanguage.Proofs.Options use All, all_at, bind_found, only_if_found
+from RattleLanguage.Value use Byte, byte, uninit
+from RattleMachine.Machine use State, halted, running
+from RattleMemory.Memory use Block
+from RattleWasm.Command use ExecutionOf, initial, source, starts
+use RattleWasm.Entry
+from RattleWasm.Execution use Gives, exit_of, outcome
+from RattleWasm.Invariant use MemoryRelation
+from RattleWasm.LinearMemory use BlockImage, ByteImage
+from RattleWasm.Machine use Image, State as Wasm, active, run, step
+from RattleWasm.Memory use Memory, fits
+from RattleWasm.Packed use Table
+from RattleWasm.ReplayEvent use Action, decide, move, reject, wait
+from RattleWasm.ReplayMir use Advances, Separated, advance, advances
+from RattleWasm.Simulation use Path, allowed, completed, last, segment, simulate_path
+from RattleWasm.Status use expected
+from native.Bool use all_below, eqb, leb, of_all_below
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use refl, subst, ◌≡◌
+
+abbrev matches : Byte → ℕ → Bool
+matches uninit _ = true
+matches (byte n _) value = eqb value (n % 256)
+
+represents : (b : Byte) (x : ℕ) → matches b x ≡ true → ByteImage b x
+represents uninit _ _ = tt
+represents (byte _ _) _ ok = grind_qf
+
+abbrev same_byte : Memory → Block → ℕ → Bool
+same_byte mem b i = let q = b.addresses.start + i in matches (b.contents q) (mem.contents q)
+
+abbrev present : Memory → Block → Bool
+present mem b =
+    cond b.live
+      (fits mem b.addresses.start b.addresses.size
+        && elim b.holes [ [] ↦ all_below b.addresses.size (same_byte mem b) | _ ∷ _ ↦ false ])
+      true
+
+blocks : (mem : Memory) (bs : List Block)
+    → all (present mem) bs ≡ true
+    → All (λ b. b.live ≡ true → BlockImage b mem) bs
+blocks _ [] _ = tt
+blocks mem (b ∷ rest) ok =
+    let checked : present mem b ≡ true = grind_qf only ok in
+    (λ live.
+        let good = rw live at checked in
+        let no_holes : b.holes ≡ [] = grind_qf only good in
+        let valid : all_below b.addresses.size (same_byte mem b) ≡ true =
+          grind_qf only (good, no_holes) in
+        record {
+          fits = grind_qf only good;
+          no_holes = no_holes;
+          bytes = λ i small.
+              represents (b.contents (b.addresses.start + i)) (mem.contents (b.addresses.start + i))
+                (of_all_below b.addresses.size (same_byte mem b) valid i small);
+        },
+      blocks mem rest (grind_qf only ok))
+
+abbrev sync : State → Memory → Bool
+sync (running _ w) mem = leb mem.pages 65536 && all (present mem) w.memory
+sync _ _ = false
+
+image_at : (m : State) (s : Wasm)
+    → Separated m
+    → (elim s [ active st _ _ ↦ sync m st.memory | _ ↦ false ]) ≡ true
+    → MemoryRelation m s
+image_at (running ts w) (active st f back) apart ok =
+    let mem = st.memory in
+    let has = blocks mem w.memory (grind_qf only ok) in
+    record {
+      image = record {
+        page_limit = grind_qf only ok;
+        blocks = λ i b. all_at (λ b. b.live ≡ true → BlockImage b mem) w.memory i b has;
+      };
+      disjoint = apart;
+    }
+image_at _ (active _ _ _) _ bad = absurd (false≢true bad)
+image_at _ _ _ bad = absurd (false≢true bad)
+
+abbrev action : Table → Image → List ℕ → State → Wasm → Action
+action entries code bases (running [ t ] _) (active _ f back) = decide entries code t f back bases
+action _ _ _ (halted _ _) _ = wait
+action _ _ _ _ _ = reject
+
+abbrev Next : Type 0
+Next = List ℕ → State → Option State
+
+abbrev follow : Program → Bool → List ℕ → State → Wasm → Next → Action → Option State
+follow _ true bases m _ next wait = next bases m
+follow p _ _ m (active st _ _) next (move base rest) =
+    bind (only_if (sync m st.memory) tt) λ _. bind (advance p base m) (next rest)
+follow _ _ _ _ _ _ _ = none
+
+-- Only a previous segment can pay for a delay. At the initial state the
+-- first Wasm step must coincide with the first real MIR scheduling step.
+abbrev pub replay : Program → Table → Image → ℕ → Bool → List ℕ → State → Wasm → Option State
+replay _ _ _ zero _ [] m _ = some m
+replay _ _ _ zero _ (_ ∷ _) _ _ = none
+replay p entries code (suc n) delay bases m s =
+    let next : Next = λ bs a. replay p entries code n true bs a (step code s) in
+    follow p delay bases m s next (action entries code bases m s)
+
+abbrev pub Pending : Program → Image → Bool → State → Wasm → Type 0
+Pending p code true m s = (d : ℕ) × Path p code m (run code d s)
+Pending p code false m s = Path p code m s
+
+here : {p : Program} {code : Image} {m : State} {s : Wasm} (delay : Bool)
+    → Path p code m s
+    → Pending p code delay m s
+here false path = path
+here true path = (0, path)
+
+-- One delayed Wasm instruction increases the delay by one. A scheduling
+-- step discharges the delay of the tail and restores the memory relation.
+mod _ (p : Program) (code : Image) (bases : List ℕ) (m end : State) where
+  extend : (s : Wasm) (delay : Bool) (next : Next) (a : Action)
+      → Separated m
+      → follow p delay bases m s next a ≡ some end
+      → ((bs : List ℕ) (x : State)
+          → Separated x
+          → next bs x ≡ some end
+          → Pending p code true x (step code s))
+      → Pending p code delay m s
+  extend s true next wait apart ok tail = let more = tail bases m apart ok in (suc more.0, more.1)
+  extend (active st f back) delay next (move base rest) apart ok tail =
+      let check = sync m st.memory in
+      let guard = bind_found (only_if check tt) (λ _. bind (advance p base m) (next rest)) ok in
+      let good = (only_if_found check tt guard.1).0 in
+      let result = bind_found (advance p base m) (next rest) guard.2 in
+      let proof = subst (Advances p m) result.1 (advances p base m) in
+      let more = tail rest result.0 (proof.1 apart) result.2 in
+      here delay (
+        segment {after = result.0} (image_at m (active st f back) apart good) proof.0 more.0 more.1)
+  extend _ _ _ _ _ bad _ = absurd (none-ne-some end bad)
+
+-- Prepend an arbitrary replayed prefix to a proof of the remaining run.
+pub prepend :
+    (p : Program) (entries : Table) (code : Image) (ticks : ℕ) (delay : Bool) (bases : List ℕ)
+    (m : State) (s : Wasm) (end : State)
+    → Separated m
+    → replay p entries code ticks delay bases m s ≡ some end
+    → Path p code end (run code ticks s)
+    → Pending p code delay m s
+prepend p _ code zero delay [] m s end _ same tail =
+    here delay (rw (some-injective m end same) tail)
+prepend _ _ _ zero _ (_ ∷ _) _ _ end _ bad _ = absurd (none-ne-some end bad)
+prepend p entries code (suc n) delay bases m s end apart ok tail =
+    let later = step code s in
+    extend p code bases m end s delay (λ bs x. replay p entries code n true bs x later)
+      (action entries code bases m s) apart ok
+      λ bs x d accepted. prepend p entries code n true bs x later end d accepted tail
+
+gives : (top n : ℕ) → Gives (some (expected top n)) n
+gives _ zero = refl
+gives _ (suc _) = refl
+
+pub prove : (entries : Table) (main stack : ℕ) (code : Image) (start n ticks : ℕ) (bases : List ℕ)
+    → n < 256
+    → let src = source entries main stack in
+      let entry = initial code start stack in
+      replay src.program entries code ticks false bases (Entry.initial main) entry ≡ some (last n)
+      → outcome (run code ticks entry) ≡ some (expected (1024 + stack) n)
+      → (exec : ExecutionOf src stack code start ticks) × (exec.code ≡ n)
+prove entries main stack code start n ticks bases bound checked observed =
+    let src = source entries main stack in
+    let entry = initial code start stack in
+    let end = run code ticks entry in
+    let exit = exit_of end n (rw observed (gives (1024 + stack) n)) in
+    let path =
+      prepend src.program entries code ticks false bases (Entry.initial main) entry (last n)
+        (λ _ _ _ has _. absurd (false≢true has)) checked (completed bound exit) in
+    let sim = simulate_path src code entry (Entry.initial main) (starts entries main stack) path in
+    (record {
+      code = n;
+      byte_code = bound;
+      reaches = exit;
+      observed = observed;
+      simulation = sim;
+      explains = allowed sim ticks n exit;
+      all_exits = allowed sim;
+    },
+      refl)

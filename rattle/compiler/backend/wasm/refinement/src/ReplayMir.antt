@@ -1,0 +1,114 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Replay the serial thread of the real MIR machine. A hint chooses storage
+-- for a fresh allocation. Code, operands, continuations and load results all
+-- come from the program, the denotation and the current world.
+from Prim.Native.Nat use zero, ℕ, ◌<◌
+from RattleDenotation.Operations use on_world, plain, reserve
+from RattleDenotation.Program use Program, enter
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp, allocate_stack, map_pages
+from RattleMachine.History use History, record_access
+from RattleMachine.Machine use State, halted, halts, is_asleep, moves, performs, returned, running
+from RattleMachine.Thread use
+    Caller, Computation, Thread, at_node, calls, chooses, reserves, returns
+from RattleMachine.World use World, perform, plain_access
+from RattleMemory.Memory use MemoryChoice, perform_memory
+from RattleMemory.Proofs.Memory use Disjoint, IfDone, if_done-bind, stays_disjoint
+from RattleMemory.Result use Result, done
+from RattleTrees.Node use choose, fin, op, ret
+from RattleTrees.Tree use root
+from RattleWasm.Simulation use Move, schedule
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use refl, subst, ◌≡◌
+
+pub silent : 0 < 1
+silent = omega
+
+abbrev pub Separated : State → Type 0
+Separated (running _ w) = Disjoint w.memory
+Separated (halted _ _) = Unit
+
+abbrev pub Advances : Program → State → Option State → Type 0
+Advances p m (some next) = Move p m next × (Separated m → Separated next)
+Advances _ _ none = Unit
+
+abbrev placement : (o : MemoryOp) → ℕ → MemoryChoice o
+placement (allocate_stack _ _) base = base
+placement (map_pages _) base = some base
+placement _ _ = tt
+
+abbrev resume : {A : Type 0} → (A → Computation) → List Caller → Result (A × World) → Option State
+resume k ks (done (a, after)) = some (running [ at_node (root (k a)) ks ] after)
+resume _ _ _ = none
+
+mod _ (p : Program) (w : World) (o : MemoryOp) (c : MemoryChoice o) where
+  -- Extract the memory update from the successful world operation. The
+  -- history check in perform is required even for a single thread.
+  preserves :
+      Disjoint w.memory
+      → IfDone (perform p.declarations.target 0 (plain o) c w) λ pair. Disjoint pair.1.memory
+  preserves prior =
+      let t = p.declarations.target in
+      let good = λ (pair : MemoryAnswer o × World). Disjoint pair.1.memory in
+      if_done-bind good (perform_memory t o c w.memory) _ λ pair step.
+        let recorded = elim (plain_access o pair.0) as (λ _. Result History) [
+          | none ↦ done w.history
+          | some a ↦ record_access 0 a w.history
+        ] in
+        if_done-bind good recorded _ λ _ _. stays_disjoint t o c w.memory pair.1 pair.0 step prior
+
+  performed : (k : MemoryAnswer o → Computation) (ks : List Caller)
+      → is_asleep w 0 ≡ false
+      → Advances p
+          (running [ at_node (op (inl (on_world (plain o))) k) ks ] w)
+          (resume k ks (perform p.declarations.target 0 (plain o) c w))
+  performed k ks awake = go (perform p.declarations.target 0 (plain o) c w) refl
+    where
+      go : (r : Result (MemoryAnswer o × World))
+          → perform p.declarations.target 0 (plain o) c w ≡ r
+          → Advances p (running [ at_node (op (inl (on_world (plain o))) k) ks ] w) (resume k ks r)
+      go (done (answer, after)) ok = (schedule awake (performs (plain o) k ks c answer after ok),
+          λ prior. subst (λ r. IfDone r λ pair. Disjoint pair.1.memory) ok (preserves prior))
+      go _ _ = tt
+
+mod _ (p : Program) (base : ℕ) (w : World) where
+  abbrev dispatch : Thread → Option State
+  dispatch (at_node (op (inr fn) k) ks) = some (running [ at_node (root (enter p fn)) (k ∷ ks) ] w)
+  dispatch (at_node (op (inl (reserve _)) k) ks) = some (running [ at_node (root (k tt)) ks ] w)
+  dispatch (at_node (op (inl (on_world (plain o))) k) ks) =
+      resume k ks (perform p.declarations.target 0 (plain o) (placement o base) w)
+  dispatch (at_node (choose (fin zero) k) ks) =
+      some (running [ at_node (root (k (0, silent))) ks ] w)
+  dispatch (at_node (ret v) (k ∷ ks)) = some (running [ at_node (root (k v)) ks ] w)
+  dispatch (at_node (ret v) []) = some (halted (returned v) w.trace)
+  dispatch _ = none
+
+  sound : (t : Thread) → is_asleep w 0 ≡ false → Advances p (running [ t ] w) (dispatch t)
+  sound (at_node (op (inr fn) k) ks) awake = (schedule awake (moves (calls fn k ks)), λ d. d)
+  sound (at_node (op (inl (reserve room)) k) ks) awake =
+      (schedule awake (moves (reserves room k ks)), λ d. d)
+  sound (at_node (op (inl (on_world (plain o))) k) ks) awake =
+      performed p w o (placement o base) k ks awake
+  sound (at_node (choose (fin zero) k) ks) awake =
+      (schedule awake (moves (chooses (fin 0) k ks (0, silent))), λ d. d)
+  sound (at_node (ret v) (k ∷ ks)) awake = (schedule awake (moves (returns v k ks)), λ d. d)
+  sound (at_node (ret v) []) awake =
+      (schedule awake (halts (at_node (ret v) []) (returned v) refl), λ _. tt)
+  sound _ _ = tt
+
+abbrev pub advance : Program → ℕ → State → Option State
+advance p base (running [ t ] w) = cond (is_asleep w 0) none (dispatch p base w t)
+advance _ _ _ = none
+
+pub advances : (p : Program) (base : ℕ) (m : State) → Advances p m (advance p base m)
+advances p base (running [ t ] w) = check (is_asleep w 0) refl
+  where
+    check : (b : Bool)
+        → is_asleep w 0 ≡ b
+        → Advances p (running [ t ] w) (cond b none (dispatch p base w t))
+    check true _ = tt
+    check false awake = sound p base w t awake
+advances _ _ _ = tt

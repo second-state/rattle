@@ -16,9 +16,9 @@ The general path targets the output of [ordinary codegen](../src/lib.rt). Both t
 
 For any positive access size, `store_matches` proves that MIR's `perform_memory` succeeds and preserves the state image given a matching Wasm `StoreEffect`. That effect specifies the new bytes, the unchanged bytes outside the interval and the unchanged page count. Disjointness protects neighboring live blocks. MIR's `stays_disjoint` proves the updated memory still has that property. `pointer_after_store` recovers the pointer for a subsequent access. The transition model now covers one-, four- and eight-byte little-endian accesses, with the eight-byte computed write exercised in `Checks.antt`.
 
-`PointerOffset.antt` now covers the computed-address bridge. `offset_pointer_image` shifts a represented pointer to any in-block subrange while preserving its block ID, provenance, liveness and byte relation. `effective_address` and `offset_effective_address` show that a positive access which fits memory32 cannot wrap when the compiler lowers the exact MIR address through `i32.wrap_i64`. `ByteAccess.antt` exposes the same bridge through `computed_write` and `computed_read`, which reuse the ordinary transition rules after deriving the shifted image and exact effective address. `WideWord.antt` extends the byte-image and store-effect lemmas to eight-byte little-endian accesses, and `ByteAccess` accepts that width alongside bytes and words. `Wide.antt` adds machine execution for `i64.extend_i32_u`, `i64.const`, `i64.add`, `i64.shl`, `i64.or`, `i32.wrap_i64` and eight-byte loads and stores. It evaluates the complete computed-array body, including frame allocation, initialization, dynamic store and dynamic load, to the returned byte. `DynamicMir.antt` now extracts the matching denotational request sequence for that generic packed fixture, including the eight-byte initialization, computed byte store and load, stack release and return. `Checks.antt` pairs those bridges with a projected plain-Rattle array function whose packed MIR contains an independently computed index and dynamic `Element` places. The MIR-to-Wasm state simulation, raw-pointer and general address rules remain open.
+[PointerOffset.antt](src/PointerOffset.antt) shifts a represented pointer to any in-block subrange, preserving the block ID, provenance, liveness and byte relation. For a positive access that fits memory32, narrowing the address through `i32.wrap_i64` preserves it exactly. [ByteAccess.antt](src/ByteAccess.antt) applies the read and write rules to these shifted pointers. [WideWord.antt](src/WideWord.antt) extends them to eight-byte little-endian accesses.
 
-`tests/wasm/machine.py` compiles a small plain-Rattle array program with `next = at + 1`, projects its packed MIR, checks the strict `usize` addition and two `i32.wrap_i64` conversions around the byte store and load, and runs it in interpreter, JIT and AOT modes. The payload is checked against the AnTT decoder fixture, so the projection and Wasm lowering are tied to the same source. `Wide.antt` now executes the corresponding body in the Wasm machine model, including its i64 address calculation and eight-byte zero initialization. The same module image can run through `_start`, `finish` and `proc_exit`, and the typed local declaration vector is checked independently.
+[Wide.antt](src/Wide.antt) evaluates the array initialization, both computed addresses and the exit path. [DynamicMir.antt](src/DynamicMir.antt) checks the corresponding MIR requests and replays the packed entry. The [integration test](../../../../tests/wasm/machine.py) checks that the array fixture has the same packed payload and typed Wasm image as an ordinary build, then [certifies the whole command](#replaying-a-compiled-command).
 
 For a pointer spanning a whole live stack block, `free_matches` proves that MIR releases it and preserves the state image with unchanged Wasm memory. MIR keeps the dead block at its original index. Given a pointer into any other block, `pointer_after_free` preserves its provenance, bounds and byte relation across this release.
 
@@ -193,7 +193,29 @@ The [integration test](../../../../tests/wasm/machine.py) checks concrete execut
 | 4 | 32 | 38 | Trap before reaching the leaf |
 | 4 | 65,536 | 148 | Normal return after an intermediate miss |
 
-This command family uses nullary functions with one direct child per caller and a fixed frame layout. Branching call trees and recursive calls remain open. The computed-address fixture now has a machine execution proof, while its general MIR simulation and pointer narrowing rules remain open.
+This inductive bound applies to nullary functions with one direct child per caller and a fixed frame layout.
+
+### Replaying a compiled command
+
+[Replay.antt](src/Replay.antt) proves a single rule for finite, pure, single-threaded executions. Given the projected table, the module image and an instruction budget, the only execution hints are the addresses of fresh allocations in order. The proof checks the expected byte and termination separately. No hint chooses a branch, supplies a loaded value, selects a callee or specifies a synchronization step.
+
+- [ReplayMir.antt](src/ReplayMir.antt) uses the real MIR entry, continuations, silent loop choices and world operations. Every successful step is a scheduled move of the awake thread. The world checks memory access history and the proof preserves disjointness of live blocks.
+- [ReplayEvent.antt](src/ReplayEvent.antt) checks call depth, projected target, arity, arguments in operand-stack order and return values. For each load or store it checks the direction, width and effective address including the instruction offset. A delay before the next MIR move cannot cross a call, return or memory instruction. The initial move admits no delay.
+- At each synchronization point the proof checks the page bound, every live block's bounds and absence of holes, and all initialized bytes. `prepend` turns any accepted prefix and a proof of its continuation into a simulation path, absorbing a finite delay into the preceding segment. `prove` gives bounded progress and a fair MIR explanation for every successful exit at any fuel.
+- The certificate checks every packed function against the compiler's MIR semantics and re-encodes the complete module, including inactive functions. The test checks the step immediately before termination and compares the result with WasmEdge interpreter, JIT and AOT.
+
+| Compiled entry | Stack bytes | First terminal step | Exit |
+|---|---:|---:|---:|
+| Array with index `1 + 1` or `1 + 6` | 64 | 101 | 42 |
+| Zero store and load at index 7 | 64 | 104 | 0 |
+| Two live caller blocks, recursive base case | 64 | 89 | 42 |
+| Same branch with two self calls | 64 | 147 | 42 |
+| Alternate branch calling a different helper | 64 | 63 | 38 |
+| Seven loop iterations with two-argument helpers | 32 | 314 | 42 |
+
+Each branching module includes both arms. One uses a loaded word as the argument of a recursive call. The other calls a separate function. Both paths reload a live caller byte after the call. The tests cross builds with different computed indices or recursive arguments, shift an all-zero array, overlap allocations and edit an unused function. All of these changes preserve the sample exit and must fail the corresponding proof.
+
+Replay covers a concrete run of each closed command. The general theorem is conditional on successful replay and a matching machine outcome. It assumes the ordinary `proc_exit` layout and projected function order. Missing or extra placements, unsupported operations and exhausted fuel before termination cannot establish the certificate. Universal bounds for arbitrary recursion, arbitrary raw pointers, effects and nontermination remain open.
 
 ### Checking a complete scalar command
 
@@ -216,7 +238,7 @@ For a single `count(n)` followed by a join, the bound is `34 * n + 79` steps. Fo
 
 A zero result restores the stack pointer and returns normally. A nonzero byte reaches the host exit unchanged. For any fuel, a successful exit has a matching fair MIR execution under `RattleBehavior.Allows`. The bound proves progress even if no earlier fuel reaches an exit. A separate Wasm theorem shows that below 32 bytes the guard in `main` or its callee traps within 21 steps. No successful MIR exit is claimed for a trap. The tests distinguish a stack trap from `proc_exit(134)` using the model outcome and WasmEdge diagnostics, since both give process status 134.
 
-[File.antt](src/File.antt) checks a whole file using the same image, stack size and entry index as the simulation. WABT proposes the functions, names and disassembly. AnTT derives the function section from the parameter counts and result flags, checks the five-signature type section, the single `proc_exit` import, table, memory, globals and exports, and re-encodes all bodies and the name section. The proof assumes a validated module and faithful instantiation. The encoder currently covers this scalar layout only. General linking and loading remain open.
+[File.antt](src/File.antt) checks a whole file using the same image, stack size and entry index as the simulation. WABT proposes the functions, names and disassembly. AnTT interns i32 signatures in discovery order, encodes the type and function sections, checks the single `proc_exit` import, table, memory, globals and exports, and re-encodes all bodies with their grouped i32/i64 locals and the name section. The proof assumes a validated module and faithful instantiation. Additional imports, data segments and general linking remain open.
 
 Run `python3 -B tests/wasm/machine.py` from `rattle/` after building the Wasm compiler and AnTT. The test checks single and chained calls, all three return forms, wrapping across the `u32` boundary and a two-page memory. It checks the trap theorem with 0 and 16 bytes of stack. WasmEdge interpreter, JIT and AOT executions must agree with the model. The test pairs changed MIR with original Wasm and vice versa, and separately alters an intermediate operand, a tee destination, memory size, exit routine and custom sections. Every change preserves the observed status for the sample input 2 and must break the expected proof. This test generates its own certificates. It leaves the public `verify-mir` and `recheck-mir` commands unchanged.
 
@@ -318,16 +340,17 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] [Check two live slots in one compiled frame](#checking-two-live-stack-slots), including four-byte stores and a load at offset 4, preservation of a neighboring byte and both outcomes of a full-word comparison.
 - [x] [Preserve a live caller byte and its pointer](#keeping-a-caller-pointer-across-a-nested-call) across a direct call that allocates, overwrites, reads and releases a separate stack block.
 - [x] [Preserve multiple live caller blocks](#preserving-live-blocks-across-a-chain-of-calls) across finite chains of direct calls. Prove the stack requirement, execution bound and short-stack trap by induction.
-- [ ] Compose multiple allocations per caller with branching call trees and recursive calls.
+- [x] [Replay a frame with multiple allocations](#replaying-a-compiled-command) across branches and recursive direct calls, including a computed exit byte.
 - [x] Relate the dynamic array place in the projected fixture to Wasm effective addresses and prove when its in-block offset preserves the access. General computed places, raw pointers and arbitrary address expressions remain open.
-- [x] Exercise one independently computed `usize` index operand in the projected fixture.
+- [x] Exercise two independently computed `usize` operands in the projected fixture and carry their strict addition into the dynamic `Element` address.
 - [x] Execute the computed-array body in the Wasm machine model, including the minimal i64 address instruction subset.
 - [x] Extract the computed-array fixture's complete MIR request sequence through its stack release and return.
 - [x] Extend the memory transition model with eight-byte little-endian store and load effects.
 - [x] Exercise an eight-byte computed-pointer store through the generic `ByteAccess` transition.
-- [ ] Allow independently computed operands, branching between calls and computed exit bytes.
+- [x] Certify the complete dynamic-array run from the compiler's packed MIR to the exact Wasm file, including the computed byte returned to the host.
+- [x] Link a variable function list with i32 signatures and mixed locals into the full `proc_exit` binary. Check the code of both branches on each build.
+- [ ] Generalize the bounds for branching and recursive calls beyond individual terminating executions.
 - [ ] Connect heap allocation and data segments to ordinary compiled commands.
-- [ ] Link the general function list to the full binary.
 - [ ] Define how traps, resource refusals, divergence and scheduling relate to MIR. Restrict claims to supported programs until the serial scheduler can justify the required progress properties.
 
 ## Reproduce the checks

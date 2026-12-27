@@ -1,66 +1,48 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- Denotational request skeleton for the projected computed-index fixture.
--- This keeps the pure index calculations between the two memory requests
--- explicit, so the machine execution certificate can be joined to the MIR
--- request path instead of remaining a codegen-only check.
+-- Pin each request of the projected computed-index function, then replay
+-- the packed program from its real entry against the complete command.
 from RattleDenotation.Denotation use run_function
 from RattleDenotation.Context use Context
-from RattleDenotation.Operations use Call, Op, on_memory, on_world, plain
+from RattleDenotation.Operations use on_memory
 from RattleIntegers.Integer use pos
 from RattleLanguage.Bytes use Bytes, number_bytes
 from RattleLanguage.Layout use layout_of
 from RattleLanguage.MemoryOp use allocate_stack, free_stack, load as read, store as write
 from RattleLanguage.Options use repeat
 from RattleLanguage.Syntax use Ty, u8
-from RattleLanguage.Types use a_const, array_of, scalar
 from RattleLanguage.Target use little_endian
+from RattleLanguage.Types use a_const, array_of, scalar
 from RattleLanguage.Value use Pointer, Value, aggregate, int, no_provenance, to_values, uninit
 from RattleMachine.Thread use Computation
 from RattleMemory.Memory use pointer_into
-from RattleTrees.Node use Node, fault, op, ret, ◌⊕◌
+from RattleTrees.Node use op, ret
 from RattleTrees.Proofs.Tree use pure-bind, root-bind, root-node
-from RattleTrees.Tree use node, root
+from RattleTrees.Tree use root
 from RattleWasm.CallSite use context
-from RattleWasm.Checks use dynamic_function
-from RattleWasm.Command use source
+from RattleWasm.Checks use dynamic_function, dynamic_payload
+from RattleWasm.Command use initial, source
+use RattleWasm.Entry
 from RattleWasm.PointerOffset use pointer_offset
+from RattleWasm.Replay use replay
+from RattleWasm.Simulation use last
+from RattleWasm.SlotMir use after_alloc, after_free, after_load, after_store
+from RattleWasm.Wide use dynamic_image
+from std.Bool use false
 from std.List use [], ◌∷◌
 from std.Logic use inl
 from std.Option use none, some
 from std.Path use ◌≡◌
 
-abbrev pub Top : Type 0
-Top = Node (Op ⊕ Call) Value Computation
-
--- The packed fixture is generic.  Instantiate its type and const terms before
--- running the denotation, otherwise the unresolved array local correctly
--- faults during `with_storage` instead of producing the allocation request.
+-- The entry has no generic parameters. Its local types refer to the
+-- three terms that enter instantiates before the first allocation.
 abbrev dynamic_context : Context
-dynamic_context = context (source [] 0 0).program [
-    some (scalar (Ty.int u8)),
-    some (a_const 8),
-    some (array_of (scalar (Ty.int u8)) 8)
-]
+dynamic_context =
+    context (source [] 0 0).program
+      [ some (scalar (Ty.int u8)), some (a_const 8), some (array_of (scalar (Ty.int u8)) 8) ]
 
 abbrev pub body : Computation
 body = run_function dynamic_context dynamic_function []
-
-abbrev pub after_alloc : Top → Pointer → Computation
-after_alloc (op (inl (on_world (plain (allocate_stack _ _)))) k) = k
-after_alloc _ = λ _. node fault
-
-abbrev pub after_store : Top → Unit {0} → Computation
-after_store (op (inl (on_world (plain (write _ _ _ _)))) k) = k
-after_store _ = λ _. node fault
-
-abbrev pub after_load : Top → Bytes → Computation
-after_load (op (inl (on_world (plain (read _ _ _)))) k) = k
-after_load _ = λ _. node fault
-
-abbrev pub after_free : Top → Unit {0} → Computation
-after_free (op (inl (on_world (plain (free_stack _ _)))) k) = k
-after_free _ = λ _. node fault
 
 abbrev pub reserve_array : Pointer → Computation
 reserve_array = after_alloc (root body)
@@ -72,15 +54,15 @@ abbrev dynamic_pointer : Pointer
 dynamic_pointer = pointer_into 0 1072
 
 abbrev array_zero_value : Value
-array_zero_value = aggregate (array_of (scalar (Ty.int u8)) 8) 0
-  (to_values (repeat 8 (int u8 (pos 0))))
+array_zero_value =
+    aggregate (array_of (scalar (Ty.int u8)) 8) 0 (to_values (repeat 8 (int u8 (pos 0))))
 
 abbrev array_zero : Bytes
 array_zero = elim (layout_of dynamic_context.declarations (array_of (scalar (Ty.int u8)) 8)) [
   | some layout ↦ elim (layout.encode 0 array_zero_value) [
-      | some bytes ↦ bytes
-      | none ↦ λ _. uninit
-    ]
+    | some bytes ↦ bytes
+    | none ↦ λ _. uninit
+  ]
   | none ↦ λ _. uninit
 ]
 
@@ -124,3 +106,14 @@ frees_array = simp (pure-bind, root-bind, root-node)
 
 pub returns_byte : root (after_byte_free tt) ≡ ret (int u8 (pos 42))
 returns_byte = simp (pure-bind, root-bind, root-node)
+
+array_replay :
+    let entries = [ (0, dynamic_payload) ] in
+    replay
+      (source entries 0 64).program
+      entries dynamic_image 101 false
+      [ 1072 ]
+      (Entry.initial 0)
+      (initial dynamic_image 3 64)
+    ≡ some (last 42)
+array_replay = simp (pure-bind, root-bind, root-node)

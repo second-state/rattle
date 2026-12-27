@@ -60,14 +60,14 @@ UNFOLDING = """unfolding File.read_all Format.◌>>=◌ Format.return Format.fai
     Parser.one_of Parser.counted_bytes Parser.list Parser.raw Parser.items Nesting.nested Bodies.body_of
     Shapes.function Shapes.entry Shapes.generics Shapes.term Shapes.ty Shapes.int_ty Shapes.statement
     Shapes.rvalue Shapes.operand Shapes.binary_op Shapes.mode Shapes.function_ref
-    Shapes.place Shapes.projection
+    Shapes.place Shapes.projection Shapes.intrinsic
     Grammar.function Grammar.entry Grammar.generics Grammar.term Grammar.ty Grammar.int_ty Grammar.statement
     Grammar.rvalue Grammar.operand Grammar.binary_op Grammar.mode Grammar.function_ref
-    Grammar.place Grammar.projection"""
+    Grammar.place Grammar.projection Grammar.intrinsic"""
 
 
 def literal(data):
-    return f"[ {', '.join(map(str, data))} ]"
+    return "[ " + ", ".join(map(str, data)) + " ]" if data else "[]"
 
 
 def alignment(table):
@@ -83,7 +83,7 @@ aligned = {proof}
 """
 
 
-def expect_failure(theory, lemma, *dependent):
+def expect_failure(theory, lemma, *dependent, diagnostic="TypeMismatch"):
     """Require the exact rejection and the resulting chain of skipped proofs."""
     result = subprocess.run([ANTT, "report", "--no-cache", theory], stdout=subprocess.PIPE)
     report = json.loads(result.stdout)
@@ -91,7 +91,7 @@ def expect_failure(theory, lemma, *dependent):
     failures = {d["name"]: (d["status"], [e["kind"] for e in d["errors"]],
                             d["depends_on_unadmitted"])
                 for d in proof["declaration_reports"] if d["status"] in ("rejected", "skipped")}
-    expected = {lemma: ("rejected", ["TypeMismatch"], [])}
+    expected = {lemma: ("rejected", [diagnostic], [])}
     for parent, child in zip((lemma, *dependent), dependent):
         expected[child] = ("skipped", ["DependsOnUnadmitted"], [parent])
     if (result.returncode != 1 or report["verdict"] != "rejected:user"

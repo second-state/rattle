@@ -55,7 +55,7 @@ typed_locals groups = leb 4 128 (length groups) ++ local_entries groups
 
 pub data Instruction : Type 0 where
   discard unreachable nop block loop if_then otherwise end_block return : Instruction
-  sub add mul lt_u ne eq eqz : Instruction
+  sub add mul and32 lt_u ne eq eqz : Instruction
   br br_if call local_get local_set local_tee global_get global_set const : ℕ → Instruction
   -- The compiler keeps pointer values in i64 until the final Wasm32
   -- conversion.  These constructors are the minimal wide subset needed by
@@ -78,17 +78,11 @@ load64 = load64_with align8
 abbrev pub store64 : ℕ → Instruction
 store64 = store64_with align8
 
--- A negative i32 uses the shortest signed encoding of its bit pattern.
+-- Encode the one's complement of a negative i32 or i64, stopping once
+-- the remaining bits fit the signed payload of the final byte.
 abbrev negative : (more n : ℕ) → Bytes
 negative zero n = [ 127 - n ]
 negative (suc more) n = cond (ltb n 64) [ 127 - n ] ((255 - n % 128) ∷ negative more (n / 128))
-
--- Signed LEB128 for an i64 bit pattern.  The 9-byte budget is enough for
--- every 64-bit value, including the sign bit at 2^63.
-abbrev negative64 : (more n : ℕ) → Bytes
-negative64 zero _ = [ 127 ]
-negative64 (suc more) n = cond (ltb n 64) [ 127 - n ]
-  ((255 - n % 128) ∷ negative64 more (n / 128))
 
 abbrev pub Code : Type 0
 Code = List Instruction
@@ -120,7 +114,7 @@ opcode (local_tee n) = 34 ∷ leb 4 128 n
 opcode (global_get n) = 35 ∷ leb 4 128 n
 opcode (global_set n) = 36 ∷ leb 4 128 n
 opcode (const64 n) = 66 ∷ cond (ltb n 9223372036854775808)
-  (leb 9 64 n) (negative64 8 (18446744073709551615 - n))
+  (leb 9 64 n) (negative 9 (18446744073709551615 - n))
 opcode add64 = [ 124 ]
 opcode shl64 = [ 134 ]
 opcode or64 = [ 132 ]
@@ -140,6 +134,7 @@ opcode lt_u = [ 73 ]
 opcode add = [ 106 ]
 opcode sub = [ 107 ]
 opcode mul = [ 108 ]
+opcode and32 = [ 113 ]
 
 abbrev pub encode : List Instruction → Bytes
 encode [] = [ 11 ]

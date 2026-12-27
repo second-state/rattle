@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compare the i32 model with ordinary codegen and three WasmEdge execution modes."""
+"""Compare the machine model with ordinary codegen and three WasmEdge execution modes."""
 
 from dataclasses import dataclass
+from itertools import groupby
 import json
 from pathlib import Path
 import re
@@ -14,7 +15,7 @@ from finish import run_modes
 from imports import module_imports
 
 sys.path.insert(0, str(ROOT / "compiler/cli/wasm"))
-from checker import SCALAR, check
+from checker import SCALAR, SIMULATION, check
 import reference
 
 
@@ -40,28 +41,29 @@ fn main() -> u8 {
 DYNAMIC_POINTER_SOURCE = """
 fn main() -> u8 {
     let mut bytes = [0u8; 8];
-    let at = 1usize;
-    let next = at + 1;
+    let base = 1usize;
+    let delta = 1usize;
+    let next = base + delta;
     bytes[next] = 42;
     bytes[next]
 }
 """
 
-DYNAMIC_POINTER_PAYLOAD = bytes([
-    191, 0, 0, 0, 0, 4, 15, 0, 0, 0, 0, 6, 0, 5, 8, 0,
-    0, 0, 0, 0, 0, 0, 6, 0, 1, 0, 6, 0, 16, 18, 0, 0,
-    0, 6, 0, 5, 2, 2, 9, 2, 2, 2, 5, 5, 2, 6, 2, 0,
-    4, 5, 5, 0, 3, 138, 0, 0, 0, 6, 1, 9, 2, 11, 126, 0,
-    0, 0, 0, 4, 27, 4, 9, 2, 2, 11, 0, 0, 0, 1, 6, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 9, 2, 0, 0, 4,
-    0, 2, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 3, 2,
-    0, 0, 2, 0, 2, 1, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0,
-    5, 0, 0, 3, 0, 13, 14, 0, 1, 9, 2, 2, 3, 0, 0, 0,
-    1, 0, 5, 1, 0, 13, 6, 0, 0, 1, 6, 0, 42, 0, 0, 0,
-    0, 0, 0, 0, 0, 6, 0, 0, 3, 0, 13, 14, 0, 1, 9, 2,
-    2, 3, 0, 0, 0, 1, 0, 6, 0, 0, 13, 0, 13, 6, 0, 0,
-    13, 0, 0,
-])
+TREE_SOURCE = """fn descend(n: u32) -> u8 {
+    if n == 0 { 41 } else { descend(n - 1) }
+}
+
+fn other() -> u8 { 37 }
+
+fn main() -> u8 {
+    let mut tag = 1u8;
+    let mut which = INPUTu32;
+    let t = &mut tag;
+    let w = &mut which;
+    let value = if *w == TARGET { descend(*w) } else { other() };
+    *t + value
+}
+"""
 
 # WABT proposes the image. AnTT re-encodes the entire file from that image
 # and checks the caller and callee against the same build's packed MIR.
@@ -160,13 +162,80 @@ class Caller:
         return names, sequence, proof
 
 
+# Only fixed constructor names and numbers are emitted into AnTT. The
+# proposed image, including the grouping of locals, is re-encoded in File.
+SIMPLE = {
+    "unreachable": "unreachable", "nop": "nop", "drop": "discard", "block": "block",
+    "loop": "loop", "if": "if_then", "else": "otherwise", "end": "end_block", "return": "return",
+    "i32.add": "add", "i32.sub": "sub", "i32.mul": "mul", "i32.and": "and32", "i32.lt_u": "lt_u",
+    "i32.eq": "eq", "i32.eqz": "eqz", "i32.ne": "ne", "i64.add": "add64", "i64.or": "or64",
+    "i64.shl": "shl64", "i64.extend_i32_u": "extend_i32_u", "i32.wrap_i64": "wrap_i64",
+}
+INDEXED = {
+    "call": "call", "br": "br", "br_if": "br_if", "local.get": "local_get",
+    "local.set": "local_set", "local.tee": "local_tee", "global.get": "global_get",
+    "global.set": "global_set",
+}
+MEMORY = {
+    "i32.load8_u": ("load8", 1), "i32.store8": ("store8", 1),
+    "i32.load": ("load32_with", 4), "i32.store": ("store32_with", 4),
+    "i64.load": ("load64_with", 8), "i64.store": ("store64_with", 8),
+}
+
+
 def instruction(line):
-    words = line.split()
-    op = words[0].removeprefix("i32.").replace(".", "_")
-    op = {"if": "if_then", "else": "otherwise", "end": "end_block", "drop": "discard"}.get(op, op)
-    if len(words) == 1:
-        return op
-    return f"{op} {int(words[1]) % 2**32}"
+    op, *args = line.split()
+    if not args and op in SIMPLE:
+        return SIMPLE[op]
+    if op in INDEXED and len(args) == 1 and args[0].isdecimal():
+        return f"{INDEXED[op]} {int(args[0])}"
+    if op in ("i32.const", "i64.const") and len(args) == 1:
+        bits = 32 if op == "i32.const" else 64
+        return f"{'const' if bits == 32 else 'const64'} {int(args[0]) % (1 << bits)}"
+    if op in MEMORY:
+        name, width = MEMORY[op]
+        fields = {}
+        for arg in args:
+            kind, _, value = arg.partition("=")
+            if kind not in ("offset", "align") or kind in fields or not value.isdecimal():
+                raise ValueError(f"invalid memory argument in {line}")
+            fields[kind] = int(value)
+        align = fields.get("align", width)
+        if align not in (1, 2, 4, 8) or align > width:
+            raise ValueError(f"invalid alignment in {line}")
+        hint = f" align{align}" if width > 1 else ""
+        return f"{name}{hint} {fields.get('offset', 0)}"
+    raise ValueError(f"unsupported instruction {line}")
+
+
+def disassemble(module):
+    if module_imports(module, "wasi_snapshot_preview1") != {"proc_exit"}:
+        raise ValueError("unexpected host interface")
+    wat = subprocess.check_output(["wasm2wat", "--no-debug-names", module], text=True)
+    entry = int(re.search(r'\(export "_start" \(func (\d+)\)\)', wat)[1])
+    names = subprocess.check_output(["wasm-objdump", "-x", "-j", "Function", module], text=True)
+    labels = ["proc_exit", *re.findall(r"func\[\d+\] .*<(.+)>", names)]
+    symbols = ", ".join(reference.literal(label.encode()) for label in labels)
+    functions = ["exit_host"]
+    bodies = {}
+    for header, body in re.findall(r"^  \(func (.+)\n((?:    .*\n)+)", wat, re.MULTILINE):
+        if not re.fullmatch(r"\(;\d+;\) \(type \d+\)(?: \(param(?: i32)+\))?(?: \(result i32\))?", header):
+            raise ValueError(f"unsupported signature {header}")
+        result = "(result i32)" in header
+        params = header.count("i32") - result
+        lines = [line.partition(";;")[0].partition("(;")[0].strip().rstrip(")") for line in body.splitlines()]
+        locals_ = lines.pop(0).split()[1:] if lines[0].startswith("(local ") else []
+        if not set(locals_) <= {"i32", "i64"}:
+            raise ValueError("unsupported local type")
+        if "i64" in locals_:
+            groups = ", ".join(f"({len(list(run))}, {kind}_local)" for kind, run in groupby(locals_))
+            form = f"defined_locals {params} [ {groups} ]"
+        else:
+            form = f"defined {params} {len(locals_)}"
+        ops = [instruction(line) for line in lines]
+        bodies[len(functions)] = ops
+        functions.append(f"{form} {str(result).lower()} [ {', '.join(ops)} ]")
+    return entry, functions, symbols, names, bodies
 
 
 def guard(name, index, pc, dst, rhs, op, test, instruction, proof):
@@ -234,33 +303,17 @@ mir_{op} = refl
 
 
 def model(module, table, x, stack, expected, caller=Caller(), exact_steps=None):
-    if module_imports(module, "wasi_snapshot_preview1") != {"proc_exit"}:
-        raise ValueError("unexpected host interface")
-    wat = subprocess.check_output(["wasm2wat", "--no-debug-names", module], text=True)
+    entry, functions, symbols, names, bodies = disassemble(module)
     payload = ", ".join(map(str, module.read_bytes()))
-    entry = int(re.search(r'\(export "_start" \(func (\d+)\)\)', wat)[1])
-    functions = ["exit_host"]
-    names = subprocess.check_output(["wasm-objdump", "-x", "-j", "Function", module], text=True)
     count = int(re.search(r"func\[(\d+)\] .*<loops::count>", names)[1])
     loop = None
     helpers = {op: int(index) for index, op in re.findall(
         r"func\[(\d+)\] .*::impl-u32::wrapping_(add|sub|mul)>", names)}
-    for header, body in re.findall(r"^  \(func (.+)\n((?:    .*\n)+)", wat, re.MULTILINE):
-        if "i64" in header or "f32" in header or "f64" in header:
-            raise ValueError("expected i32 functions")
-        result = "(result i32)" in header
-        params = header.count("i32") - result
-        lines = [line.partition(";;")[0].strip().rstrip(")") for line in body.splitlines()]
-        locals_ = lines.pop(0).count("i32") if lines[0].startswith("(local ") else 0
-        ops = [instruction(line) for line in lines]
-        if len(functions) == count:
-            loop = ops.index("loop") + 1
-        functions.append(f"defined {params} {locals_} {str(result).lower()} [ {', '.join(ops)} ]")
+    if count in bodies:
+        loop = bodies[count].index("loop") + 1
     if helpers.keys() != HELPERS.keys() or loop is None:
         raise ValueError("missing loop or wrapping arithmetic helpers")
 
-    labels = ["proc_exit", *re.findall(r"func\[\d+\] .*<(.+)>", names)]
-    symbols = ", ".join(f"[ {', '.join(map(str, label.encode()))} ]" for label in labels)
     end = f"(proc_exit {expected})" if expected else f"(normal {1024 + stack})"
     if stack < 32:
         end = "trap"
@@ -404,29 +457,153 @@ def check_modes(module, expected, *, trap):
             raise SystemExit(f"unexpected {mode} outcome: {result}")
 
 
-def check_dynamic_pointer_codegen():
-    """Exercise computed lowering and project the same plain MIR function."""
+REPLAY_IMPORTS = reference.IMPORTS + """from RattleBehavior.Behavior use Allows
+from RattleTrees.Proofs.Tree use pure-bind, root-bind, root-generate, root-node
+from RattleWasm.Command use initial, source
+use RattleWasm.Entry
+from RattleWasm.Execution use Gives, exit_of, outcome
+from RattleWasm.File use binary
+from RattleWasm.Machine use run
+from RattleWasm.Module use
+    Bytes, Image, add, add64, align1, align2, align4, align8, and32, block, br, br_if, call, const,
+    const64, defined, defined_locals, discard, end_block, eq, eqz, exit_host, extend_i32_u,
+    global_get, global_set, i32_local, i64_local, if_then, load8, load32_with, load64_with,
+    local_get, local_set, local_tee, loop, lt_u, mul, ne, nop, or64, otherwise, return, shl64,
+    store8, store32_with, store64_with, sub, unreachable, wrap_i64
+from RattleWasm.Replay use prove, replay
+from RattleWasm.Simulation use last
+from RattleWasm.Status use expected
+from RattleWasm.Termination use terminal
+from RattleWasmReference use Certificate, certify, source as compiler_source
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use refl, subst, sym, ◌≡◌
+"""
+
+
+def replay_claim(module, table, stack, expected, ticks, bases):
+    entry, functions, symbols, _, _ = disassemble(module)
+    main = next(iter(table))
+    return REPLAY_IMPORTS + reference.alignment(table) + f"""
+abbrev program : Image
+program = [ {', '.join(functions)} ]
+
+abbrev bytes : Bytes
+bytes = {reference.literal(module.read_bytes())}
+
+abbrev labels : List Bytes
+labels = [ {symbols} ]
+
+encoded : binary program {entry} {stack} labels ≡ some bytes
+encoded = refl
+
+checked : replay (source entries {main} {stack}).program entries program {ticks} false {reference.literal(bases)}
+    (Entry.initial {main}) (initial program {entry} {stack}) ≡ some (last {expected})
+unfolding RattleTrees.Tree.iterate
+checked = simp (pure-bind, root-bind, root-node, root-generate)
+
+before_exit : outcome (run program {ticks - 1} (initial program {entry} {stack})) ≡ none
+before_exit = refl
+
+observed : outcome (run program {ticks} (initial program {entry} {stack}))
+    ≡ some (expected {1024 + stack} {expected})
+observed = refl
+
+certificate : Certificate bytes entries {main} {stack} program {entry} {ticks} labels
+certificate = certify aligned (record {{
+    emitted = encoded;
+    refines = (prove entries {main} {stack} program {entry} {expected} {ticks} {reference.literal(bases)} omega checked observed).0;
+}})
+
+sample : Allows (compiler_source entries {main} {stack}) (λ _ _. false) (terminal {expected} [])
+sample = certificate.refines.all_exits {ticks} {expected}
+    (exit_of (run program {ticks} (initial program {entry} {stack})) {expected}
+        (subst (λ end. Gives end {expected}) (sym observed) refl))
+"""
+
+
+REPLAY_MODULES = SIMULATION | reference.REFERENCE | {
+    "RattleWasm.Packed", "RattleWasm.Command", "RattleWasm.File", "RattleWasm.Entry", "RattleWasm.Status",
+    "WasmCertificate", "RattleWasm.Replay", "RattleWasm.ReplayMir", "RattleWasm.ReplayEvent",
+}
+
+
+def check_replay(theory, module, table, stack, expected, ticks, bases, *, pinned=False):
+    claim = replay_claim(module, table, stack, expected, ticks, bases)
+    required = {"aligned", "encoded", "checked", "observed", "before_exit", "certificate", "sample"}
+    if pinned:
+        # Keep the independent request lemmas and instruction-level examples
+        # on exactly the compiler output used by the end-to-end certificate.
+        claim = """from RattleWasm.Checks use dynamic_payload
+from RattleWasm.Wide use dynamic_image
+""" + claim + f"""
+same_projection : entries ≡ [ ({next(iter(table))}, dynamic_payload) ]
+same_projection = refl
+
+same_image : program ≡ dynamic_image
+same_image = refl
+"""
+        required.update({"same_projection", "same_image"})
+    (theory / "Lib.antt").write_text(claim)
+    report = check(theory, REPLAY_MODULES, declared=True)
+    missing = required - set(report["declared"]["WasmCertificate"])
+    if missing:
+        raise SystemExit(f"missing replay checks for {module.name}: {sorted(missing)}")
+    check_ordinary(module, stack)
+    check_modes(module, expected, trap=False)
+    print(f"AnTT replay and WasmEdge agree for {module.stem} in {ticks} steps, exit {expected}.")
+
+
+def reject_replay(theory, claim, change, lemma="checked"):
+    (theory / "Lib.antt").write_text(claim)
+    diagnostic = "NoProofFound" if lemma == "checked" else "TypeMismatch"
+    reference.expect_failure(theory, lemma, "certificate", "sample", diagnostic=diagnostic)
+    print(f"AnTT rejected {change} at {lemma} despite the matching sample exit.")
+
+
+def check_replays(theory):
     with tempfile.TemporaryDirectory() as work:
         folder = Path(work)
-        source = folder / "dynamic_pointer.rt"
-        module = folder / "dynamic_pointer.wasm"
-        source.write_text(DYNAMIC_POINTER_SOURCE)
-        projected = subprocess.check_output(
-            ["./wasm.sh", source, module, "--stack-size", "64", "--project-mir", "main"],
-            cwd=ROOT, text=True)
-        table = projection(projected)
-        if list(table.values()) != [DYNAMIC_POINTER_PAYLOAD]:
-            raise SystemExit("dynamic pointer projection changed its checked packed MIR")
-        wat = subprocess.check_output(["wasm2wat", "--no-debug-names", module], text=True)
-        bodies = wat.split("\n  (func ")[1:]
-        body = next((body for body in bodies
-                     if body.count("i32.wrap_i64") >= 2
-                     and "i32.store8" in body and "i32.load8_u" in body), "")
-        if (body.count("i32.wrap_i64") < 2 or "i32.store8" not in body
-                or "i32.load8_u" not in body):
-            raise SystemExit("dynamic pointer lowering lost its Wasm32 address conversion")
-        check_modes(module, 42, trap=False)
-        print("Compiler, packed MIR, Wasm32 lowering and WasmEdge agree for a computed pointer offset.")
+        module, table = build(folder, DYNAMIC_POINTER_SOURCE, 64, name="dynamic", functions=1)
+        check_replay(theory, module, table, 64, 42, 101, [1072], pinned=True)
+        shifted = DYNAMIC_POINTER_SOURCE.replace("delta = 1", "delta = 6")
+        other, mir = build(folder, shifted, 64, name="shifted", functions=1)
+        check_replay(theory, other, mir, 64, 42, 101, [1072])
+        reject_replay(theory, replay_claim(other, table, 64, 42, 101, [1072]), "a different Wasm index")
+        reject_replay(theory, replay_claim(module, mir, 64, 42, 101, [1072]), "a different MIR index")
+        zero, mir = build(folder, shifted.replace("= 42", "= 0"), 64, name="zero", functions=1)
+        check_replay(theory, zero, mir, 64, 0, 104, [1072])
+        # Every byte is zero here. An incorrect base still changes the effective address.
+        reject_replay(theory, replay_claim(zero, mir, 64, 0, 104, [1073]), "shifted storage")
+
+    with tempfile.TemporaryDirectory() as work:
+        folder = Path(work)
+        # Both call targets, including the self call, are present in every file.
+        for value, target, ticks, expected in [(0, 0, 89, 42), (3, 2, 63, 38), (2, 2, 147, 42)]:
+            text = TREE_SOURCE.replace("INPUT", str(value)).replace("TARGET", str(target))
+            module, table = build(folder, text, 64, name=f"tree{value}", functions=3)
+            check_replay(theory, module, table, 64, expected, ticks, [1072, 1076])
+        reject_replay(theory, replay_claim(module, table, 64, 42, 147, [1072, 1072]),
+                      "overlapping caller allocations")
+        _, changed = build(folder, text.replace("n - 1", "n - 2"), 64, name="shorter", functions=3)
+        reject_replay(theory, replay_claim(module, changed, 64, 42, 147, [1072, 1076]),
+                      "a different recursive call argument")
+        # Alter the unused arm of the file only. The executed path is unchanged.
+        body = module.read_bytes()
+        original = b"\x41\x25\x0f\x00"
+        if body.count(original) != 1:
+            raise ValueError("ambiguous unused function body")
+        edited = body.replace(original, b"\x41\x26\x0f\x00")
+        claim = replay_claim(module, table, 64, 42, 147, [1072, 1076])
+        reject_replay(theory, claim.replace(reference.literal(body), reference.literal(edited)),
+                      "a changed inactive function", "encoded")
+
+    with tempfile.TemporaryDirectory() as work:
+        # A loop with silent MIR choices and two-argument helpers uses the
+        # same replay proof as memory, branching and recursive calls.
+        module, table = build(Path(work), Caller().source(7), 32)
+        check_replay(theory, module, table, 32, 42, 314, [])
 
 
 def exercise(theory, folder, x, stack, expected, caller=Caller(), *, exact_steps=None):
@@ -1014,7 +1191,7 @@ def check_frame_chains(theory):
 
 
 def main(theory):
-    check_dynamic_pointer_codegen()
+    check_replays(theory)
     check_accesses(theory)
     check_slot(theory)
     check_pair(theory)

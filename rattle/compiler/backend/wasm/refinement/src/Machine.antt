@@ -2,10 +2,10 @@
 
 -- Small steps of an instantiated i32/i64 module. Arguments are in source
 -- order in locals. Operand and control stacks have the top at the head.
-from Prim.Native.Nat use bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
 from RattleWasm.Memory use Memory, byte, fits, put, put_word, put_word64, word, word64
 from RattleWasm.Module use
-    Instruction, add, add64, block, br, br_if, call, const, const64, discard, end_block, eq, eqz, global_get,
+    Instruction, add, add64, and32, block, br, br_if, call, const, const64, discard, end_block, eq, eqz, global_get,
     global_set, if_then, load32_with, load8, local_get, local_set, local_tee, loop, lt_u, mul, ne,
     nop, or64, otherwise, return, shl64, store32_with, store64_with, store8, sub, unreachable,
     extend_i32_u, wrap_i64, load64_with, defined_locals, local_count
@@ -170,6 +170,7 @@ mod _ (image : Image) (store : Store) (f : Frame) (callers : List Frame) where
   dispatch add (b ∷ a ∷ xs) = push (((a + b) % 4294967296) ∷ xs)
   dispatch sub (b ∷ a ∷ xs) = push (sub32 a b ∷ xs)
   dispatch mul (b ∷ a ∷ xs) = push (((a * b) % 4294967296) ∷ xs)
+  dispatch and32 (b ∷ a ∷ xs) = push (bit_and a b ∷ xs)
   dispatch add64 (b ∷ a ∷ xs) = push (((a + b) % 18446744073709551616) ∷ xs)
   dispatch shl64 (b ∷ a ∷ xs) =
       push (((a * (2 ^ (b % 64))) % 18446744073709551616) ∷ xs)

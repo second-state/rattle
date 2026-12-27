@@ -113,13 +113,21 @@ def main():
                                       "RattleWasm.Pair", "RattleWasm.PairMir",
                                       "RattleWasm.Nested", "RattleWasm.NestedMir",
                                       "RattleWasm.FrameChain", "RattleWasm.FrameMemory", "RattleWasm.PointerOffset",
-                                      "RattleWasm.StackCall", "RattleWasm.WideWord", "RattleWasm.Wide"}
+                                      "RattleWasm.StackCall", "RattleWasm.WideWord", "RattleWasm.Wide",
+                                      "RattleWasm.DynamicMir", "RattleWasm.ReplayMir",
+                                      "RattleWasm.ReplayEvent", "RattleWasm.Replay"}
     report = check(THEORY / "src", required, ROOT / "build/wasm/proofs/refinement.json")
     print(f"AnTT accepted {report['sums']['admitted']} declarations without holes or axioms.")
     check_reference()
     reject_change("machine", "Machine", "(a + b) % 4294967296", "(a * b) % 4294967296", "addition")
     reject_change("machine", "Machine", "(a + b) % 18446744073709551616",
                   "(a * b) % 18446744073709551616", "dynamic_execution")
+    reject_change("machine", "Module", "negative 9 (18446744073709551615 - n)",
+                  "negative 8 (18446744073709551615 - n)", "wide_signed_encoding")
+    reject_change("machine", "ReplayEvent", "store64_with _ n ∷ _ ↦ eqb width 8",
+                  "store64_with _ n ∷ _ ↦ eqb width 4", "array_replay", diagnostic="NoProofFound")
+    reject_change("machine", "ReplayEvent", "read_at f p.address size",
+                  "write_at f p.address size", "array_replay", diagnostic="NoProofFound")
     reject_change("machine", "WideWord",
                   "wide_zero_effect = wide_word_effect (empty 1) 0 42",
                   "wide_zero_effect = wide_word_effect (empty 1) 0 43", "wide_zero_effect")
