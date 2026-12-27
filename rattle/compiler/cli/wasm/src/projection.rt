@@ -5,7 +5,7 @@
 
 use base::ItemId;
 use codegen::Unit;
-use mir::{AllStatements, Declaration, FunctionRef, Rvalue, Statement};
+use mir::{AllStatements, Declaration, FunctionRef, GenericArg, Rvalue, Statement};
 
 pub struct Projection {
     pub functions: Vec<(u64, Vec<u8>)>,
@@ -63,8 +63,10 @@ pub fn project(units: &[Unit], root: ItemId) -> Result<Projection, String> {
                 let FunctionRef::Function(next, args) = target else {
                     return Err(String::from("error: expected direct calls in MIR projection"));
                 };
-                if args.len() != 0 {
-                    return Err(String::from("error: unexpected generic arguments in MIR projection"));
+                for arg in args {
+                    if !matches!(arg, GenericArg::Known(_)) {
+                        return Err(String::from("error: expected known generic arguments in MIR projection"));
+                    }
                 }
                 if !ids.contains(&next) {
                     if ids.len() >= 32 {

@@ -6,12 +6,13 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
 from RattleDenotation.Program use Program
 from RattleLanguage.Syntax use
-    BinaryOp, Body, Constant, Constants, Function, Mode, Operand, Place, Rvalue, Statement, Static,
-    Term, Ty, add, address_of, aggregate_constant, array_term, assign, binary, block, call,
-    const_term, constant, copy, deref, element_of, eq, exit, expose_provenance, function, load,
-    loop, lt, map_pages, mul, ne, next_constant, no_constants, operand, remap_pages, repeat,
-    repeat_constant, return, scalar_constant, skip, static_pointer, store, strict, sub, type_term,
-    u16, u32, u64, u8, unmap_pages, with_storage, wrapping, ◌⨾◌
+    BinaryOp, Body, Constant, Constants, Function, GenericArg, Mode, Operand, Place, Rvalue,
+    Statement, Static, Term, Ty, add, addr, address_of, aggregate_constant, align_of, array_term,
+    assign, binary, block, call, const_term, constant, copy, deref, element_of, eq, exit,
+    expose_provenance, field_of, function, further, impl_term, known, load, loop, lt, map_pages,
+    mul, ne, next_constant, no_constants, operand, remap_pages, repeat, repeat_constant, return,
+    scalar_constant, size_of, skip, static_pointer, store, strict, sub, type_term, u16, u32, u64,
+    u8, unaligned, unmap_pages, with_addr, with_exposed_provenance, with_storage, wrapping, ◌⨾◌
 from RattleWasm.Module use Bytes
 from native.Bool use eqb, ltb
 from native.List use length
@@ -93,6 +94,7 @@ term = tagged [
   (0, ty >>= λ t. pure (type_term t)),
   (5, little 8 >>= λ n. pure (const_term n)),
   (6, do element ← number; length ← number; pure (array_term element length)),
+  (8, do id ← little 8; arguments ← items number; pure (impl_term id arguments)),
 ]
 
 abbrev literal : Read Operand
@@ -116,15 +118,18 @@ operator =
     ]
 
 abbrev projection : Read (Place → Place)
-projection = tagged [ (1, arg >>= λ index. pure λ place. element_of place index) ]
+projection = tagged [
+  (0, do variant ← number; index ← number; pure λ place. field_of place variant index),
+  (1, arg >>= λ index. pure λ place. element_of place index),
+  (2, arg >>= λ count. pure λ place. further place count),
+  (3, pure unaligned),
+]
 
 abbrev projections : Place → ℕ → Read Place
 projections place zero = pure place
 projections place (suc n) = projection >>= λ step. projections (step place) n
 
--- A direct dereference has an empty list of projections. Nonempty lists are
--- length-prefixed like the compiler's RawList format. This fragment accepts
--- the single Element projection emitted by the dynamic-index fixture.
+-- A nonempty place applies its projections in order, from the base out.
 abbrev place : Read Place
 place = do
   pointer ← arg
@@ -136,7 +141,10 @@ place = do
 abbrev intrinsic_value : Read RattleLanguage.Syntax.Intrinsic
 intrinsic_value = tagged [
   (4, ty >>= λ t. pure (repeat t)),
+  (11, pure addr),
+  (12, pure with_addr),
   (13, pure expose_provenance),
+  (14, pure with_exposed_provenance),
   (15, pure map_pages),
   (16, pure unmap_pages),
   (27, pure remap_pages),
@@ -148,6 +156,8 @@ expression = tagged [
   (2, do op ← operator; t ← ty; a ← arg; b ← arg; pure (binary op t a b)),
   (13, place >>= λ p. pure (load p)),
   (14, place >>= λ p. pure (address_of p)),
+  (16, ty >>= λ t. pure (size_of t)),
+  (17, ty >>= λ t. pure (align_of t)),
   (25, little 8 >>= λ id. pure (static_pointer id)),
   (27, do op ← intrinsic_value; args ← items arg; pure (Rvalue.intrinsic op args)),
 ]
@@ -161,14 +171,17 @@ write = do p ← place; a ← arg; pure (store p a)
 abbrev storage : Read Body → Read Statement
 storage nested = do i ← number; t ← ty; b ← nested; pure (with_storage i t b)
 
+abbrev generic_arg : Read GenericArg
+generic_arg = tagged [ (0, number >>= λ i. pure (known i)) ]
+
 abbrev direct : Read Statement
 direct = do
   i ← number
   _ ← expect 0
   id ← little 8
-  _ ← expect 0
+  terms ← items generic_arg
   args ← items arg
-  pure (call i (function id []) args)
+  pure (call i (function id terms) args)
 
 abbrev branch : Read Body → Read Statement
 branch nested = do test ← arg; left ← nested; right ← nested; pure (Statement.cond test left right)
@@ -194,11 +207,11 @@ abbrev body : ℕ → Read Body
 body zero = fail
 body (suc depth) = items (statement (body depth)) >>= λ statements. pure (sequence statements)
 
--- Only Entry::Start and functions without generic parameters. Their
--- lists of internal type terms can still be nonempty.
+-- Keep the generic declaration intact. The MIR denotation instantiates
+-- it afresh on each call. Only Entry::Start is supported.
 abbrev item : Read Function
 item = do
-  _ ← expect 0
+  count ← number
   terms ← items term
   parameters ← items ty
   result ← ty
@@ -206,7 +219,7 @@ item = do
   _ ← expect 0
   code ← body 16
   pure (record {
-    generics = record { parameter_count = 0; terms = terms };
+    generics = record { parameter_count = count; terms = terms };
     parameters = parameters;
     result = result;
     variables = variables;

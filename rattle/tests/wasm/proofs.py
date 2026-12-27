@@ -38,12 +38,12 @@ from std.Path use refl, ◌≡◌
         load = bytes([0, 0, 13, 0, 0, 0, 2, 3, 0, 0, 0, 1, 0, 0])
         item = valid[4:-1] + bytes([2]) + len(load).to_bytes(4, "little") + load
         projected = len(item).to_bytes(4, "little") + item
-        # Both decoders reject the first two changes. A generic function is
-        # still outside the scalar fragment. Element projections are now
-        # accepted by both decoders and are checked as a positive case below.
+        # Both decoders reject malformed payloads. A u128 result is valid
+        # for the compiler but outside the supported scalar widths.
+        wide = bytes([8]) + valid[1:7] + bytes([6, 4]) + valid[8:]
         for change, bad, accepted in [("truncated payload", valid[:-1], False),
                                       ("trailing byte", valid + b"\0", False),
-                                      ("generic function", valid[:4] + b"\1" + valid[5:], True)]:
+                                      ("u128 result", wide, True)]:
             data = reference.literal(bad)
             result = f"IsSome (reference {data})" if accepted else f"reference {data} ≡ none"
             proof.write_text(imports + f"""
@@ -57,6 +57,7 @@ compiler_result = {"tt" if accepted else "refl"}
             reference.expect_failure(theory, "aligned")
             print(f"AnTT rejected the {change} in the second row.")
 
+        generic = valid[:4] + b"\1" + valid[5:]
         data = reference.literal(projected)
         proof.write_text(imports + f"""
 scalar_accepts : IsSome (decode {data})
@@ -65,11 +66,11 @@ scalar_accepts = tt
 compiler_result : IsSome (reference {data})
 {reference.UNFOLDING}
 compiler_result = tt
-""" + reference.alignment({1: valid, 2: projected}))
+""" + reference.alignment({1: valid, 2: projected, 3: generic}))
         report = check(theory, reference.REFERENCE | {"WasmCertificate"}, declared=True)
         if "aligned" not in report["declared"]["WasmCertificate"]:
-            sys.exit("element projection was not accepted by the packed MIR certificate")
-        print("AnTT accepted the element projection in the packed MIR decoder.")
+            sys.exit("missing element projection and generic function correspondence")
+        print("AnTT accepted the element projection and generic declaration in packed MIR.")
 
 
 def check_write():
@@ -116,7 +117,8 @@ def main():
                                       "RattleWasm.StackCall", "RattleWasm.WideWord", "RattleWasm.Wide",
                                       "RattleWasm.DynamicMir", "RattleWasm.Data", "RattleWasm.Statics",
                                       "RattleWasm.Growth", "RattleWasm.GrowthCheck", "RattleWasm.ReplayMir",
-                                      "RattleWasm.ReplayEvent", "RattleWasm.Replay", "RattleWasm.Trap",
+                                      "RattleWasm.Instances", "RattleWasm.ReplayEvent",
+                                      "RattleWasm.Replay", "RattleWasm.Trap",
                                       "RattleWasm.Placement", "RattleWasm.Serial", "RattleWasm.Divergence",
                                       "RattleWasm.Recursion", "RattleWasm.Descend",
                                       "RattleWasm.Summary", "RattleWasm.SummaryCall", "RattleWasm.SummaryGuard",

@@ -10,7 +10,7 @@ from RattleLanguage.Syntax use
     Function, Ty, assign, constant, copy, non_null, operand, raw_pointer, return, skip, u32, u8,
     unit, usize, ◌⨾◌
 from RattleLanguage.Target use x86_64
-from RattleLanguage.Types use scalar
+from RattleLanguage.Types use Declarations, scalar
 from RattleLanguage.Value use Value, int
 from RattleMachine.History use empty_history
 from RattleMachine.Machine use Starts, State, halted, halts, moves, returned, running
@@ -45,17 +45,20 @@ entry code = record {
 abbrev pub entry_call : ℕ → Invocation
 entry_call id = call (record { id = id; generic_args = [] }) [] (scalar (Ty.int u8))
 
+abbrev pub declarations : Declarations
+declarations = record {
+  target = x86_64;
+  limits = record { max_type_depth = 128 };
+  types = λ _. none;
+  impls = λ _. none;
+  thread_locals = λ _. none;
+  any_trait = 0;
+}
+
 abbrev pub command : (ℕ → Option Function) → (id stack : ℕ) → Source
 command functions id stack = record {
   program = record {
-    declarations = record {
-      target = x86_64;
-      limits = record { max_type_depth = 128 };
-      types = λ _. none;
-      impls = λ _. none;
-      thread_locals = λ _. none;
-      any_trait = 0;
-    };
+    declarations = declarations;
     functions = functions;
     statics = [];
     system_calls = λ _. none;

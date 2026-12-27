@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
+
+fn main() -> u8 {
+    let mut buffer = [0u8; 8];
+    let base = &raw mut buffer[0];
+    unsafe {
+        let q = (base as usize + 3) as *mut u8;
+        *q = 42;
+        *q
+    }
+}

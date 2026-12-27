@@ -138,6 +138,9 @@ def exercise_replay(folder):
          ["--expect", "42", "--fuel", "964", "--growth-bytes", "65536", "--growth-budget", "wasm"],
          {"exit_status": 42, "stack": 512, "fuel": 964, "refused_map_bytes": [],
           "memory_grow_bytes": 65536, "growth_budget": "wasm"}),
+        ("tests/wasm/replay_generic.rt", ["--stack-size", "512"], "exited",
+         ["--expect", "42", "--fuel", "109"],
+         {"exit_status": 42, "stack": 512, "fuel": 109, "projected_functions": 3}),
         ("tests/wasm/replay_copy.rt", [], "exited", ["--expect", "42"],
          {"exit_status": 42, "stack": 8388608, "fuel": 512}),
     ]:

@@ -217,7 +217,9 @@ The [machine test](../../../../tests/wasm/machine.py) passes `--project-mir main
 
 [Packed.antt](src/Packed.antt) decodes these bytes into the function table used by the MIR machine. The test proposes the three helper IDs in discovery order. AnTT checks every lookup, including the IDs embedded in the calls, the entry, type terms, parameters, result, all local types and the complete nested bodies. The injective layout for `count` maps MIR local 0 to Wasm local 0, return local 1 to slot 7 and locals 2 through 7 to slots 1 through 6. The unused scratch locals remain uninitialized. Wasm slot 8 holds the saved stack pointer.
 
-After the function rows, the projection prints each directly referenced static once as `["static", id, payload]` in discovery order. The limits are 32 functions and 32 statics with at most 4096 payload bytes per item. The decoder accepts a scalar subset with direct calls, `Entry::Start`, no generic parameters and at most 16 nested body levels including the outermost body. It also accepts the array and const terms, strict or wrapping scalar addition, the `repeat`, `expose_provenance`, `map_pages`, `unmap_pages` and `remap_pages` intrinsics and the `Element` projection used by the dynamic-index fixture. For memory operations it accepts `with_storage`, `store`, `address_of` and `load` on direct dereferences or that one computed element form. Unsupported tags, malformed lengths and trailing bytes fail the lookup.
+After the function rows, the projection prints each directly referenced static once as `["static", id, payload]` in discovery order. The limits are 32 function declarations and 32 statics with at most 4096 payload bytes per item. A generic declaration appears once regardless of how many instances codegen emits. The decoder accepts direct calls with known generic arguments, `Entry::Start` and up to 16 nested body levels including the outermost body. It reads type, array, const and impl terms. Unsupported tags, malformed lengths and trailing bytes fail the lookup.
+
+The scalar fragment includes strict and wrapping arithmetic, `repeat`, `size_of`, `align_of`, address operations and the three page operations. For `store`, `address_of` and `load`, the decoder applies each `Field`, `Element`, `Further` or `Unaligned` projection in order. Decoding a place still requires the MIR machine to resolve its type and validate the access.
 
 ### Checking against the compiler's MIR semantics
 
@@ -225,7 +227,27 @@ After the function rows, the projection prints each directly referenced static o
 
 For any table satisfying `Aligned`, induction proves that every function lookup agrees, including a lookup of a missing ID. The resulting equality of MIR sources transports the simulation, progress bound and all successful exits to the compiler's interpretation of the table. The certificate retains the equality with the entire Wasm file. AnTT checks each concrete table independently. Agreement on arbitrary input bytes remains open.
 
-[The reference checker setup](../../../cli/wasm/mir_reference.py) uses the [native recheck script](../../../../bootstrap/recheck/claim.sh) to stage the compiler specs and their [type declarations](../../../../bootstrap/recheck/README.md#what-is-trusted) in a private directory. We trust those declarations, the selection and extraction of packed items, and the closed program context in [`Mir.command`](src/Mir.antt). The proof job checks a small table before building the compiler. It rejects a truncated row, trailing data and a generic function, while checking an `Element` projection as a positive case. Integration also changes the meaning of `<` in a private copy of the compiler specs. The scalar execution still succeeds, but the correspondence proof must fail and block the certificate.
+[The reference checker setup](../../../cli/wasm/mir_reference.py) uses the [native recheck script](../../../../bootstrap/recheck/claim.sh) to stage the compiler specs and their [type declarations](../../../../bootstrap/recheck/README.md#what-is-trusted) in a private directory. We trust those declarations, the selection and extraction of packed items, and the closed program context in [`Mir.command`](src/Mir.antt). The proof job accepts an `Element` projection and a generic declaration. It rejects a truncated row, trailing data and an unsupported `u128` result. Integration also changes the meaning of `<` in a private copy of the compiler specs. The scalar execution still succeeds, but the correspondence proof must fail and block the certificate.
+
+### Resolving generic calls and raw pointers
+
+[Instances.antt](src/Instances.antt) constructs the expected call targets from the packed bodies. Starting at `main`, it instantiates the caller's environment and uses MIR's `read_callee` to resolve the arguments of each direct call. It visits both branches, assigns each new instance a number on discovery and expands the most recently discovered pending body first, following the [compiler](../src/generator.rt). It also reserves indices for page operations and follows calls in their emitted bodies to account for private runtime helpers. A gap in that numbering fails the lookup.
+
+The `exact` and `unique` lemmas show that a successful check fixes the full callee at an index, including its type, const and witness arguments. Replay separately checks its Wasm signature, operand values, execution and return. A witness can pass through a direct call such as `read<T: Copy>`. Dispatch through a trait method or function pointer is still outside this fragment.
+
+```sh
+./wasm.sh verify-mir tests/wasm/replay_generic.rt build/generic.wasm --stack-size 512 --expect 42 --fuel 109
+./wasm.sh verify-mir tests/wasm/replay_mapped_ptr.rt build/mapped.wasm --stack-size 512 \
+  --expect 42 --fuel 1348 --growth-bytes 65536 --growth-budget wasm
+```
+
+| Program | What the check distinguishes even when WasmEdge returns 42 | Steps |
+|---|---|---:|
+| [Three declarations, six guest instances](../../../../tests/wasm/replay_generic.rt) | `identity<u8>` and `identity<u32>` have identical Wasm bodies and signatures | 109 |
+| [Generic pointer arithmetic](../../../../tests/wasm/replay_pointer.rt) | Both `add<u32>` helpers must use a four-byte stride even when the writer and reader make the same mistake | 132 |
+| [Mapped byte](../../../../tests/wasm/replay_mapped_ptr.rt) | The const pointer helper at index 16 and the mutable helper at index 4 return the same address | 1,348 |
+| [Pointer from an integer](../../../../tests/wasm/replay_exposed.rt) | `addr` and `expose_provenance` give the same number, but only the latter exposes the live block for the cast back | 92 |
+| [Unaligned word](../../../../tests/wasm/replay_unaligned.rt) | The four-byte load at offset one requires explicit permission for unaligned access in MIR | 136 |
 
 ### Checking a compiled stack slot
 
@@ -627,7 +649,10 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] Generate and recheck [execution reports](#replaying-a-compiled-command) for exits, refused frames and silent cycles.
 - [x] Infer the execution length and aligned stack placements for supported closed programs, including multiple live slots in recursive frames.
 - [x] [Replay a frame with multiple allocations](#replaying-a-compiled-command) across branches and recursive direct calls, including a computed exit byte.
-- [x] Relate the dynamic array place in the projected fixture to Wasm effective addresses and prove when its in-block offset preserves the access. General computed places, raw pointers and arbitrary address expressions remain open.
+- [x] Relate the dynamic array place in the projected fixture to Wasm effective addresses and prove when its in-block offset preserves the access.
+- [x] [Resolve generic direct calls](#resolving-generic-calls-and-raw-pointers) across multiple specializations and interleaved runtime calls.
+- [x] Replay raw pointer arithmetic, exposed addresses and unaligned loads and stores.
+- [ ] Extend the checked type environment to named aggregates and trait method dispatch.
 - [x] Exercise two independently computed `usize` operands in the projected fixture and carry their strict addition into the dynamic `Element` address.
 - [x] Execute the computed-array body in the Wasm machine model, including the minimal i64 address instruction subset.
 - [x] Extract the computed-array fixture's complete MIR request sequence through its stack release and return.

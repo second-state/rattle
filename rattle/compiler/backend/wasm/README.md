@@ -102,6 +102,8 @@ For [commands with statics](refinement/README.md#loading-statics-and-active-data
 
 For [aggregate copies](refinement/README.md#copying-an-aggregate-across-live-blocks), replay matches one MIR access to a sequence of Wasm loads or stores. It checks every part's width and effective address, including writes that leave the bytes unchanged.
 
+[Generic call replay](refinement/README.md#resolving-generic-calls-and-raw-pointers) distinguishes instances of a single MIR function even when they share a Wasm signature. It checks the ordinary pointer arithmetic helpers on stack and mapped memory, including unaligned accesses and a pointer recovered from an exposed address.
+
 The [memory growth rules](refinement/README.md#growing-linear-memory-and-mapping-fresh-pages) relate a fresh region of linear memory to a MIR page mapping and model a refused request. They assume enough host resources up to the memory32 limit. [Page mapping replay](refinement/README.md#replaying-a-compiled-page-mapping) follows the emitted allocator through successful mapping, whole or partial release and reuse. Reusing an address requires zeroed bytes and fresh MIR provenance.
 
 Use `--expect BYTE --growth-bytes BYTES` to [check cumulative host growth](refinement/README.md#checking-host-growth-against-mir-usage) during mapping and remapping. This also works with `--refused-map`. The default `--growth-budget mir` requires the original MIR budget. With [`--growth-budget wasm`](refinement/README.md#allowing-whole-wasm-pages), the proof rounds the cumulative ceiling up to whole 64 KiB pages and bounds the extra space by 61,440 bytes at every running snapshot. Ordinary page replay checks memory and control flow without checking that resource bound.

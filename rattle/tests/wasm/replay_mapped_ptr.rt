@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use core::operations;
+
+fn read<T: Copy>(p: *const T, index: usize) -> T {
+    unsafe { *p.add(index) }
+}
+
+fn main() -> u8 {
+    unsafe {
+        let p = operations::map_pages(32);
+        *p.add(3) = 42;
+        let v = read(p, 3);
+        operations::unmap_pages(p, 32);
+        v
+    }
+}

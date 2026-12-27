@@ -55,6 +55,7 @@ pub mod WideWord
 pub mod Wide
 pub mod DynamicMir
 pub mod ReplayMir
+pub mod Instances
 pub mod ReplayEvent
 pub mod Replay
 pub mod ReplayRange

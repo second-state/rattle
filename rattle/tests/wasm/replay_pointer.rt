@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0
+
+fn read<T: Copy>(base: *const T, index: usize) -> T {
+    unsafe { *base.add(index) }
+}
+
+fn main() -> u8 {
+    let mut buffer = [0u32; 4];
+    let base = &raw mut buffer[0];
+    unsafe {
+        *base.add(2) = 37;
+    }
+    let val = read(base, 2);
+    if val == 37 { 42 } else { 0 }
+}

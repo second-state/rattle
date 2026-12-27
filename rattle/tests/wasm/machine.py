@@ -1122,7 +1122,67 @@ def check_remapping(theory):
             reject_replay(theory, replay_claim(changed, table, 512, 42, budget=steps), change)
 
 
+def check_instances(theory):
+    # Keep the byte result and the Wasm signature unchanged. The two
+    # identity instances have the very same body. Both pointer helpers
+    # compute the same address for the arguments used here.
+    cases = [
+        ("generic", 109, 3, "41 2a 10 05", "41 2a 10 06", 1, "identity<u32> in place of identity<u8>"),
+        ("pointer", 132, 4, "42 04 7e", "42 02 7e", 2, "a two-byte stride in both u32 pointer helpers"),
+        ("mapped_ptr", 1348, 4, "10 10", "10 04", 1, "the mutable helper in place of the const helper"),
+    ]
+    for name, steps, count, original, replacement, occurrences, change in cases:
+        source = ROOT / f"tests/wasm/replay_{name}.rt"
+        with tempfile.TemporaryDirectory() as work:
+            module = Path(work) / f"{name}.wasm"
+            table = compile_projected(source, module, 512)
+            if len(table) != count:
+                raise SystemExit(f"unexpected number of generic declarations for {name}")
+            if name == "mapped_ptr":
+                verify_refusals(theory, module, table, 512, 42, [], growth=65536, growth_budget="wasm",
+                                budget=steps, source=source)
+            else:
+                verify_replay(theory, module, table, 512, 42, budget=steps, exact=steps, source=source)
+            body = module.read_bytes()
+            before = bytes.fromhex(original)
+            if body.count(before) != occurrences:
+                raise SystemExit(f"unexpected instruction sequence for {name}")
+            module.write_bytes(body.replace(before, bytes.fromhex(replacement)))
+            check_modes(module, 42, trap=False)
+            # The mutable helper takes additional instructions. Leave room
+            # to prove the changed exit independently of the call mismatch.
+            reject_replay(theory, replay_claim(module, table, 512, 42, budget=steps + 16), change)
+
+
+def check_raw_places(theory):
+    with tempfile.TemporaryDirectory() as work:
+        module = Path(work) / "pointers.wasm"
+        source = ROOT / "tests/wasm/replay_exposed.rt"
+        table = compile_projected(source, module, 512)
+        verify_replay(theory, module, table, 512, 42, exact=92, source=source)
+        # addr returns the same integer as expose_provenance but leaves
+        # no block for the cast back to a pointer to discover.
+        [(main, payload)] = table.items()
+        expose = bytes.fromhex("1b 0d 02 02 00 00 00")
+        if payload.count(expose) != 1:
+            raise SystemExit("missing address exposure")
+        hidden = {main: payload.replace(expose, bytes.fromhex("1b 0b 02 02 00 00 00"))}
+        reject_replay(theory, replay_claim(module, hidden, 512, 42), "an address without exposed provenance")
+
+        source = ROOT / "tests/wasm/replay_unaligned.rt"
+        table = compile_projected(source, module, 512)
+        verify_replay(theory, module, table, 512, 42, exact=136, source=source)
+        aligned = Path(work) / "aligned.rt"
+        aligned.write_text(source.read_text().replace("load_unaligned(q)", "load(q)"))
+        other = Path(work) / "aligned.wasm"
+        stricter = compile_projected(aligned, other, 512)
+        check_modes(other, 42, trap=False)
+        reject_replay(theory, replay_claim(module, stricter, 512, 42), "an aligned MIR load at offset one")
+
+
 def check_replays(theory):
+    check_instances(theory)
+    check_raw_places(theory)
     check_refusals(theory)
     check_full_page(theory)
     check_remap_growth(theory)

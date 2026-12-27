@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use core::operations;
+
+fn main() -> u8 {
+    unsafe {
+        let mut bytes = [0u8; 8];
+        let p = &raw mut bytes[0];
+        let q = p.add(1) as *mut u32;
+        operations::store_unaligned(q, 0x11222a44);
+        let value = operations::load_unaligned(q);
+        if value == 0x11222a44 { *p.add(2) } else { 0 }
+    }
+}

@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0
+
+fn identity<T>(it: T) -> T {
+    it
+}
+
+fn wrap<T>(it: T) -> T {
+    identity(it)
+}
+
+fn main() -> u8 {
+    let a = wrap(40u64);
+    let b = wrap(2u32);
+    if a == 40 && b == 2 { identity(42u8) } else { 0 }
+}
