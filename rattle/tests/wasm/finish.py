@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 ENGINE = os.environ.get("WASMEDGE", "wasmedge")
 
 
-def run_modes(module):
+def mode_commands(module):
     subprocess.run([ENGINE, "validate", "--wasm-2", module], check=True)
     for mode in ("interpreter", "jit", "aot"):
         target = module
@@ -21,8 +21,12 @@ def run_modes(module):
             target = module.with_suffix(".aot.wasm")
             subprocess.run([ENGINE, "compile", "--wasm-2", "--log-level", "error", module, target],
                            check=True, timeout=60)
-        yield mode, subprocess.run([ENGINE, "--log-level", "error", "--run-mode", mode, target],
-                                   capture_output=True, timeout=60)
+        yield mode, [ENGINE, "--log-level", "error", "--run-mode", mode, target]
+
+
+def run_modes(module):
+    for mode, command in mode_commands(module):
+        yield mode, subprocess.run(command, capture_output=True, timeout=60)
 
 
 def check(folder, name, size, status):

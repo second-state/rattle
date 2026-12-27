@@ -19,6 +19,7 @@ from RattleWasm.Module use Code, const, end_block, global_get, if_then, lt_u, su
 from RattleWasm.Packed use Table
 from RattleWasm.Replay use Continuation, image_at, prefix, replay, sync
 from RattleWasm.ReplayMir use Separated
+from RattleWasm.Serial use move as scheduled
 from RattleWasm.Simulation use Exits, Move, host, prepend, schedule, success
 from RattleWasm.Termination use finish_as, terminal_status
 from native.Bool use eqb, leb, ltb
@@ -111,7 +112,7 @@ trace p entries code ticks bases m s apart ok =
     go (replay p entries code ticks false bases m s) refl ok
   where
     rule : Continuation p code
-    rule = record { holds = Path p code; extend = segment }
+    rule = record { holds = Path p code; extend = λ mem tick. segment mem (scheduled tick) }
 
     go : (r : Option State)
         → replay p entries code ticks false bases m s ≡ r

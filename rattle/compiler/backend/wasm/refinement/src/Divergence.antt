@@ -1,0 +1,87 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A productive invariant suffices even if neither machine ever revisits
+-- the same state. At every synchronization both machines must advance.
+from Prim.Native.Nat use ℕ
+from RattleBehavior.Behavior use Allows, Source, StartsIn, running
+from RattleDenotation.Program use Program
+from RattleMachine.Machine use State
+from RattleWasm.Invariant use MemoryRelation, Relation
+from RattleWasm.Machine use
+    Frame, Image, State as Wasm, Store, active, invalid, run, steady, step, stopped
+from RattleWasm.Serial use Turn, fair, move
+from RattleWasm.Simulation use Next, Simulation, follow
+from RattleWasm.Termination use terminal_status
+from std.Bool use false
+from std.List use List, []
+from std.Path use refl, subst
+
+pub data Progress (p : Program) (code : Image) (inv : Relation) : State → Wasm → Type 0 where
+  progress : {m after : State} {st : Store} {f : Frame} {back : List Frame}
+      → MemoryRelation m (active st f back)
+      → Turn p m after
+      → (d : ℕ) → inv after (run code d (step code (active st f back)))
+      → Progress p code inv m (active st f back)
+
+abbrev pub Active : Wasm → Type 0
+Active (active _ _ _) = Unit
+Active _ = ⊥
+
+pub record Diverges (src : Source) (code : Image) (entry : Wasm) : Type 1 where
+  pub simulation : Simulation src code entry
+  pub forever : (fuel : ℕ) → Active (run code fuel entry)
+  pub explains : Allows src (λ _ _. false) (terminal_status running [])
+
+-- A stuck, trapped or terminated state can never become active again.
+earlier : {code : Image} (s : Wasm) (d : ℕ) → Active (run code d s) → Active s
+earlier (active _ _ _) _ _ = tt
+earlier {code} invalid d later = subst Active (steady code d invalid refl) later
+earlier {code} (stopped store how) d later =
+    subst Active (steady code d (stopped store how) refl) later
+
+abbrev Point : Relation → Type 0
+Point inv = (m : State) × (s : Wasm) × inv m s
+
+mod _ {p : Program} {code : Image} {inv : Relation} where
+  memory : {m : State} {s : Wasm} → Progress p code inv m s → MemoryRelation m s
+  memory (progress image _ _ _) = image
+
+  advance : {m : State} {s : Wasm} → Progress p code inv m s → Next p code inv m s
+  advance (progress _ tick d later) = (_, move tick, d, later)
+
+  active_now : {m : State} {s : Wasm} → Progress p code inv m s → Active s
+  active_now (progress _ _ _ _) = tt
+
+  abbrev next : {m : State} {s : Wasm} → Progress p code inv m s → Point inv
+  next (progress _ _ d later) = (_, _, later)
+
+  turn : {m : State} {s : Wasm} (go : Progress p code inv m s) → Turn p m (next go).0
+  turn (progress _ tick _ _) = tick
+
+mod _ (src : Source) (code : Image) (entry : Wasm) (initial : State) (starts : StartsIn src initial)
+    (inv : Relation) (first : inv initial entry)
+    (productive : (m : State) (s : Wasm) → inv m s → Progress src.program code inv m s) where
+  abbrev sim : Simulation src code entry
+  sim = record {
+    states = record {
+      invariant = record { initial = initial; starts = starts; relation = inv; at_start = first };
+      memory = λ m s at. memory (productive m s at);
+    };
+    advance = λ m s at. advance (productive m s at);
+  }
+
+  forever : (n : ℕ) → Active (run code n entry)
+  forever n =
+      let end = follow sim n initial entry (0, first, memory (productive initial entry first)) in
+      let d = end.2.0 in
+      earlier {code = code} (run code n entry) d
+        (active_now (productive end.0 (run code d (run code n entry)) end.2.1))
+
+  pub prove : Diverges src code entry
+  prove = record {
+    simulation = sim;
+    forever = forever;
+    explains =
+        fair src (Point inv) (initial, entry, first) (λ a. a.0) (λ a. next (productive a.0 a.1 a.2))
+          starts λ a. turn (productive a.0 a.1 a.2);
+  }

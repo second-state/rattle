@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
+
+fn main() -> u8 {
+    let mut value = 7u8;
+    let ptr = &mut value;
+    *ptr = 42;
+    if *ptr == 42 {
+        loop {}
+    }
+    *ptr
+}

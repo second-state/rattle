@@ -19,7 +19,11 @@ def main():
     outcome = parser.add_mutually_exclusive_group(required=True)
     outcome.add_argument("--expect", type=int, help="expected exit byte")
     outcome.add_argument("--overflow", action="store_true", help="expect a refused guest stack frame")
+    outcome.add_argument("--cycle", type=int, nargs=2, metavar=("PREFIX", "PERIOD"),
+                         help="prove silent divergence from a repeating pair of states (Wasm steps)")
     args = parser.parse_args()
+    if args.cycle and (args.cycle[0] < 0 or args.cycle[1] <= 0 or sum(args.cycle) > args.fuel):
+        parser.error("--cycle requires PREFIX >= 0, PERIOD > 0 and PREFIX + PERIOD <= --fuel")
     if args.fuel <= 0:
         parser.error("--fuel must be positive")
     if not 0 <= args.stack_size <= 2**30 - 1024:
@@ -31,12 +35,15 @@ def main():
         parser.error("expected a Rattle source file")
     # Match the backend's 16-byte stack rounding for the initial globals.
     stack = (args.stack_size + 15) // 16 * 16
-    expected = "overflow" if args.overflow else args.expect
     with tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory() as project:
         module = Path(work) / "candidate.wasm"
         table = machine.compile_projected(source, module, stack)
         theory = reference.prepare(Path(project))
-        machine.verify_replay(theory, module, table, stack, expected, budget=args.fuel, source=source)
+        if args.cycle:
+            machine.verify_cycle(theory, module, table, stack, *args.cycle, source=source)
+        else:
+            expected = "overflow" if args.overflow else args.expect
+            machine.verify_replay(theory, module, table, stack, expected, budget=args.fuel, source=source)
 
 
 if __name__ == "__main__":

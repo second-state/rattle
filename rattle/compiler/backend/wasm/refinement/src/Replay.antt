@@ -10,6 +10,7 @@ from RattleLanguage.Value use Byte, byte, uninit
 from RattleMachine.Machine use State, halted, running
 from RattleMemory.Memory use Block
 from RattleWasm.Command use ExecutionOf, initial, source, starts
+from RattleWasm.Divergence use Progress, progress
 use RattleWasm.Entry
 from RattleWasm.Execution use Gives, exit_of, outcome
 from RattleWasm.Invariant use MemoryRelation, Relation
@@ -19,7 +20,8 @@ from RattleWasm.Memory use Memory, fits
 from RattleWasm.Packed use Table
 from RattleWasm.ReplayEvent use Action, decide, move, reject, wait
 from RattleWasm.ReplayMir use Advances, Separated, advance, advances
-from RattleWasm.Simulation use Move, Path, allowed, completed, last, segment, simulate_path
+from RattleWasm.Serial use Turn, move as scheduled
+from RattleWasm.Simulation use Path, allowed, completed, last, segment, simulate_path
 from RattleWasm.Status use expected
 from native.Bool use all_below, eqb, leb, of_all_below
 from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
@@ -116,7 +118,7 @@ pub record Continuation (p : Program) (code : Image) : Type 1 where
   pub holds : Relation
   pub extend : {m after : State} {st : Store} {f : Frame} {back : List Frame}
       → MemoryRelation m (active st f back)
-      → Move p m after
+      → Turn p m after
       → (d : ℕ) → holds after (run code d (step code (active st f back)))
       → holds m (active st f back)
 
@@ -129,6 +131,24 @@ mod _ {p : Program} {code : Image} (c : Continuation p code) where
   here false path = path
   here true path = (0, path)
 
+  -- Expose the first turn of a nonempty replay. Returning just the
+  -- continuation would also allow an empty path to witness a cycle.
+  abbrev Begun : Bool → Relation
+  Begun true = Pending true
+  Begun false = Progress p code c.holds
+
+  begin : {m after : State} {st : Store} {f : Frame} {back : List Frame} (delay : Bool)
+      → MemoryRelation m (active st f back)
+      → Turn p m after
+      → (d : ℕ) → c.holds after (run code d (step code (active st f back)))
+      → Begun delay m (active st f back)
+  begin false memory tick d tail = progress memory tick d tail
+  begin true memory tick d tail = (0, c.extend memory tick d tail)
+
+  join : {m : State} {s : Wasm} (delay : Bool) → Begun delay m s → Pending delay m s
+  join true later = later
+  join false (progress memory tick d tail) = c.extend memory tick d tail
+
   -- One delayed Wasm instruction increases the delay by one. A scheduling
   -- step discharges the delay of the tail and restores the memory relation.
   mod _ (bases : List ℕ) (m end : State) where
@@ -139,7 +159,7 @@ mod _ {p : Program} {code : Image} (c : Continuation p code) where
             → Separated x
             → next bs x ≡ some end
             → Pending true x (step code s))
-        → Pending delay m s
+        → Begun delay m s
     extend s true next wait apart ok tail = let more = tail bases m apart ok in (suc more.0, more.1)
     extend (active st f back) delay next (move base rest) apart ok tail =
         let check = sync m st.memory in
@@ -148,9 +168,8 @@ mod _ {p : Program} {code : Image} (c : Continuation p code) where
         let result = bind_found (advance p base m) (next rest) guard.2 in
         let proof = subst (Advances p m) result.1 (advances p base m) in
         let more = tail rest result.0 (proof.1 apart) result.2 in
-        here delay (
-          c.extend {after = result.0} (image_at m (active st f back) apart good) proof.0 more.0
-            more.1)
+        begin {after = result.0} delay (image_at m (active st f back) apart good) proof.0 more.0
+          more.1
     extend _ _ _ _ _ bad _ = absurd (none-ne-some end bad)
 
   -- Prepend an arbitrary replayed prefix to a proof of the remaining run.
@@ -167,7 +186,19 @@ mod _ {p : Program} {code : Image} (c : Continuation p code) where
   prefix _ zero _ (_ ∷ _) _ _ end _ bad _ = absurd (none-ne-some end bad)
   prefix entries (suc n) delay bases m s end apart ok tail =
       let later = step code s in
-      extend bases m end s delay (λ bs x. replay p entries code n true bs x later)
+      join delay (
+        extend bases m end s delay (λ bs x. replay p entries code n true bs x later)
+          (action entries code bases m s) apart ok
+          λ bs x d accepted. prefix entries n true bs x later end d accepted tail)
+
+  pub first : (entries : Table) (n : ℕ) (bases : List ℕ) (m : State) (s : Wasm) (end : State)
+      → Separated m
+      → replay p entries code (suc n) false bases m s ≡ some end
+      → (Separated end → c.holds end (run code (suc n) s))
+      → Progress p code c.holds m s
+  first entries n bases m s end apart ok tail =
+      let later = step code s in
+      extend bases m end s false (λ bs x. replay p entries code n true bs x later)
         (action entries code bases m s) apart ok
         λ bs x d accepted. prefix entries n true bs x later end d accepted tail
 
@@ -179,8 +210,9 @@ pub prepend :
     → Path p code end (run code ticks s)
     → Path p code m s
 prepend p entries code ticks bases m s end apart ok tail =
-    prefix {p = p} {code = code} (record { holds = Path p code; extend = segment }) entries ticks
-      false bases m s end apart ok λ _. tail
+    prefix {p = p} {code = code}
+      (record { holds = Path p code; extend = λ mem tick. segment mem (scheduled tick) }) entries
+      ticks false bases m s end apart ok λ _. tail
 
 gives : (top n : ℕ) → Gives (some (expected top n)) n
 gives _ zero = refl

@@ -1,0 +1,100 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Replay from launch to a synchronization point and then back to the
+-- exact same pair. A period pays for at least one real turn on both sides.
+from Prim.Native.Nat use suc, ℕ
+from RattleBehavior.Behavior use Source
+from RattleDenotation.Expressions use Locals, update
+from RattleDenotation.Program use Program
+from RattleLanguage.Value use Value
+from RattleMachine.Machine use State
+from RattleWasm.Command use initial, source, starts
+use RattleWasm.Divergence
+from RattleWasm.Divergence use Diverges, Progress, progress
+use RattleWasm.Entry
+from RattleWasm.Invariant use MemoryRelation
+from RattleWasm.Machine use Frame, Image, State as Wasm, Store, active, run, step
+from RattleWasm.Packed use Table
+from RattleWasm.Replay use Continuation, first, prefix, replay
+from RattleWasm.ReplayMir use Separated
+from RattleWasm.Serial use Turn
+from std.Bool use false, false≢true
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use fun_ext, refl, subst, sym, ◌≡◌
+
+-- MIR locals are functions. Discard overwritten assignments when
+-- comparing loop heads, including a write through a temporary slot.
+pub shadow : (m : Locals) (i : ℕ) (x y : Value) → update (update m i x) i y ≡ update m i y
+shadow m i x y = fun_ext λ k. grind_qf
+
+pub shadow_across : (m : Locals) (i j : ℕ) (x y z : Value)
+    → update (update (update m i x) j y) i z ≡ update (update m j y) i z
+shadow_across m i j x y z = fun_ext λ k. grind_qf
+
+-- Every point on either the prefix or the period has a finite suffix
+-- leading to the same loop head.
+data Path (p : Program) (code : Image) (head : State) (target : Wasm) : State → Wasm → Type 0 where
+  again : Separated head → Path p code head target head target
+  segment : {m after : State} {st : Store} {f : Frame} {back : List Frame}
+      → MemoryRelation m (active st f back)
+      → Turn p m after
+      → (d : ℕ) → Path p code head target after (run code d (step code (active st f back)))
+      → Path p code head target m (active st f back)
+
+mod _ {p : Program} {code : Image} (head : State) (target : Wasm) where
+  abbrev rule : Continuation p code
+  rule = record { holds = Path p code head target; extend = segment }
+
+  separated : {m : State} {s : Wasm} → Path p code head target m s → Separated head
+  separated (again apart) = apart
+  separated (segment _ _ _ tail) = separated tail
+
+  productive :
+      Progress p code (Path p code head target) head target
+      → (m : State) (s : Wasm) → Path p code head target m s
+      → Progress p code (Path p code head target) m s
+  productive go _ _ (again _) = go
+  productive _ _ _ (segment memory tick d tail) = progress memory tick d tail
+
+-- Neither a failed prefix nor a failed second replay witnesses a cycle.
+abbrev pub Repeats : Program → Table → Image → ℕ → List ℕ → Option State → Wasm → Type 0
+Repeats _ _ _ _ _ none _ = ⊥
+Repeats p entries code n bases (some m) s = replay p entries code (suc n) false bases m s ≡ some m
+
+mod _ (entries : Table) (main stack : ℕ) (code : Image) (start ticks n : ℕ)
+    (bases more : List ℕ) where
+  abbrev src : Source
+  src = source entries main stack
+
+  abbrev launch : Wasm
+  launch = initial code start stack
+
+  abbrev top : Wasm
+  top = run code ticks launch
+
+  abbrev middle : Option State
+  middle = replay src.program entries code ticks false bases (Entry.initial main) launch
+
+  pub prove :
+      Repeats src.program entries code n more middle top
+      → run code (suc n) top ≡ top
+      → Diverges src code launch
+  prove checked loops = go middle refl checked
+    where
+      go : (r : Option State)
+          → middle ≡ r
+          → Repeats src.program entries code n more r top
+          → Diverges src code launch
+      go none _ bad = absurd bad
+      go (some head) ok cycle =
+          let inv = Path src.program code head top in
+          let c = rule {p = src.program} {code = code} head top in
+          let apart : Separated (Entry.initial main) = λ _ _ _ has _. absurd (false≢true has) in
+          let path =
+            prefix c entries ticks false bases (Entry.initial main) launch head apart ok again in
+          let turn =
+            first c entries n more head top head (separated head top path) cycle
+              λ d. subst (inv head) (sym loops) (again d) in
+          Divergence.prove src code launch (Entry.initial main) (starts entries main stack) inv path
+            (productive head top turn)

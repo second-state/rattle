@@ -202,12 +202,13 @@ This inductive bound applies to nullary functions with one direct child per call
 ```sh
 python3 -B tests/wasm/replay.py tests/wasm/replay_tree.rt --expect 42
 python3 -B tests/wasm/replay.py tests/wasm/replay_tree.rt --stack-size 48 --overflow
+python3 -B tests/wasm/replay.py tests/wasm/replay_loop.rt --cycle 26 2
 ```
 
-[The driver](../../../../tests/wasm/replay.py) accepts a single `.rt` file with a closed `u8` entry. Choose an expected exit byte or an explicit guest stack overflow. The defaults are 64 bytes of stack and `--fuel 512`. The driver stages a fresh projection, checks it with AnTT, compares the complete Wasm file with an ordinary build, then runs the module in all three WasmEdge modes. It keeps generated files in a temporary directory. The scope of `./wasm.sh verify-mir` is unchanged.
+[The driver](../../../../tests/wasm/replay.py) accepts a single `.rt` file with a closed `u8` entry. Choose an expected exit byte, a guest stack overflow or a [repeating execution](#proving-silent-divergence). The defaults are 64 bytes of stack and `--fuel 512`. The driver stages a fresh projection, checks it with AnTT, compares the complete Wasm file with an ordinary build, then runs the module in all three WasmEdge modes. It keeps generated files in a temporary directory. The scope of `./wasm.sh verify-mir` is unchanged.
 
-- [Machine.antt](src/Machine.antt) computes the number of steps to the first inactive state within the budget. `within` proves that this count is bounded and `same_end` proves that the machine reaches the same state at the full budget. The driver requires a terminal outcome. For [the recursive sample](../../../../tests/wasm/replay_tree.rt), `--fuel 146` falls one step short and the proof fails.
-- [Placement.antt](src/Placement.antt) proposes stack addresses by looking ahead up to 16 instructions for the prologue's stack-pointer update. It rounds each address up to the requested alignment and skips overlapping live slots in allocation order. This heuristic targets ascending frame layouts and can miss valid placements. Replay independently checks its proposals. The driver supplies no branch choices, loaded values, callees, synchronization points or allocation addresses.
+- [Machine.antt](src/Machine.antt) computes the number of steps to the first inactive state within the budget. `within` proves that this count is bounded and `same_end` proves that the machine reaches the same state at the full budget. Both finite claims require a terminal outcome. For [the recursive sample](../../../../tests/wasm/replay_tree.rt), `--fuel 146` falls one step short and the proof fails.
+- [Placement.antt](src/Placement.antt) proposes stack addresses by looking ahead up to 16 instructions for the prologue's stack-pointer update. It rounds each address up to the requested alignment and skips overlapping live slots in allocation order. This heuristic targets ascending frame layouts and can miss valid placements. Replay independently checks its proposals. For finite claims the driver supplies no branch choices, loaded values, callees, synchronization points or allocation addresses.
 - [ReplayMir.antt](src/ReplayMir.antt) uses the real MIR entry, continuations, silent loop choices and world operations. Every successful step is a scheduled move of the awake thread. The world checks memory access history and the proof preserves disjointness of live blocks.
 - [ReplayEvent.antt](src/ReplayEvent.antt) checks call depth, projected target, arity, arguments in operand-stack order and return values. For each load or store it checks the direction, width and effective address including the instruction offset. A delay before the next MIR move cannot cross a call, return or memory instruction. The initial move admits no delay.
 - At each synchronization point the proof checks the page bound, every live block's bounds and absence of holes, and all initialized bytes. `prefix` extends a proof of the remaining execution through an accepted prefix, absorbing a finite delay into the preceding segment. `prepend` specializes this rule to successful simulation paths. `prove` gives bounded progress and a fair MIR explanation for every successful exit at any fuel.
@@ -224,7 +225,7 @@ python3 -B tests/wasm/replay.py tests/wasm/replay_tree.rt --stack-size 48 --over
 
 Each branching module includes both arms. One uses a loaded word as the argument of a recursive call. The other calls a separate function. Both paths reload a live caller byte after the call. A further test allocates a byte and a word in every recursive frame and reads the saved byte after each child returns. The tests cross builds with different computed indices or recursive arguments, shift an all-zero array, overlap allocations and edit an unused function. All of these changes preserve the sample exit and must fail the corresponding proof.
 
-Replay covers a concrete run of each closed command. The general theorem is conditional on successful replay and a matching machine outcome. It assumes the ordinary `proc_exit` layout and projected function order. Missing or extra placements, unsupported operations and exhausted fuel before termination cannot establish the certificate. Universal bounds for arbitrary recursion, arbitrary raw pointers, effects and nontermination remain open.
+Replay covers a concrete run of each closed command. The general theorem is conditional on successful replay and a matching machine outcome. It assumes the ordinary `proc_exit` layout and projected function order. Missing or extra placements, unsupported operations and exhausted fuel before termination cannot establish the certificate. Universal bounds for arbitrary recursion, arbitrary raw pointers and effects remain open.
 
 ### Refusing a frame reservation
 
@@ -242,6 +243,21 @@ The recursive entry above uses the same source at four stack sizes. The test che
 | 64 | — | 147 | Host exit 42 |
 
 Changing the global read by the guard can preserve both trap and step count. The check rejects that change and also rejects a claim that an earlier guard failed when only a later one did. The proof covers explicit guest stack checks. Other traps, engine resource limits and the synthetic WASI finish frame remain outside this overflow rule.
+
+### Proving silent divergence
+
+[Serial.antt](src/Serial.antt) constructs a fair infinite MIR run from a relation that supplies a real turn at every point. The only thread is awake and scheduled, its world has an empty trace and the step passes over no write. The clock advances at each turn. [Divergence.antt](src/Divergence.antt) requires the memory relation and one or more Wasm steps for each turn. Any invariant closed under this rule gives a simulation, a proof that Wasm is active at every fuel and an `Allows` witness for the continuously running behavior.
+
+[Cycle.antt](src/Cycle.antt) constructs such an invariant from a finite prefix and a positive period. The driver accepts `--cycle PREFIX PERIOD` in Wasm steps with their sum bounded by `--fuel`. Replay checks the prefix from launch, then replays a full period from the resulting pair. Both complete states must return to the loop head, including locals, call stacks, memory and MIR access history. The first step of the period must schedule a MIR turn. The rule therefore excludes a halted or trapped fixed point. The driver can infer placements in the prefix and supplies no new allocations in the period. Loops with a growing access history need a different invariant.
+
+| Compiled loop | Prefix | Period |
+|---|---:|---:|
+| Empty loop | 2 | 2 |
+| Alternating branches assigning a local | 4 | 20 |
+| Repeated call to a wrapping multiplication helper | 30 | 12 |
+| [Loop with a live stack byte](../../../../tests/wasm/replay_loop.rt) | 26 | 2 |
+
+The certificate checks the full file and the compiler's packed MIR semantics. Negative tests shorten the period, pair a looping file with terminating MIR and treat a stack trap as a fixed point. WasmEdge validation and one second of silent execution per mode provide independent smoke tests. Only the AnTT proof establishes divergence.
 
 ### Checking a complete scalar command
 
@@ -379,7 +395,8 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] Link a variable function list with i32 signatures and mixed locals into the full `proc_exit` binary. Check the code of both branches on each build.
 - [ ] Generalize the bounds for branching and recursive calls beyond individual terminating executions.
 - [ ] Connect heap allocation and data segments to ordinary compiled commands.
-- [ ] Define how other traps, resource refusals, divergence and scheduling relate to MIR. Restrict claims to supported programs until the serial scheduler can justify the required progress properties.
+- [x] [Prove silent divergence](#proving-silent-divergence) for productive serial invariants, including replayed cycles with branching, calls and live memory.
+- [ ] Define how other traps, resource refusals, observable infinite executions and scheduling relate to MIR. Restrict claims to supported programs until the serial scheduler can justify the required progress properties.
 
 ## Reproduce the checks
 

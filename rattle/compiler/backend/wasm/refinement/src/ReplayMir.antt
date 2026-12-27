@@ -17,7 +17,7 @@ from RattleMemory.Proofs.Memory use Disjoint, IfDone, if_done-bind, stays_disjoi
 from RattleMemory.Result use Result, done
 from RattleTrees.Node use choose, fin, op, ret
 from RattleTrees.Tree use root
-from RattleWasm.Simulation use Move, schedule
+from RattleWasm.Serial use Turn, turn
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr
@@ -32,7 +32,7 @@ Separated (running _ w) = Disjoint w.memory
 Separated (halted _ _) = Unit
 
 abbrev pub Advances : Program → State → Option State → Type 0
-Advances p m (some next) = Move p m next × (Separated m → Separated next)
+Advances p m (some next) = Turn p m next × (Separated m → Separated next)
 Advances _ _ none = Unit
 
 abbrev placement : (o : MemoryOp) → ℕ → MemoryChoice o
@@ -61,17 +61,19 @@ mod _ (p : Program) (w : World) (o : MemoryOp) (c : MemoryChoice o) where
         if_done-bind good recorded _ λ _ _. stays_disjoint t o c w.memory pair.1 pair.0 step prior
 
   performed : (k : MemoryAnswer o → Computation) (ks : List Caller)
+      → w.trace ≡ []
       → is_asleep w 0 ≡ false
       → Advances p
           (running [ at_node (op (inl (on_world (plain o))) k) ks ] w)
           (resume k ks (perform p.declarations.target 0 (plain o) c w))
-  performed k ks awake = go (perform p.declarations.target 0 (plain o) c w) refl
+  performed k ks empty awake = go (perform p.declarations.target 0 (plain o) c w) refl
     where
       go : (r : Result (MemoryAnswer o × World))
           → perform p.declarations.target 0 (plain o) c w ≡ r
           → Advances p (running [ at_node (op (inl (on_world (plain o))) k) ks ] w) (resume k ks r)
-      go (done (answer, after)) ok = (schedule awake (performs (plain o) k ks c answer after ok),
-          λ prior. subst (λ r. IfDone r λ pair. Disjoint pair.1.memory) ok (preserves prior))
+      go (done (answer, after)) ok =
+          (turn empty awake (performs (plain o) k ks c answer after ok) refl,
+            λ prior. subst (λ r. IfDone r λ pair. Disjoint pair.1.memory) ok (preserves prior))
       go _ _ = tt
 
 mod _ (p : Program) (base : ℕ) (w : World) where
@@ -86,29 +88,37 @@ mod _ (p : Program) (base : ℕ) (w : World) where
   dispatch (at_node (ret v) []) = some (halted (returned v) w.trace)
   dispatch _ = none
 
-  sound : (t : Thread) → is_asleep w 0 ≡ false → Advances p (running [ t ] w) (dispatch t)
-  sound (at_node (op (inr fn) k) ks) awake = (schedule awake (moves (calls fn k ks)), λ d. d)
-  sound (at_node (op (inl (reserve room)) k) ks) awake =
-      (schedule awake (moves (reserves room k ks)), λ d. d)
-  sound (at_node (op (inl (on_world (plain o))) k) ks) awake =
-      performed p w o (placement o base) k ks awake
-  sound (at_node (choose (fin zero) k) ks) awake =
-      (schedule awake (moves (chooses (fin 0) k ks (0, silent))), λ d. d)
-  sound (at_node (ret v) (k ∷ ks)) awake = (schedule awake (moves (returns v k ks)), λ d. d)
-  sound (at_node (ret v) []) awake =
-      (schedule awake (halts (at_node (ret v) []) (returned v) refl), λ _. tt)
-  sound _ _ = tt
+  sound : (t : Thread)
+      → w.trace ≡ []
+      → is_asleep w 0 ≡ false
+      → Advances p (running [ t ] w) (dispatch t)
+  sound (at_node (op (inr fn) k) ks) empty awake =
+      (turn empty awake (moves (calls fn k ks)) refl, λ d. d)
+  sound (at_node (op (inl (reserve room)) k) ks) empty awake =
+      (turn empty awake (moves (reserves room k ks)) refl, λ d. d)
+  sound (at_node (op (inl (on_world (plain o))) k) ks) empty awake =
+      performed p w o (placement o base) k ks empty awake
+  sound (at_node (choose (fin zero) k) ks) empty awake =
+      (turn empty awake (moves (chooses (fin 0) k ks (0, silent))) refl, λ d. d)
+  sound (at_node (ret v) (k ∷ ks)) empty awake =
+      (turn empty awake (moves (returns v k ks)) refl, λ d. d)
+  sound (at_node (ret v) []) empty awake =
+      (turn empty awake (halts (at_node (ret v) []) (returned v) refl) refl, λ _. tt)
+  sound _ _ _ = tt
+
+abbrev blocked : World → Bool
+blocked w = elim w.trace [ [] ↦ is_asleep w 0 | _ ∷ _ ↦ true ]
 
 abbrev pub advance : Program → ℕ → State → Option State
-advance p base (running [ t ] w) = cond (is_asleep w 0) none (dispatch p base w t)
+advance p base (running [ t ] w) = cond (blocked w) none (dispatch p base w t)
 advance _ _ _ = none
 
 pub advances : (p : Program) (base : ℕ) (m : State) → Advances p m (advance p base m)
-advances p base (running [ t ] w) = check (is_asleep w 0) refl
+advances p base (running [ t ] w) = check (blocked w) refl
   where
     check : (b : Bool)
-        → is_asleep w 0 ≡ b
+        → blocked w ≡ b
         → Advances p (running [ t ] w) (cond b none (dispatch p base w t))
     check true _ = tt
-    check false awake = sound p base w t awake
+    check false good = sound p base w t (grind_qf only good) (grind_qf only good)
 advances _ _ _ = tt

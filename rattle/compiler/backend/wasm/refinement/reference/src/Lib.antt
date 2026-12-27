@@ -11,6 +11,7 @@ from RattleBehavior.Behavior use Source
 from RattleLanguage.Syntax use Function
 use RattleWasm.Command
 from RattleWasm.Command use ExecutionOf
+from RattleWasm.Divergence use Diverges
 use RattleWasm.File
 from RattleWasm.Mir use command
 from RattleWasm.Module use Bytes, Image
@@ -102,12 +103,37 @@ pub certify_overflow :
     → File.binary image root stack labels ≡ some bytes
     → Overflow (Command.source entries main stack) main stack image root ticks
     → OverflowCertificate bytes entries main stack image root ticks labels
-certify_overflow {entries = entries} {main = main} {stack = stack} {image = image}
-    {root = root} {ticks = ticks} ok file proof =
+certify_overflow {entries = entries} {main = main} {stack = stack} {image = image} {root = root}
+      {ticks = ticks} ok file proof =
     record {
       emitted = file;
       aligned = ok;
       refines =
           subst (λ src. Overflow src main stack image root ticks)
+            (same_source entries main stack ok) proof;
+    }
+
+-- Infinite executions retain both the all-fuel simulation and the
+-- fair, silent MIR behavior under the compiler's own interpretation.
+pub record DivergenceCertificate (bytes : Bytes) (entries : Table) (main stack : ℕ) (image : Image)
+    (root : ℕ) (labels : List Bytes) : Type 1 where
+  pub emitted : File.binary image root stack labels ≡ some bytes
+  pub aligned : Aligned entries
+  pub refines : Diverges (source entries main stack) image (Command.initial image root stack)
+
+pub certify_divergence :
+    {bytes : Bytes} {entries : Table} {main stack : ℕ} {image : Image} {root : ℕ}
+    {labels : List Bytes}
+    → Aligned entries
+    → File.binary image root stack labels ≡ some bytes
+    → Diverges (Command.source entries main stack) image (Command.initial image root stack)
+    → DivergenceCertificate bytes entries main stack image root labels
+certify_divergence {entries = entries} {main = main} {stack = stack} {image = image} {root = root}
+      ok file proof =
+    record {
+      emitted = file;
+      aligned = ok;
+      refines =
+          subst (λ src. Diverges src image (Command.initial image root stack))
             (same_source entries main stack ok) proof;
     }

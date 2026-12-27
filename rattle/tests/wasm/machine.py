@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 from certificates import ROOT
-from finish import run_modes
+from finish import mode_commands, run_modes
 from imports import module_imports
 
 sys.path.insert(0, str(ROOT / "compiler/cli/wasm"))
@@ -478,12 +478,12 @@ from std.Path use refl, subst, sym, ◌≡◌
 """
 
 
-def replay_input(module, table, stack, budget, *, overflow=False, override=None, guard_at=None):
+def replay_input(module, table, stack, budget, *, overflow=False, override=None, at=None):
     entry, functions, symbols, _, _ = disassemble(module)
     main = next(iter(table))
     span = "duration - 7" if overflow else "duration"
-    if guard_at is not None:
-        span = str(guard_at)
+    if at is not None:
+        span = str(at)
     placements = f"""infer (source entries {main} {stack}).program entries program ticks
     (Entry.initial {main}) (initial program {entry} {stack})"""
     if override is not None:
@@ -548,7 +548,7 @@ sample = certificate.refines.all_exits ticks {expected}
 
 
 def overflow_claim(module, table, stack, *, budget=512, guard_at=None):
-    entry, main, header = replay_input(module, table, stack, budget, overflow=True, guard_at=guard_at)
+    entry, main, header = replay_input(module, table, stack, budget, overflow=True, at=guard_at)
     return """from RattleBehavior.Behavior use overflowed
 from RattleWasm.Execution use trap
 from RattleWasm.Termination use terminal_status
@@ -579,10 +579,54 @@ sample = certificate.refines.explains
 """
 
 
+def cycle_claim(module, table, stack, prefix, period):
+    if prefix < 0 or period <= 0:
+        raise ValueError("a cycle requires a nonnegative prefix and positive period")
+    entry, main, header = replay_input(module, table, stack, prefix, at=prefix)
+    return """from RattleBehavior.Behavior use running
+from RattleWasm.Divergence use Active
+from RattleWasm.Termination use terminal_status
+use RattleWasm.Cycle
+from RattleWasmReference use DivergenceCertificate, certify_divergence
+""" + header + f"""
+checked :
+    let entry = initial program {entry} {stack} in
+    let p = (source entries {main} {stack}).program in
+    let result = replay p entries program ticks false bases (Entry.initial {main}) entry in
+    Cycle.Repeats p entries program {period - 1} [] result (run program ticks entry)
+unfolding RattleTrees.Tree.iterate
+checked = simp (pure-bind, root-bind, root-node, root-generate, Cycle.shadow, Cycle.shadow_across)
+
+observed :
+    let top = run program ticks (initial program {entry} {stack}) in
+    run program {period} top ≡ top
+observed = refl
+
+certificate : DivergenceCertificate bytes entries {main} {stack} program {entry} labels
+certificate = certify_divergence aligned encoded
+    (Cycle.prove entries {main} {stack} program {entry} ticks {period - 1} bases [] checked observed)
+
+sample : ((fuel : ℕ) → Active (run program fuel (initial program {entry} {stack})))
+    × Allows (compiler_source entries {main} {stack}) (λ _ _. false) (terminal_status running [])
+sample = (certificate.refines.forever, certificate.refines.explains)
+"""
+
+
 REPLAY_MODULES = SIMULATION | reference.REFERENCE | {
     "RattleWasm.Packed", "RattleWasm.Command", "RattleWasm.File", "RattleWasm.Entry", "RattleWasm.Status",
-    "WasmCertificate", "RattleWasm.Placement", "RattleWasm.Replay", "RattleWasm.ReplayMir", "RattleWasm.ReplayEvent",
+    "WasmCertificate", "RattleWasm.Placement", "RattleWasm.Replay", "RattleWasm.ReplayMir",
+    "RattleWasm.ReplayEvent", "RattleWasm.Serial", "RattleWasm.Divergence",
 }
+
+
+def check_claim(theory, module, stack, claim, modules, extra, source):
+    required = {"aligned", "encoded", "checked", "observed", "certificate", "sample", "bounded", "stable"} | extra
+    (theory / "Lib.antt").write_text(claim)
+    report = check(theory, REPLAY_MODULES | modules, declared=True)
+    missing = required - set(report["declared"]["WasmCertificate"])
+    if missing:
+        raise SystemExit(f"missing replay checks for {module.name}: {sorted(missing)}")
+    check_ordinary(module, stack, source)
 
 
 def verify_replay(theory, module, table, stack, expected, *, budget=512, exact=None,
@@ -592,8 +636,7 @@ def verify_replay(theory, module, table, stack, expected, *, budget=512, exact=N
         claim = overflow_claim(module, table, stack, budget=budget)
     else:
         claim = replay_claim(module, table, stack, expected, budget=budget)
-    required = {"aligned", "encoded", "checked", "observed", "certificate", "sample", "bounded", "stable",
-                "before_trap" if overflow else "before_exit"}
+    required = {"before_trap" if overflow else "before_exit"}
     if exact is not None:
         claim += f"""
 exact : duration ≡ {exact}
@@ -613,13 +656,7 @@ same_image : program ≡ dynamic_image
 same_image = refl
 """
         required.update({"same_projection", "same_image"})
-    (theory / "Lib.antt").write_text(claim)
-    modules = REPLAY_MODULES | ({"RattleWasm.Trap"} if overflow else set())
-    report = check(theory, modules, declared=True)
-    missing = required - set(report["declared"]["WasmCertificate"])
-    if missing:
-        raise SystemExit(f"missing replay checks for {module.name}: {sorted(missing)}")
-    check_ordinary(module, stack, source)
+    check_claim(theory, module, stack, claim, {"RattleWasm.Trap"} if overflow else set(), required, source)
     check_modes(module, 134 if overflow else expected, trap=overflow)
     timing = f"in {exact} steps" if exact is not None else f"within {budget} steps"
     status = "stack overflow" if overflow else f"exit {expected}"
@@ -631,6 +668,70 @@ def reject_replay(theory, claim, change, lemma="checked"):
     diagnostic = "NoProofFound" if lemma == "checked" else "TypeMismatch"
     reference.expect_failure(theory, lemma, "certificate", "sample", diagnostic=diagnostic)
     print(f"AnTT rejected {change} at {lemma} despite the matching sample exit.")
+
+
+def verify_cycle(theory, module, table, stack, prefix, period, *, source=None):
+    claim = cycle_claim(module, table, stack, prefix, period)
+    check_claim(theory, module, stack, claim, {"RattleWasm.Cycle"}, set(), source)
+    print(f"AnTT proved silent divergence for {(source or module).stem} with prefix {prefix}, period {period}.")
+    # Independent engine smoke test. Only the proof above establishes divergence.
+    for mode, command in mode_commands(module):
+        try:
+            result = subprocess.run(command, capture_output=True, timeout=1)
+        except subprocess.TimeoutExpired as e:
+            if e.stdout or e.stderr:
+                raise SystemExit(f"unexpected {mode} output: {e.stdout!r} {e.stderr!r}")
+        else:
+            raise SystemExit(f"unexpected {mode} termination: {result}")
+    print("All three WasmEdge modes remained silent during bounded observation.")
+
+
+def check_cycles(theory):
+    with tempfile.TemporaryDirectory() as work:
+        folder = Path(work)
+        module, table = build(folder, "fn main() -> u8 { loop {} }", 64, name="spin", functions=1)
+        verify_cycle(theory, module, table, 64, 2, 2)
+        # One turn returns the MIR thread to its starting point. The Wasm
+        # branch still has to execute before its state can repeat.
+        (theory / "Lib.antt").write_text(cycle_claim(module, table, 64, 2, 1))
+        reference.expect_failure(theory, "observed", "certificate", "sample")
+        print("AnTT rejected a period that closes only on the MIR side.")
+
+        toggle = """fn main() -> u8 {
+    let mut tag = 0u32;
+    loop {
+        if tag == 0 { tag = 1; } else { tag = 0; }
+    }
+}
+"""
+        module, table = build(folder, toggle, 64, name="toggle", functions=1)
+        verify_cycle(theory, module, table, 64, 4, 20)
+
+        calls = """fn main() -> u8 {
+    let mut value = 0u32;
+    loop {
+        value = value.wrapping_mul(0);
+    }
+}
+"""
+        module, table = build(folder, calls, 64, name="repeat", functions=2)
+        verify_cycle(theory, module, table, 64, 30, 12)
+
+        live = Path(__file__).with_name("replay_loop.rt").read_text()
+        module, table = build(folder, live, 64, name="live", functions=1)
+        verify_cycle(theory, module, table, 64, 26, 2)
+        # Keep the exact looping file but supply a terminating MIR branch.
+        other, changed = build(folder, live.replace("== 42", "== 7"), 64, name="other", functions=1)
+        check_modes(other, 42, trap=False)
+        (theory / "Lib.antt").write_text(cycle_claim(module, changed, 64, 26, 2))
+        reference.expect_failure(theory, "checked", "certificate", "sample", diagnostic="NoProofFound")
+        print("AnTT rejected terminating MIR paired with the looping Wasm file.")
+        # A trap is also a fixed point of run. It cannot provide a turn.
+        short, table = build(folder, live, 0, name="short", functions=1)
+        check_modes(short, 134, trap=True)
+        (theory / "Lib.antt").write_text(cycle_claim(short, table, 0, 8, 2))
+        reference.expect_failure(theory, "checked", "certificate", "sample", diagnostic="NoProofFound")
+        print("AnTT rejected a stationary trap as evidence of divergence.")
 
 
 def check_overflows(theory):
@@ -1315,6 +1416,7 @@ def check_frame_chains(theory):
 def main(theory):
     check_replays(theory)
     check_overflows(theory)
+    check_cycles(theory)
     check_accesses(theory)
     check_slot(theory)
     check_pair(theory)
