@@ -746,6 +746,17 @@ SUMMARY_MODULES = {"RattleWasm.Summary", "RattleWasm.SummaryRun", "RattleWasm.Su
                    "RattleWasm.Recursion"}
 
 
+def store_modules(helpers):
+    if not any("stored_byte" in helper for helper in helpers):
+        return set()
+    required = {"RattleWasm.StorePrefix", "RattleWasm.StoreCall", "RattleWasm.SummaryStore"}
+    if any("return_byte" in helper for helper in helpers):
+        required.update({"RattleWasm.ArrayIndex", "RattleWasm.IndexedStore", "RattleWasm.StorePath"})
+    if any("stored_byte" in helper and "return_byte" not in helper for helper in helpers):
+        required.add("RattleWasm.RecursiveStore")
+    return required
+
+
 def summary_claim(module, table, stack, expected, *, budget=512, binary=None, statics=None):
     overflow = expected == "overflow"
     if statics:
@@ -782,25 +793,34 @@ sample = Reference.verify (Reference.{outcome} certificate)
         children = body.count(f"call {index}")
         if children not in (1, 2):
             continue
-        # A mutable borrow may also be written before each descent.
-        # AnTT checks both branches against the complete definitions.
-        stores = [(int(a.split()[1]), int(b.split()[1]))
-                  for a, op, b in zip(body, body[1:], body[2:])
-                  if op == "store8 0" and a.startswith("const ") and b.startswith("const ")]
-        if children == 1 and len(stores) == 1:
-            tag, value = stores[0]
-            if not (0 <= tag < 256 and 0 <= value < 256):
+        # Classify constant byte stores by their position around the self-call.
+        # AnTT checks the complete packed body and instruction sequence.
+        writes = [(i, int(a.split()[1]), b) for i, (a, op, b) in enumerate(zip(body, body[1:], body[2:]))
+                  if op == "store8 0" and a.startswith("const ")]
+        leaves = [(tag, int(b.split()[1])) for _, tag, b in writes if b.startswith("const ")]
+        if children == 1 and len(leaves) == 1:
+            tag, value = leaves[0]
+            if not (0 <= value < 256 and all(0 <= v < 256 for _, v, _ in writes)):
                 continue
             helper = {"index": index, "result": value, "stored_byte": tag}
             mode = "StorePrefix.leaf"
-            prior = [int(a.split()[1]) for a, op, b in zip(body, body[1:], body[2:])
-                     if op == "store8 0" and a.startswith("const ") and b == "local_get 0"]
-            if len(prior) == 1 and 0 <= prior[0] < 256:
-                mode = f"(StorePrefix.each {prior[0]} omega)"
+            theory = "RecursiveStore"
+            call = body.index(f"call {index}")
+            prior = [v for i, v, b in writes if i < call and not b.startswith("const ")]
+            later = [v for i, v, _ in writes if i > call]
+            if len(prior) == 1:
                 helper["descent_byte"] = prior[0]
+                mode = f"(StorePrefix.each {prior[0]} omega)"
+                if len(later) == 1:
+                    helper["return_byte"] = later[0]
+                    theory = "IndexedStore"
+                    mode = (f"(IndexedStore.pattern (IndexedStore.extent entries {ident}) "
+                            f"{prior[0]} {later[0]} omega omega omega)")
             args = f"{ident} {index} {tag} {value}"
-            proof = f"RecursiveStore.prove {mode} {items} entries {main} {stack} program {args} refl refl omega omega"
-            picker = f"(Summary.prefer (SummaryStore.select {mode} {args} ({proof})) {picker})"
+            proof = f"{theory}.prove {mode} {items} entries {main} {stack} program {args} refl refl omega omega"
+            model = f"({theory}.model {mode} {tag})"
+            picker = (f"(Summary.prefer (SummaryStore.select {model} {ident} {index} {value} "
+                      f"({proof})) {picker})")
             helpers.append(helper)
             continue
         constants = [int(op.split()[1]) for prev, op in zip(body, body[1:])
@@ -821,8 +841,13 @@ sample = Reference.verify (Reference.{outcome} certificate)
         picker = f"(Summary.prefer (SummaryCall.select {kind} {args} ({proof})) {picker})"
     if not helpers:
         raise ValueError("no candidate for a descending recursive call")
-    if any("stored_byte" in helper for helper in helpers):
-        header = "use RattleWasm.StorePrefix\nuse RattleWasm.RecursiveStore\nuse RattleWasm.SummaryStore\n" + header
+    stores = store_modules(helpers)
+    if stores:
+        header = "use RattleWasm.SummaryStore\n" + header
+    if "RattleWasm.RecursiveStore" in stores:
+        header = "use RattleWasm.StorePrefix\nuse RattleWasm.RecursiveStore\n" + header
+    if "RattleWasm.IndexedStore" in stores:
+        header = "use RattleWasm.IndexedStore\n" + header
     header = """use RattleWasm.Descend
 use RattleWasm.Summary
 use RattleWasm.SummaryCall
@@ -1271,8 +1296,7 @@ def certify(candidate, module, stack, options, crate, inputs):
         claim, helpers = summary_claim(candidate, table, stack, expected, statics=declarations,
                                        budget=args.fuel, binary=module)
         modules.update(SUMMARY_MODULES)
-        if any("stored_byte" in helper for helper in helpers):
-            modules.update({"RattleWasm.StorePrefix", "RattleWasm.RecursiveStore", "RattleWasm.SummaryStore"})
+        modules.update(store_modules(helpers))
         required.add("summarized")
         details["recursive_helpers"] = helpers
     elif declarations:

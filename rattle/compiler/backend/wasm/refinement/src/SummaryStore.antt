@@ -3,7 +3,7 @@
 -- Recover the pointer (including provenance) from MIR and compare its
 -- address with the actual i64 argument. The host cannot supply a new
 -- world. Only a successful machine store may produce that world.
-from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
 from RattleDenotation.Operations use call as invoke
 from RattleDenotation.Program use Program
 from RattleIntegers.Integer use pos
@@ -16,19 +16,17 @@ from RattleLanguage.Value use Pointer, int, ptr
 from RattleMachine.Machine use State, is_asleep, running
 from RattleMachine.Thread use Caller, at_node
 from RattleMachine.World use World
-from RattleMemory.Result use Result, done
 from RattleTrees.Node use op
 from RattleWasm.Machine use Frame, Image, Stack, State as Wasm, active, run
-from RattleWasm.Memory use Memory, fits, put
+from RattleWasm.Memory use Memory
 from RattleWasm.Module use Code, call
 from RattleWasm.Recursion use Site, finish, reply, request, start
-from RattleWasm.RecursiveStore use Bounds, site
 from RattleWasm.Replay use image_at, sync
 from RattleWasm.ReplayMir use Separated
 from RattleWasm.SlotMir use Valid
 from RattleWasm.Snapshot use state
-use RattleWasm.StorePrefix as Stores
-from RattleWasm.StorePrefix use Writes, perform_store, prior, separate
+use RattleWasm.StoreCall as ABI
+from RattleWasm.StoreCall use Bounds, Model, site
 from RattleWasm.Summary use Advances, Barrier, Pair, Picker, Summary, advance, refuse, resume
 from RattleWasm.SummaryCall use Context, context, ready
 use RattleWasm.SummaryRun as Run
@@ -37,16 +35,16 @@ from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Logic use inr
-from std.Option use Option, none, none-ne-some, some
+from std.Option use Option, none, some
 from std.Path use refl, subst, sym, ◌≡◌
 
 abbrev guard : {A : Type 0} (b : Bool) → (b ≡ true → A) → Option A
 guard true f = some (f refl)
 guard false _ = none
 
-mod _ (mode : Writes) (id index tag result n : ℕ) where
+mod _ (model : Model) (id index result n : ℕ) where
   abbrev spec : Pointer → Site
-  spec = site mode id index result
+  spec = site model id index result
 
   abbrev before : Pointer → Context → State
   before x c = request (spec x) n c.world c.caller c.callers
@@ -56,7 +54,7 @@ mod _ (mode : Writes) (id index tag result n : ℕ) where
 
   abbrev returned : Pointer → Context → World → Pair
   returned x c w = (reply (spec x) n w c.caller c.callers,
-      finish (spec x) n c.top c.bottom c.globals (put c.memory x.address tag) c.frame c.back)
+      finish (spec x) n c.top c.bottom c.globals (model.memory x.address n c.memory) c.frame c.back)
 
   abbrev Matched : State → Wasm → Type 0
   Matched m s = (x : Pointer) × (c : Context) × Valid x.address × (m ≡ before x c) × (s ≡ first x c)
@@ -108,14 +106,13 @@ mod _ (mode : Writes) (id index tag result n : ℕ) where
   check p x c after =
       ready c
       && leb (c.bottom + 16 * (n + 1)) c.top
-      && fits c.memory x.address 1
-      && Stores.valid p x mode n c.world c.memory
+      && model.valid p x n c.world c.memory
       && not (is_asleep after 0)
-      && sync (returned x c after).0 (put c.memory x.address tag)
+      && sync (returned x c after).0 (model.memory x.address n c.memory)
 
-  abbrev success : Program → Pointer → Context → Result (Unit {0} × World) → Option Pair
-  success p x c (done (_, after)) = only_if (check p x c after) (returned x c after)
-  success _ _ _ _ = none
+  abbrev success : Program → Pointer → Context → Option Pair
+  success p x c =
+      let after = model.world p x n c.world in only_if (check p x c after) (returned x c after)
 
   abbrev short : Program → Pointer → ℕ → Context → Bool
   short p x frames c =
@@ -125,73 +122,55 @@ mod _ (mode : Writes) (id index tag result n : ℕ) where
       && leb frames n
       && leb used c.top
       && ltb c.top (used + 16)
-      && Stores.valid p x mode frames c.world c.memory
+      && model.safe p x (n - frames) frames c.world c.memory
       && elim c.world.trace [ [] ↦ true | _ ↦ false ]
 
   mod _ {p : Program} {image : Image}
-      (proof : (x : Pointer) → Valid x.address → Bounds mode p image id index tag result x)
+      (proof : (x : Pointer) → Valid x.address → Bounds model p image id index result x)
       (valid : n < 4294967296) where
     abbrev delay : ℕ
-    delay = (Stores.before mode + 8) * n + 29
+    delay = ABI.delay model n
 
     abbrev apply : State → Wasm → Option Pair
-    apply m s =
-        bind (recover m s) λ hit.
-          success p hit.0 hit.1 (perform_store p tag hit.0 (prior p hit.0 mode n hit.1.world))
+    apply m s = bind (recover m s) λ hit. success p hit.0 hit.1
 
     applied : (x : Pointer) (c : Context)
         → Valid x.address
         → Separated (before x c)
-        → (r : Result (Unit {0} × World)) → perform_store p tag x (prior p x mode n c.world) ≡ r
-        → (end : Pair) → success p x c r ≡ some end
+        → (end : Pair) → success p x c ≡ some end
         → Advances p image delay (before x c) (first x c) end
-    applied x c allowed apart (done (tt, after)) changed end ok =
+    applied x c allowed apart end ok =
+        let after = model.world p x n c.world in
         let has = only_if_found (check p x c after) (returned x c after) ok in
         let pair =
           (proof x allowed).returns n valid c.world (grind_qf only has.0) c.caller c.callers c.top
             c.bottom (grind_qf only has.0) (grind_qf only has.0) c.globals c.memory c.frame c.back
-            after (changed, grind_qf only has.0, grind_qf only has.0, grind_qf only has.0) in
+            (grind_qf only has.0) in
         let mem = image_at (before x c) (first x c) apart (grind_qf only has.0) in
-        let earlier = Stores.apart p x mode n c.world c.memory (grind_qf only has.0) apart in
-        let disjoint = separate p tag x (prior p x mode n c.world) after changed earlier in
+        let disjoint = pair.2 apart in
         let next = returned x c after in
         let post = image_at next.0 next.1 disjoint (grind_qf only has.0) in
-        let time : suc delay ≡ (Stores.before mode + 8) * n + 30 = omega in
         subst (Advances p image delay (before x c) (first x c)) has.1
-          (advance mem pair.0 disjoint (rw time pair.1) post)
-    applied _ _ _ _ _ _ end bad = absurd (none-ne-some end bad)
+          (advance mem pair.0 disjoint pair.1 post)
 
     pub sound : (m : State) (s : Wasm) (end : Pair)
         → Separated m
         → apply m s ≡ some end
         → Advances p image delay m s end
     sound m s end apart ok =
-        let found =
-          bind_found (recover m s)
-            (λ hit.
-              success p hit.0 hit.1 (perform_store p tag hit.0 (prior p hit.0 mode n hit.1.world)))
-            ok in
+        let found = bind_found (recover m s) (λ hit. success p hit.0 hit.1) ok in
         let (x, c, allowed, same, first_step) = found.0 in
-        rw (same, first_step) (applied x c allowed (subst Separated same apart) _ refl end found.2)
+        rw (same, first_step) (applied x c allowed (subst Separated same apart) end found.2)
 
     pub responds : (m : State) (s : Wasm) (end : Pair)
         → apply m s ≡ some end
         → Run.Responds (int u8 (pos result)) m end
     responds m s end ok =
-        let found =
-          bind_found (recover m s)
-            (λ hit.
-              success p hit.0 hit.1 (perform_store p tag hit.0 (prior p hit.0 mode n hit.1.world)))
-            ok in
-        let (x, c, _, same, _) = found.0 in rw same (go x c _ found.2)
-      where
-        go : (x : Pointer) (c : Context) (r : Result (Unit {0} × World))
-            → success p x c r ≡ some end
-            → Run.Responds (int u8 (pos result)) (before x c) end
-        go x c (done (_, after)) good =
-            let has = only_if_found (check p x c after) (returned x c after) good in
-            rw (sym has.1) refl
-        go _ _ _ bad = absurd (none-ne-some end bad)
+        let found = bind_found (recover m s) (λ hit. success p hit.0 hit.1) ok in
+        let (x, c, _, same, _) = found.0 in
+        let after = model.world p x n c.world in
+        let has = only_if_found (check p x c after) (returned x c after) found.2 in
+        rw (same, sym has.1) refl
 
     abbrev pub summary : Summary p image
     summary = record {
@@ -207,13 +186,13 @@ mod _ (mode : Writes) (id index tag result n : ℕ) where
 
     pub blocked : (frames : ℕ) (m : State) (s : Wasm)
         → test frames m s ≡ true
-        → (Trap.guard (run image (Stores.before mode * frames + 1) s) ≡ true)
+        → (Trap.guard (run image (model.before * frames + 1) s) ≡ true)
           × (Separated m → Trap.Path p image m s)
     blocked frames m s ok = go (recover m s) ok
       where
         go : (r : Option (Matched m s))
             → (elim r [ none ↦ false | some hit ↦ short p hit.0 frames hit.1 ]) ≡ true
-            → (Trap.guard (run image (Stores.before mode * frames + 1) s) ≡ true)
+            → (Trap.guard (run image (model.before * frames + 1) s) ≡ true)
               × (Separated m → Trap.Path p image m s)
         go none bad = absurd (false≢true bad)
         go (some (x, c, allowed, same, first_step)) enough =
@@ -230,29 +209,29 @@ mod _ (mode : Writes) (id index tag result n : ℕ) where
 
     abbrev pub barrier : ℕ → Barrier p image
     barrier frames = record {
-      ticks = Stores.before mode * frames + 1;
+      ticks = model.before * frames + 1;
       test = test frames;
       sound = blocked frames;
     }
 
-abbrev pub select : {p : Program} {image : Image} (mode : Writes) (id index tag result : ℕ)
-    → ((x : Pointer) → Valid x.address → Bounds mode p image id index tag result x)
+abbrev pub select : {p : Program} {image : Image} (model : Model) (id index result : ℕ)
+    → ((x : Pointer) → Valid x.address → Bounds model p image id index result x)
     → Picker {p = p} {code = image}
-select mode id index tag result proof (active st f back) = elim f.code [
+select model id index result proof (active st f back) = elim f.code [
   | call i ∷ body ↦ elim f.stack [
     | addr ∷ v ∷ rest ↦ elim st.globals [
       | top ∷ bottom ∷ _ ↦
           let n = v % 4294967296 in
           let frames = (top - bottom) / 16 in
           let saved = record f { code = body; stack = result ∷ rest } in
-          let next = record st { memory = put st.memory addr tag } in
+          let next = record st { memory = model.memory addr n st.memory } in
           only_if (eqb i index) (
-            cond (leb frames n) (refuse (barrier mode id index tag result n proof omega frames))
-              (resume (summary mode id index tag result n proof omega) (active next saved back)))
+            cond (leb frames n) (refuse (barrier model id index result n proof omega frames))
+              (resume (summary model id index result n proof omega) (active next saved back)))
       | _ ↦ none
     ]
     | _ ↦ none
   ]
   | _ ↦ none
 ]
-select _ _ _ _ _ _ _ = none
+select _ _ _ _ _ _ = none

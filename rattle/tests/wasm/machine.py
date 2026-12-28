@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT / "compiler/cli/wasm"))
 from checker import SCALAR, check
 from execution import (STATIC_CHECKS, STATIC_MODULES, SUMMARY_MODULES, command_input, cycle_claim, disassemble,
                        extension_claim, overflow_claim, projected_tables, projection, refusal_claim, replay_claim,
-                       static_claim, summary_claim, validate_claim)
+                       static_claim, store_modules, summary_claim, validate_claim)
 import reference
 
 
@@ -816,12 +816,11 @@ def check_overflows(theory):
 
 
 def verify_summaries(theory, module, table, stack, expected, budget, *, source=None, exact=None,
-                     statics=None, final_byte=None):
+                     statics=None, final_bytes=None):
     claim, helpers = summary_claim(module, table, stack, expected, budget=budget, statics=statics)
     overflow = expected == "overflow"
     modules = SUMMARY_MODULES | ({"RattleWasm.SummaryGuard", "RattleWasm.Trap"} if overflow else set())
-    if any("stored_byte" in helper for helper in helpers):
-        modules.update({"RattleWasm.StorePrefix", "RattleWasm.RecursiveStore", "RattleWasm.SummaryStore"})
+    modules.update(store_modules(helpers))
     required = {"summarized"}
     if statics:
         modules.update(STATIC_MODULES)
@@ -833,14 +832,17 @@ exact : (duration ≡ {total}) × (Summary.replayed plan ≡ {replayed})
 exact = (refl, refl)
 """
         required.add("exact")
-    if final_byte is not None:
-        address, value = final_byte
+    if final_bytes is not None:
+        address, data = final_bytes
+        if not data:
+            raise ValueError("expected at least one byte")
+        reads = ", ".join(f"st.memory.contents {address + i}" for i in range(len(data)))
         claim = "from RattleWasm.Machine use stopped\n" + claim + f"""
-abbrev byte_at_stop : State → ℕ
-byte_at_stop (stopped st _) = st.memory.contents {address}
-byte_at_stop _ = 256
+abbrev bytes_at_stop : State → List ℕ
+bytes_at_stop (stopped st _) = [ {reads} ]
+bytes_at_stop _ = []
 
-retained : byte_at_stop (run program duration launch) ≡ {value}
+retained : bytes_at_stop (run program duration launch) ≡ {reference.literal(data)}
 retained = refl
 """
         required.add("retained")
@@ -1045,20 +1047,33 @@ fn main()""").replace("visit(3,", "visit(DEPTH,").replace("tag + v", "tag + v + 
         print("AnTT rejected a recursive write to a different live byte despite the same exit.")
 
 
+def check_retained(theory, host, module, table, stack, expected, total, replayed, data):
+    # The caller owns a single 16-byte frame at the top of the stack.
+    address = 1024 + stack - 16
+    verify_summaries(theory, module, table, stack, expected, total, exact=(total, replayed),
+                     final_bytes=(address, data))
+    if host:
+        status = -1 if expected == "overflow" else expected
+        subprocess.run([host, module, module.with_suffix(".aot.wasm"), str(status),
+                        str(address), *map(str, data)], check=True, timeout=60)
+
+
+def reject_store_change(theory, folder, module, table, text, stack, total):
+    # Both variants return the same byte. Neither cross-pair can justify the call.
+    other, changed = build(folder, text, stack, name="edited", functions=2)
+    check_modes(other, 42, trap=False)
+    for binary, projection in [(module, changed), (other, table)]:
+        claim = summary_claim(binary, projection, stack, 42, budget=total)[0]
+        (theory / "Lib.antt").write_text(claim.split("abbrev plan :")[0])
+        reference.expect_failure(theory, "route")
+    print("AnTT rejected a changed recursive write despite the same exit.")
+
+
 def check_descent_store(theory):
     with tempfile.TemporaryDirectory() as work:
         folder = Path(work)
         host = build_host(folder, "retained_host")
         text = Path(__file__).with_name("replay_descent_store.rt").read_text()
-
-        def verify_byte(module, table, stack, expected, total, replayed, value):
-            address = 1024 + stack - 16
-            verify_summaries(theory, module, table, stack, expected, total, exact=(total, replayed),
-                             final_byte=(address, value))
-            if host:
-                status = -1 if expected == "overflow" else expected
-                subprocess.run([host, module, module.with_suffix(".aot.wasm"), str(status),
-                                str(address), str(value)], check=True, timeout=60)
 
         # Inspect the caller's byte in the stopped machine independently
         # of the call proof. A trap cannot execute the refused frame's store.
@@ -1066,23 +1081,17 @@ def check_descent_store(theory):
                                                        (16, "overflow", 26, 18, 0)]:
             module, table = build(folder, text, stack, name=f"store_{stack}", functions=2)
             verify_replay(theory, module, table, stack, expected, budget=total, exact=total)
-            verify_byte(module, table, stack, expected, total, replayed, value)
+            check_retained(theory, host, module, table, stack, expected, total, replayed, [value])
             if expected == 42:
                 # The leaf hides this changed byte in both successful builds.
-                other, changed = build(folder, text.replace("*target = 7;", "*target = 8;"),
-                                       stack, name="edited", functions=2)
-                check_modes(other, 42, trap=False)
-                for binary, projection in [(module, changed), (other, table)]:
-                    claim = summary_claim(binary, projection, stack, expected, budget=total)[0]
-                    (theory / "Lib.antt").write_text(claim.split("abbrev plan :")[0])
-                    reference.expect_failure(theory, "route")
-                print("AnTT rejected an intermediate store hidden by the final write.")
+                edited = text.replace("*target = 7;", "*target = 8;")
+                reject_store_change(theory, folder, module, table, edited, stack, total)
 
         # Only one frame fits. Checking all missing frames would require
         # over four billion writes, including the unreachable leaf store.
         huge = text.replace("visit(3,", "visit(4294967295,")
         module, table = build(folder, huge, 32, name="one_store", functions=2)
-        verify_byte(module, table, 32, "overflow", 55, 18, 7)
+        check_retained(theory, host, module, table, 32, "overflow", 55, 18, [7])
 
         deep = text.replace("visit(3,", "visit(128,")
         total = 37 * 128 + 30 + 52
@@ -1103,10 +1112,71 @@ def check_descent_store(theory):
 """
         for stack, expected, cost, replayed, value in [(80, 42, 468, 126, 41), (64, "overflow", 375, 79, 7)]:
             module, table = build(folder, loop, stack, name="loop_store", functions=2)
-            verify_byte(module, table, stack, expected, cost, replayed, value)
+            check_retained(theory, host, module, table, stack, expected, cost, replayed, [value])
+
+
+def check_mixed_stores(theory):
+    with tempfile.TemporaryDirectory() as work:
+        folder = Path(work)
+        host = build_host(folder, "retained_host")
+        # Borrow the third element of the same block for the second
+        # helper. Only that element can change after the first return.
+        array = Path(__file__).with_name("replay_indexed_store.rt").read_text().split("fn main()")[0]
+        scalar = Path(__file__).with_name("replay_descent_store.rt").read_text().split("fn main()")[0]
+        write = scalar[scalar.index("fn visit"):].replace("visit(", "write(")
+        write = write.replace("= 41;", "= 1;").replace("= 7;", "= 12;")
+        text = array + write + """fn main() -> u8 {
+    let mut tag = [0u8; 4];
+    let _ = visit(3, &mut tag);
+    let _ = write(4, &mut tag[2]);
+    tag[0] + tag[2]
+}
+"""
+        for stack, expected, total, replayed, data in [
+                (96, 42, 465, 91, [41, 9, 1, 9]),
+                (80, "overflow", 365, 45, [41, 9, 12, 9])]:
+            module, table = build(folder, text, stack, name=f"mixed_{stack}", functions=3)
+            check_retained(theory, host, module, table, stack, expected, total, replayed, data)
+
+
+def check_indexed_store(theory):
+    with tempfile.TemporaryDirectory() as work:
+        folder = Path(work)
+        host = build_host(folder, "retained_host")
+        text = Path(__file__).with_name("replay_indexed_store.rt").read_text()
+        # The refused frame and pending returns must leave every slot alone.
+        for stack, expected, total, replayed, data in [
+                (80, 42, 266, 70, [41, 9, 9, 9]),
+                (64, "overflow", 149, 36, [0, 7, 7, 7]),
+                (48, "overflow", 114, 36, [0, 0, 7, 7]),
+                (16, "overflow", 44, 36, [0, 0, 0, 0])]:
+            module, table = build(folder, text, stack, name=f"array_{stack}", functions=2)
+            verify_replay(theory, module, table, stack, expected, budget=total, exact=total)
+            check_retained(theory, host, module, table, stack, expected, total, replayed, data)
+            if expected == 42:
+                edited = text.replace("target[n as usize] = 9;", "target[n as usize] = 8;")
+                reject_store_change(theory, folder, module, table, edited, stack, total)
+
+        # Read all five indices after returning, including all the non-leaf writes.
+        larger = text.replace("; 4]", "; 5]").replace("visit(3,", "visit(4,").replace(" = 41;", " = 5;")
+        larger = larger.replace("tag[0] + v", "tag[0] + tag[1] + tag[2] + tag[3] + tag[4] + v")
+        module, table = build(folder, larger, 96, name="all_slots", functions=2)
+        check_retained(theory, host, module, table, 96, 42, 390, 139, [5, 9, 9, 9, 9])
+
+        # An index equal to the MIR length is invalid even with linear memory left.
+        # With no room for the first frame the same index is never evaluated.
+        invalid = text.replace("visit(3,", "visit(4,")
+        module, table = build(folder, invalid, 96, name="past_end", functions=2)
+        (theory / "Lib.antt").write_text(summary_claim(module, table, 96, 42)[0])
+        reference.expect_failure(theory, "checked", "certificate", "sample",
+                                 branches={"observed": "checked", "stable": "certificate"})
+        module, table = build(folder, invalid, 16, name="before_index", functions=2)
+        check_retained(theory, host, module, table, 16, "overflow", 44, 36, [0, 0, 0, 0])
 
 
 def check_recursion(theory):
+    check_mixed_stores(theory)
+    check_indexed_store(theory)
     check_descent_store(theory)
     check_recursive_store(theory)
     check_split(theory)
@@ -1957,6 +2027,7 @@ def check_linked_units():
         ("static_loop", 32, 1, ["--cycle", "9", "2"]),
         ("tree", 48, 0, ["--overflow", "--summarize", "--fuel", "78"]),
         ("recursive_store", 80, 0, ["--expect", "42", "--summarize", "--fuel", "181"]),
+        ("indexed_store", 48, 0, ["--overflow", "--summarize", "--fuel", "114"]),
         ("pages", 512, 0, ["--expect", "42", "--growth-bytes", "65536", "--growth-budget", "wasm",
                            "--fuel", "964"]),
     ]

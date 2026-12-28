@@ -1,0 +1,124 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each frame writes once on descent and once after its child returns.
+-- The two locations and values can vary independently with the rank.
+from Prim.Native.Nat use zero, suc, ℕ, ◌+◌
+from RattleDenotation.Program use Program
+from RattleLanguage.Value use Pointer
+from RattleMachine.Machine use is_asleep
+from RattleMachine.World use World
+from RattleMemory.Proofs.Memory use Disjoint
+from RattleWasm.Memory use Memory, put
+from RattleWasm.PointerOffset use pointer_offset
+from RattleWasm.Recursion use Descent, Effect, Prefix, more, stop
+from RattleWasm.StorePrefix use changed, enabled, next, separate
+from std.Bool use Bool, false, true, ◌&&◌
+from std.Path use ◌≡◌
+
+pub record Write : Type 0 where
+  pub offset : ℕ
+  pub byte : ℕ
+
+abbrev pub update : ℕ → Write → Memory → Memory
+update base op mem = put mem (base + op.offset) op.byte
+
+pub record Path : Type 0 where
+  pub allowed : ℕ → Bool
+  pub enter : ℕ → Write
+  pub leave : ℕ → Write
+
+mod _ (path : Path) (base : ℕ) where
+  abbrev pub memory : ℕ → Memory → Memory
+  memory zero mem = update base (path.leave 0) mem
+  memory (suc n) mem =
+      update base (path.leave (suc n)) (memory n (update base (path.enter (suc n)) mem))
+
+  -- k entries succeeded before the guard at rank n. That guard and
+  -- all pending returns have no memory effect.
+  abbrev pub partial : ℕ → ℕ → Memory → Memory
+  partial n zero mem = mem
+  partial n (suc k) mem = partial n k (update base (path.enter (suc (n + k))) mem)
+
+mod _ (path : Path) (p : Program) (pointer : Pointer) where
+  abbrev pub act : Write → World → World
+  act op = next p op.byte (pointer_offset pointer op.offset)
+
+  abbrev pub check : Write → World → Memory → Bool
+  check op = enabled p op.byte (pointer_offset pointer op.offset)
+
+  abbrev pub world : ℕ → World → World
+  world zero w = act (path.leave 0) w
+  world (suc n) w = act (path.leave (suc n)) (world n (act (path.enter (suc n)) w))
+
+  abbrev pub valid : ℕ → World → Memory → Bool
+  valid zero w mem = path.allowed 0 && check (path.leave 0) w mem
+  valid (suc n) w mem =
+      let first = path.enter (suc n) in
+      let child = act first w in
+      let start = update pointer.address first mem in
+      path.allowed (suc n)
+      && check first w mem
+      && valid n child start
+      && check (path.leave (suc n)) (world n child) (memory path pointer.address n start)
+
+  abbrev pub down : Descent
+  down = record {
+    enabled = λ n w mem. (path.allowed (suc n) && check (path.enter (suc n)) w mem) ≡ true;
+    world = λ n. act (path.enter (suc n));
+    memory = λ n. update pointer.address (path.enter (suc n));
+  }
+
+  pub split : (n : ℕ) (w : World) (mem : Memory)
+      → valid (suc n) w mem ≡ true
+      → down.enabled n w mem × (valid n (down.world n w) (down.memory n mem) ≡ true)
+  split n w mem ok = (grind_qf only ok, grind_qf only ok)
+
+  abbrev pub effect : Effect
+  effect = record {
+    down = down;
+    ready = λ n w mem. valid n w mem ≡ true;
+    split = split;
+    world = world;
+    memory = memory path pointer.address;
+  }
+
+  abbrev pub safe : ℕ → ℕ → World → Memory → Bool
+  safe n zero _ _ = true
+  safe n (suc k) w mem =
+      let first = path.enter (suc (n + k)) in
+      path.allowed (suc (n + k))
+      && check first w mem
+      && safe n k (act first w) (update pointer.address first mem)
+
+  pub prefix : (n k : ℕ) (w : World) (mem : Memory)
+      → safe n k w mem ≡ true
+      → Prefix down n k w mem (partial path pointer.address n k mem)
+  prefix _ zero _ _ _ = stop
+  prefix n (suc k) w mem ok = more (grind_qf only ok) (prefix n k _ _ (grind_qf only ok))
+
+  keep : (op : Write) (w : World) (mem : Memory)
+      → check op w mem ≡ true
+      → Disjoint w.memory
+      → Disjoint (act op w).memory
+  keep op w mem ok =
+      separate p op.byte (pointer_offset pointer op.offset) w (act op w)
+        (changed p op.byte (pointer_offset pointer op.offset) w mem ok)
+
+  pub apart : (n : ℕ) (w : World) (mem : Memory)
+      → valid n w mem ≡ true
+      → Disjoint w.memory
+      → Disjoint (world n w).memory
+  apart zero w mem ok prior = keep (path.leave 0) w mem (grind_qf only ok) prior
+  apart (suc n) w mem ok prior =
+      let first = path.enter (suc n) in
+      let child = act first w in
+      let start = update pointer.address first mem in
+      let pre = keep first w mem (grind_qf only ok) prior in
+      let post = apart n child start (grind_qf only ok) pre in
+      keep (path.leave (suc n)) (world n child) (memory path pointer.address n start)
+        (grind_qf only ok) post
+
+  pub awake :
+      (n : ℕ) (w : World) (mem : Memory) → valid n w mem ≡ true → is_asleep (world n w) 0 ≡ false
+  awake zero w mem ok = grind_qf only ok
+  awake (suc n) w mem ok = grind_qf only ok

@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0
+
+fn visit(n: u32, target: &mut [u8; 4]) -> u8 {
+    if n == 0 {
+        target[0] = 41;
+        1
+    } else {
+        target[n as usize] = 7;
+        let v = visit(n - 1, target);
+        target[n as usize] = 9;
+        v
+    }
+}
+
+fn main() -> u8 {
+    let mut tag = [0u8; 4];
+    let v = visit(3, &mut tag);
+    tag[0] + v
+}

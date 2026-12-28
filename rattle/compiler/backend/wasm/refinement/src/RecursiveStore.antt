@@ -2,19 +2,17 @@
 
 -- A mutable reference is passed down unchanged. Each descent may write a byte.
 -- The result carries both the byte update and MIR's access history.
-from Prim.Native.Nat use zero, suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌
 from RattleDenotation.Denotation use run_function
-from RattleDenotation.Operations use Invocation, for_frame, on_memory, plain, reserve
+from RattleDenotation.Operations use for_frame, on_memory, plain, reserve
 from RattleDenotation.Program use Program, enter
 from RattleIntegers.Integer use pos
 from RattleLanguage.MemoryOp use store as write
 from RattleLanguage.Syntax use
     Body, Function, Statement, Ty, address_of, assign, binary, constant, copy, deref, eq, function,
-    non_null, operand, raw_pointer, return, skip, stack_overflow, store, strict, sub, u32, u8,
-    usize, ◌⨾◌
-from RattleLanguage.Types use scalar
+    non_null, operand, raw_pointer, return, skip, store, strict, sub, u32, u8, usize, ◌⨾◌
 from RattleLanguage.Value use Pointer, int, ptr
-from RattleMachine.Machine use aborted, exhausts, halted, is_asleep, moves, performs, running
+from RattleMachine.Machine use is_asleep, moves, performs, running
 from RattleMachine.Thread use Caller, Computation, ThreadStep, at_node, calls, reserves, returns
 from RattleMachine.World use World
 from RattleTrees.Node use fault, op, ret
@@ -24,29 +22,27 @@ from RattleWasm.Call use calling
 from RattleWasm.CallSite use context
 from RattleWasm.Command use source
 from RattleWasm.Descend use predecessor
-from RattleWasm.Machine use Frame, Image, Stack, run, stopped, sub32, trapped
-from RattleWasm.Memory use Memory, fits, put
+from RattleWasm.Machine use Frame, Image, run, sub32
+from RattleWasm.Memory use fits, put
 use RattleWasm.Module
 from RattleWasm.Module use
     Code, add, allocate, call, const, defined_typed, end_block, eq as equal, global_set, i32_local,
     i64_local, if_then, local_get, local_set, local_tee, otherwise, return as leave, store8,
     sub as minus, unreachable, wrap_i64
 from RattleWasm.Packed use Item, Table, lookup
-from RattleWasm.Recursion use
-    Returns, Rule, Short, Site, descend, finish, refused, reply, request, space, start, steps,
-    until, used
+from RattleWasm.Recursion use Returns, Rule, Short, Site, finish, request, start
 from RattleWasm.Replay use image_at
 from RattleWasm.Scalar use value
 from RattleWasm.Simulation use Move, compose, schedule
 from RattleWasm.SlotMir use Top, Valid, after_store, bytes, exact, small, typed
 use RattleWasm.Statics
+use RattleWasm.StoreCall as ABI
+from RattleWasm.StoreCall use Bounds, Model, invoke, site
 use RattleWasm.StorePrefix as Stores
 from RattleWasm.StorePrefix use Writes, before, each, effect, leaf, overwrite, prefix
-use RattleWasm.Trap
-from RattleWasm.Unary use store as registers
 from native.Bool use eqb, leb, ltb
 from native.List use get_elem?, length
-from std.Bool use false, true
+from std.Bool use false, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr
 from std.Option use some
@@ -100,23 +96,17 @@ compiled mode index tag result =
             local_get 5, call index, local_set 3, end_block, local_get 3, local_get 6, const 16,
             add, global_set 0, leave, unreachable ]))
 
-abbrev invoke : ℕ → Pointer → ℕ → Invocation
-invoke id pointer n =
-    RattleDenotation.Operations.call (record { id = id; generic_args = [] })
-      [ value n, ptr pointer ] (scalar byte)
-
-abbrev pub site : Writes → ℕ → ℕ → ℕ → Pointer → Site
-site mode id index result pointer = record {
-  limit = 4294967296;
-  invoke = invoke id pointer;
-  result = λ _. int u8 (pos result);
-  index = λ _. index;
-  arguments = λ n. [ pointer.address, n ];
-  values = λ _. [ result ];
-  bytes = λ _. 16;
-  leaf = 30;
-  before = λ _. before mode;
-  after = λ _. 8;
+abbrev pub model : Writes → ℕ → Model
+model mode tag = record {
+  before = before mode;
+  after = 8;
+  leaf_delay = 29;
+  valid = λ p x n w mem.
+      Stores.valid p x mode n w mem && Stores.enabled p tag x (Stores.prior p x mode n w) mem;
+  world = λ p x n w. Stores.next p tag x (Stores.prior p x mode n w);
+  memory = λ addr _ mem. put mem addr tag;
+  safe = λ p x _. Stores.valid p x mode;
+  partial = λ p x _. Stores.partial p x mode;
 }
 
 abbrev post : Top → Caller
@@ -209,23 +199,7 @@ mod _ (id index tag result : ℕ) (pointer : Pointer) (valid : Valid pointer.add
 
   mod _ (mode : Writes) where
     abbrev spec : Site
-    spec = site mode id index result pointer
-
-    cost : (n : ℕ) → steps spec n ≡ (before mode + 8) * n + 30
-    cost zero = omega
-    cost (suc n) = omega (cost n)
-
-    size : (n : ℕ) → space spec n ≡ 16 * (n + 1)
-    size zero = refl
-    size (suc n) = omega (size n)
-
-    prefix_cost : (n ticks k : ℕ) → until spec n ticks k ≡ before mode * k + ticks
-    prefix_cost _ _ zero = omega
-    prefix_cost n ticks (suc k) = omega (prefix_cost n ticks k)
-
-    occupied : (n k : ℕ) → used spec n k ≡ 16 * k
-    occupied _ zero = refl
-    occupied n (suc k) = omega (occupied n k)
+    spec = site (model mode tag) id index result pointer
 
     mod _ (entries : Table) (main stack : ℕ) (items : List Item)
         (found : lookup entries id ≡ some (body mode id tag result)) (image : Image)
@@ -255,28 +229,9 @@ mod _ (id index tag result : ℕ) (pointer : Pointer) (valid : Valid pointer.add
             (schedule awake (moves (reserves for_frame (λ _. computation mode n) (k ∷ ks))))
 
       short : (n : ℕ) → Short p image spec n 0 8
-      short n w awake k ks top bottom room lacks fits_top globals memory f back =
-          let reserved = at_node (reservation n) (k ∷ ks) in
-          let first_step : Move p (request spec n w k ks) (running [ reserved ] w) =
-            schedule awake (moves (first n k ks)) in
-          let last : Move p (running [ reserved ] w) (halted (aborted stack_overflow) w.trace) =
-            schedule awake (exhausts reserved refl) in
-          let enough : leb 2 (suc (suc (length f.stack))) ≡ true = grind_qf in
-          let guard : ltb (sub32 top bottom) 16 ≡ true = grind_qf in
-          let same : n + 0 ≡ n = omega in
-          let unchanged : top - 0 ≡ top = omega in
-          rw same (compose first_step last, rw (has, enough, guard, unchanged) refl,
-            λ floor clear.
-              let marker : Trap.guard (run image 1 (start spec n top bottom globals memory f back))
-                  ≡ true =
-                rw (has, enough) grind_qf in
-              (marker,
-                λ mem. Trap.segment mem first_step 0 (
-                  Trap.refusal marker (rw (has, enough) mem) (
-                    subst
-                      (λ trace.
-                        Move p (running [ reserved ] w) (halted (aborted stack_overflow) trace))
-                      clear last))))
+      short n =
+          ABI.short (model mode tag) id index result pointer has n (λ _. computation mode n)
+            (first n)
 
   mod _ (entries : Table) (main stack : ℕ) (items : List Item) (image : Image) where
     abbrev prog : Program
@@ -384,43 +339,6 @@ mod _ (id index tag result : ℕ) (pointer : Pointer) (valid : Valid pointer.add
                 rw (restore, overwrite memory pointer.address v tag) refl)));
     }
 
--- The argument ranges over the entire u32 domain. On a short stack,
--- k is the number of frames that fit and n is the unconsumed rank.
-pub record Bounds (mode : Writes) (p : Program) (image : Image) (id index tag result : ℕ)
-    (pointer : Pointer) : Type 0 where
-  pub returns : (n : ℕ)
-      → n < 4294967296
-      → (w : World) → is_asleep w 0 ≡ false
-      → (k : Caller) (ks : List Caller) (top bottom : ℕ) → bottom + 16 * (n + 1) ≤ top
-      → top < 4294967296
-      → (globals : Stack) (memory : Memory) (f : Frame) (back : List Frame)
-      → let s = site mode id index result pointer in
-        (after : World)
-        → (effect p pointer tag after mode).ready n w memory
-        → Move p (request s n w k ks) (reply s n after k ks)
-          × (run image ((before mode + 8) * n + 30) (start s n top bottom globals memory f back)
-              ≡ finish s n top bottom globals (put memory pointer.address tag) f back)
-  pub overflow : (n k : ℕ)
-      → n + k < 4294967296
-      → (w : World) → is_asleep w 0 ≡ false
-      → (caller : Caller) (ks : List Caller) (top bottom : ℕ) → bottom + 16 * k ≤ top
-      → top < bottom + 16 * k + 16
-      → top < 4294967296
-      → (globals : Stack) (memory : Memory) (f : Frame) (back : List Frame)
-      → Stores.valid p pointer mode k w memory ≡ true
-      → let s = site mode id index result pointer in
-        Move p (request s (n + k) w caller ks) (halted (aborted stack_overflow) w.trace)
-        × (run image (before mode * k + 8) (start s (n + k) top bottom globals memory f back)
-            ≡ stopped
-                (registers (top - 16 * k) bottom globals (Stores.partial p pointer mode k memory))
-                trapped)
-        × (bottom ≡ 1024
-            → w.trace ≡ []
-            → Trap.AtGuard p image
-                (request s (n + k) w caller ks)
-                (start s (n + k) top bottom globals memory f back)
-                (before mode * k + 1))
-
 pub prove :
     (mode : Writes) (items : List Item) (entries : Table) (main stack : ℕ) (image : Image)
     (id index tag result : ℕ)
@@ -429,32 +347,27 @@ pub prove :
     → tag < 256
     → result < 256
     → (pointer : Pointer) → Valid pointer.address
-    → Bounds mode (Statics.src entries main stack items).program image id index tag result pointer
+    → Bounds
+        (model mode tag)
+        (Statics.src entries main stack items).program
+        image id index result pointer
 prove mode items entries main stack image id index tag result found has byte_tag bound pointer
       valid =
-    let s = site mode id index result pointer in
+    let m = model mode tag in
     let prog = (Statics.src entries main stack items).program in
     let proof =
       rule id index tag result pointer valid byte_tag bound entries main stack items image mode
         found has in
-    record {
-      returns = λ n ok w awake k ks top bottom room fits_top globals memory f back after ready.
-          let pair =
-            descend (effect prog pointer tag after mode) prog image s (proof after) n ok w awake k
-              ks top bottom (omega (size id index tag result pointer valid byte_tag bound mode n))
-              fits_top globals memory f back ready in
-          (pair.0, rw (cost id index tag result pointer valid byte_tag bound mode n) at pair.1);
-      overflow =
-          λ n k ok w awake caller ks top bottom room lacks fits_top globals memory f back good.
-            let leaf =
-              short id index tag result pointer valid byte_tag bound mode entries main stack items
-                found image has n in
-            let total = occupied id index tag result pointer valid byte_tag bound mode n k in
-            let time = prefix_cost id index tag result pointer valid byte_tag bound mode n in
-            let pair =
-              refused prog image s (proof w) n 8 leaf k ok w awake caller ks top bottom
-                (omega total) (omega total) fits_top globals memory f back
-                (Stores.partial prog pointer mode k memory)
-                (prefix prog pointer mode n k w memory good) in
-            (pair.0, rw (time 8 k, total) at pair.1, rw (time 1 k) at pair.2);
-    }
+    ABI.prove m prog image id index result pointer (λ after. effect prog pointer tag after mode)
+      proof
+      (short id index tag result pointer valid byte_tag bound mode entries main stack items found
+        image has)
+      (λ n w memory good.
+        let prior = Stores.prior prog pointer mode n w in
+        let after = Stores.next prog tag pointer prior in
+        let changed = Stores.changed prog tag pointer prior memory (grind_qf only good) in
+        ((changed, grind_qf only good, grind_qf only good, grind_qf only good), refl, refl,
+          λ apart.
+            Stores.separate prog tag pointer prior after changed
+              (Stores.apart prog pointer mode n w memory (grind_qf only good) apart)))
+      (prefix prog pointer mode)

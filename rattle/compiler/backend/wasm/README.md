@@ -146,6 +146,8 @@ The [recursive call proof](refinement/README.md#proving-bounds-for-recursive-cal
 
 The [mutable-borrow example](../../../tests/wasm/replay_recursive_store.rt) passes a caller's byte down the recursion. The proof checks the MIR pointer and Wasm address, carries the leaf's write through every return and checks the caller's read. A [second example](../../../tests/wasm/replay_descent_store.rt) writes before every recursive call. If the stack runs out, the proof checks the memory left by precisely the frames that fit.
 
+The [indexed example](../../../tests/wasm/replay_indexed_store.rt) writes a different array element at each depth. It writes 7 before calling the child and 9 after the child returns. [The proof](refinement/README.md#indexed-writes-through-a-mutable-borrow) checks the computed addresses against the array length in MIR. With an 80-byte stack the command exits with 42 and leaves `[41, 9, 9, 9]`. With 48 bytes the stack guard traps and leaves `[0, 0, 7, 7]`.
+
 The [nested call test](refinement/README.md#keeping-a-caller-pointer-across-a-nested-call) keeps a mutable reference in `main` while `inner` allocates, overwrites and releases its own byte. The [general chain proof](refinement/README.md#preserving-live-blocks-across-a-chain-of-calls) handles any finite number of these direct calls. Each caller recovers its byte after the child returns. The command needs 16 bytes per frame and a representable stack top. A separate proof covers short-stack traps. These stack proofs run in the integration test.
 
 ## What is missing

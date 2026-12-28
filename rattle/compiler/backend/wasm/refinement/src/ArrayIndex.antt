@@ -1,0 +1,42 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Compute the byte offset from the native array layout for any length.
+from Prim.Native.Nat use zero, suc, ℕ, ◌+◌, ◌*◌, ◌<◌
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Layout.Scalars use int_layout
+from RattleLanguage.Layout.Shapes use elements
+from RattleLanguage.Options use repeat
+from RattleLanguage.Syntax use Ty, u8
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use scalar
+from native.List use get_elem?
+from std.Option use some
+from std.Path use refl, subst, ◌≡◌
+
+pub field : (layout : Layout) (offset count i : ℕ)
+    → i < count
+    → get_elem? (elements layout offset count) i
+      ≡ some (record { offset = offset + i * layout.size; layout = layout })
+field layout offset zero i lt = absurd omega
+field layout offset (suc count) zero lt =
+    let same : offset + 0 * layout.size ≡ offset = omega in rw same refl
+field layout offset (suc count) (suc i) lt =
+    let same : offset + suc i * layout.size ≡ offset + layout.size + i * layout.size = omega in
+    rw same (field layout (offset + layout.size) count i omega)
+
+pub element : {A : Type 0} (x : A) (count i : ℕ) → i < count → get_elem? (repeat count x) i ≡ some x
+element x zero i lt = absurd omega
+element x (suc count) zero lt = refl
+element x (suc count) (suc i) lt = element x count i omega
+
+pub byte : (count i : ℕ)
+    → i < count
+    → let l = int_layout x86_64 u8 in
+      (get_elem? (elements l 0 count) i ≡ some (record { offset = i; layout = l }))
+      × (get_elem? (repeat count (scalar (Ty.int u8))) i ≡ some (scalar (Ty.int u8)))
+byte count i lt =
+    let same : 0 + i * (int_layout x86_64 u8).size ≡ i = omega in
+    let l = int_layout x86_64 u8 in
+    (subst (λ j. get_elem? (elements l 0 count) i ≡ some (record { offset = j; layout = l })) same
+        (field l 0 count i lt),
+      element (scalar (Ty.int u8)) count i lt)

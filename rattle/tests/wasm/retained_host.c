@@ -12,7 +12,7 @@
 #define NAME(s) WasmEdge_StringWrap(s, sizeof(s) - 1)
 
 static void check(const char *path, enum WasmEdge_RunMode mode, int status,
-                  uint32_t address, unsigned expected) {
+                  uint32_t address, int count, char **values) {
     WasmEdge_ConfigureContext *config = WasmEdge_ConfigureCreate();
     WasmEdge_ConfigureSetRunMode(config, mode);
     WasmEdge_ConfigureAddHostRegistration(config, WasmEdge_HostRegistration_Wasi);
@@ -33,24 +33,26 @@ static void check(const char *path, enum WasmEdge_RunMode mode, int status,
     const WasmEdge_ModuleInstanceContext *module = WasmEdge_VMGetActiveModule(vm);
     WasmEdge_MemoryInstanceContext *memory = WasmEdge_ModuleInstanceFindMemory(module, NAME("memory"));
     assert(memory);
-    uint8_t actual;
-    OK(WasmEdge_MemoryInstanceGetData(memory, &actual, address, 1));
-    if (actual != expected) {
-        fprintf(stderr, "%s mode %d memory[%u] = %u, expected %u\n",
-                path, mode, address, actual, expected);
-        exit(1);
+    for (int i = 0; i < count; ++i) {
+        uint8_t actual;
+        unsigned expected = strtoul(values[i], NULL, 10);
+        OK(WasmEdge_MemoryInstanceGetData(memory, &actual, address + i, 1));
+        if (actual != expected) {
+            fprintf(stderr, "%s mode %d memory[%u] = %u, expected %u\n",
+                    path, mode, address + i, actual, expected);
+            exit(1);
+        }
     }
     WasmEdge_VMDelete(vm);
 }
 
 int main(int argc, char **argv) {
-    assert(argc == 6);
+    assert(argc >= 6);
     WasmEdge_LogOff();
     int status = atoi(argv[3]);
     uint32_t address = strtoul(argv[4], NULL, 10);
-    unsigned expected = strtoul(argv[5], NULL, 10);
-    check(argv[1], WasmEdge_RunMode_Interpreter, status, address, expected);
-    check(argv[1], WasmEdge_RunMode_JIT, status, address, expected);
-    check(argv[2], WasmEdge_RunMode_AOT, status, address, expected);
-    printf("WasmEdge retained byte %u at %u in all three modes.\n", expected, address);
+    check(argv[1], WasmEdge_RunMode_Interpreter, status, address, argc - 5, argv + 5);
+    check(argv[1], WasmEdge_RunMode_JIT, status, address, argc - 5, argv + 5);
+    check(argv[2], WasmEdge_RunMode_AOT, status, address, argc - 5, argv + 5);
+    printf("WasmEdge retained %d byte(s) at %u in all three modes.\n", argc - 5, address);
 }
