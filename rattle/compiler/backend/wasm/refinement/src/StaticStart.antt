@@ -1,0 +1,120 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A successful MIR load creates only static blocks. A thread returning
+-- without ever touching memory cannot take a thread-local cleanup step.
+from Prim.Native.Nat use zero, suc, ℕ, ◌%◌, ◌<◌
+from RattleDenotation.Context use Context, type_layout
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Bytes, end_of, overwrite, range
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Options use all, bind
+from RattleLanguage.Syntax use Static
+from RattleLanguage.Target use Target, address_space
+from RattleLanguage.Types use Environment, instantiate
+from RattleLanguage.Value use Pointer, uninit
+from RattleMachine.Statics use Placement, add_static, add_statics, initial_memory, value_of_constant
+from RattleMemory.Memory use
+    Block, Memory, allocate, holds_static, is_clear_of, new_block, pointer_into, static
+from RattleMemory.Result use Result, assume, done, impossible, require, required, undefined, ◌>>=◌
+from RattleMemory.ThreadLocals use cleanup
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, ◌≡◌
+
+abbrev pub Clean : Memory → Type 0
+Clean mem = (i id : ℕ) → bind (get_elem? mem i) (cleanup 0 id) ≡ none
+
+append : (mem : Memory) (b : Block)
+    → Clean mem
+    → ((id : ℕ) → cleanup 0 id b ≡ none)
+    → Clean (mem ++ [ b ])
+append [] _ _ clean zero id = clean id
+append [] _ _ _ (suc _) _ = refl
+append (_ ∷ _) _ old _ zero id = old 0 id
+append (_ ∷ rest) b old clean (suc i) id = append rest b (λ j. old (suc j)) clean i id
+
+abbrev Safe : Result Memory → Type 0
+Safe (done mem) = Clean mem
+Safe _ = Unit
+
+after :
+    {A : Type 0} (r : Result A) (f : A → Result Memory) → ((a : A) → Safe (f a)) → Safe (r >>= f)
+after (done x) _ keep = keep x
+after undefined _ _ = tt
+after impossible _ _ = tt
+
+-- Separate failed placement choices from faults in the initializer.
+pub placed : (target : Target) (b : Block) (align : ℕ) (mem : Memory) (Q : Result Memory → Type 0)
+    → Q impossible
+    → (0 < b.addresses.start → end_of b.addresses < address_space target → Q (done (mem ++ [ b ])))
+    → Q (allocate target b align mem >>= λ pair. done pair.1)
+placed target b align mem Q bad ok =
+    by_checks (ltb 0 b.addresses.start && eqb (b.addresses.start % align) 0)
+      (ltb (end_of b.addresses) (address_space target)) (all (is_clear_of b.addresses) mem) refl
+      refl
+  where
+    by_checks : (x y z : Bool)
+        → ltb 0 b.addresses.start && eqb (b.addresses.start % align) 0 ≡ x
+        → ltb (end_of b.addresses) (address_space target) ≡ y
+        → let pair : Pointer × Memory =
+            (pointer_into (length mem) b.addresses.start, mem ++ [ b ]) in
+          Q (
+            (assume x >>= λ _. assume y >>= λ _. assume z >>= λ _. done pair) >>= λ made.
+            done made.1)
+    by_checks true true true lo hi = ok (grind only lo) (grind only hi)
+    by_checks true true false _ _ = bad
+    by_checks true false _ _ _ = bad
+    by_checks false _ _ _ _ = bad
+
+mod _ (p : Program) (a : Placement p.declarations.target) where
+  abbrev Contents : Type 0
+  Contents = Static → Context → Layout → Option Bytes
+
+  mod _ (f : Contents) where
+    one : (s : Static) (mem : Memory) → Clean mem → Safe (add_static p a f s mem)
+    one s mem clean =
+        let env = instantiate p.declarations (record { parameter_count = 0; terms = s.terms }) [] in
+        let install = λ (l : Layout) (bytes : Bytes).
+          let r = range (a.of_static s.id) l.size in
+          let b = new_block (static s.id) r (overwrite r bytes λ _. uninit) in
+          record b { writable = s.writable } in
+        let put = λ (l : Layout) (bytes : Bytes).
+          allocate p.declarations.target (install l bytes) l.align mem >>= λ pair. done pair.1 in
+        let write = λ (c : Context) (l : Layout). required (f s c l) >>= put l in
+        let build = λ (c : Context). required (type_layout c s.type) >>= write c in
+        let context : Environment → Context =
+          λ e. record { declarations = p.declarations; environment = e } in
+        after (require (all (λ b. not (holds_static s.id b)) mem))
+          (λ _. required env >>= λ e. build (context e))
+          λ _.
+            after (required env) (λ e. build (context e))
+              λ e.
+                let c = context e in
+                after (required (type_layout c s.type)) (write c) λ l.
+                  after (required (f s c l)) (put l) λ bytes.
+                    placed p.declarations.target (install l bytes) l.align mem Safe tt
+                      λ _ _. append mem (install l bytes) clean λ _. refl
+
+    next : (rest : List Static) (r : Result Memory)
+        → Safe r
+        → ((m : Memory) → Clean m → Safe (add_statics p a f rest m))
+        → Safe (r >>= add_statics p a f rest)
+    next _ (done m) ok more = more m ok
+    next _ undefined _ _ = tt
+    next _ impossible _ _ = tt
+
+    many : (items : List Static) (mem : Memory) → Clean mem → Safe (add_statics p a f items mem)
+    many [] _ clean = clean
+    many (s ∷ rest) mem clean = next rest (add_static p a f s mem) (one s mem clean) (many rest)
+
+  pub loaded : (mem : Memory) → initial_memory p a ≡ done mem → Clean mem
+  loaded mem ok =
+      let bytes : Contents =
+        λ s c l. bind (value_of_constant p a s.id c s.initial) (l.encode (a.of_nans s.id)) in
+      let safe : Safe (initial_memory p a) =
+        after (add_statics p a (λ _ _ _. some λ _. uninit) p.statics [])
+          (λ _. add_statics p a bytes p.statics []) λ _. many bytes p.statics [] λ _ _. refl in
+      subst Safe ok safe

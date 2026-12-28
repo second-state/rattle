@@ -303,11 +303,20 @@ This option includes `--link-units`. [Native.antt](reference/src/Native.antt) pr
 
 [Pure.antt](src/Pure.antt) checks every possible MIR scheduling step against the remaining route. A pause preserves the rank, each scheduled step decreases it and a refused reservation ends the run. Fairness rules out endless pauses. This gives native `IsVerified` under the bare loader. `kept` transfers that proof to every allowed sampling of the checked module.
 
-The certificate also includes `linux_inherits` and sets `conditional_linux_contract_transfer_checked`. Given a Linux `IsVerified` verdict for these crates and this entry, and `StartsWith` for a particular input, the theorem transfers that input's claim to every sampling of the same Wasm execution.
+### Proving the Linux loader contract
 
-The totality proof currently requires a program with no statics. The report sets `application_contract_checked` and records `total_return`. This contract is independently derived from MIR. `source_contracts_checked` stays false.
+The same `--prove-total` certificate proves `IsVerified` with the native compiler's Linux syscall table and [Linux loader](../../../../logic/linux/inputs/src/Inputs.antt). The program must have no statics of its own. Linux adds three read-only arrays even for an empty argument list and environment.
 
-The [integration test](../../../../tests/wasm/machine.py) checks a two-crate loop with a generic call and recursion. Changing a dependency to return the same byte by a different path invalidates the link. A second check rejects a false return contract even when the Wasm run ends at a stack guard.
+1. [InputArray.antt](src/InputArray.antt) and [InputImage.antt](src/InputImage.antt) check every byte, pointer and bound against MIR's constant evaluator and array encoder. Each string ends in NUL. Each pointer vector ends in a null pointer. The six bounds include one-past-the-end addresses.
+2. [InputPlace.antt](src/InputPlace.antt) constructs a successful placement in the x86-64 MIR address space for **every** input satisfying `are_possible`. The string bytes occupy less than 2³¹ bytes, the pointers less than 2³⁵ bytes and the bounds 48 bytes. Wasm never needs to allocate these arrays for a pure route.
+3. [InputLoad.antt](src/InputLoad.antt) checks **all** placements. An impossible placement cannot start the program. A successful first pass supplies bounds for the second pass, ruling out undefined behavior during initialization. [StaticStart.antt](src/StaticStart.antt) proves that none of the loaded blocks can trigger thread-local cleanup on return.
+4. [PureLinux.antt](src/PureLinux.antt) applies the scheduling proof to every allowed input. `Pure.Holds` supports input-dependent invariants and postconditions when they hold on the empty trace and the computed return value, with no builtin limit. The CLI proves `NoIo`, no panic, totality and the specified return byte. This has the form of the [total entry's claim](../../../../tests/prover/claims/total/proofs/Lib.antt).
+
+`linux_kept` applies this verdict to every sampling of the Wasm behavior for every valid Linux input. The report sets `linux_mir_contract_checked`. The more general `linux_inherits` accepts a separate Linux `IsVerified` verdict for these crates and entry and transfers its claim. The report sets `conditional_linux_contract_transfer_checked` for that theorem.
+
+The report sets `application_contract_checked` and records `total_return`. The checker derives both contracts from MIR. It does not read the source prover's verdict, so `source_contracts_checked` stays false.
+
+The [integration test](../../../../tests/wasm/machine.py) checks a two-crate loop with a generic call and recursion. It instantiates the Linux theorem with an empty argument, a high byte and an environment variable, then rejects an embedded NUL. WasmEdge also runs the module with arguments and an environment variable. Changing a dependency to return the same byte by a different path invalidates the link. A second check rejects a false return contract even when the Wasm run ends at a stack guard.
 
 ### Resolving generic calls and raw pointers
 
@@ -1028,6 +1037,7 @@ All checks assume a single thread with no foreign code or input. Replay supports
 - [x] [Link local MIR units](#linking-local-mir-units) with their full declarations and native static order for every replay outcome.
 - [x] [Prove total contracts for pure linked MIR](#proving-a-total-contract-for-linked-mir), including calls between crates, finite loops and recursion.
 - [x] [Transfer input-specific Linux loader guarantees](#inheriting-a-verified-mir-contract) given a native verdict and a loadable input for a pure route.
+- [x] [Prove the Linux loader contract](#proving-the-linux-loader-contract) for every valid input to a pure program with no statics of its own.
 - [ ] **Link source contracts and whole-program proofs.** Match a specific verified source build to the entry projection, account for additional declarations and statics, and consume its native verdict.
 
 ## Trust boundary

@@ -1131,7 +1131,10 @@ native_inherits = Native.inherit application dependencies inherits included
 """
     if unit.total is None:
         return claim
-    return "use RattleWasm.Pure\n" + claim + f"""
+    return """use RattleWasm.Pure
+use RattleWasm.PureLinux
+from RattleLinuxInputs.Inputs use Inputs, are_possible
+""" + claim + f"""
 types : Native.Typed application dependencies
 {rules}
 types = record {{
@@ -1140,14 +1143,19 @@ types = record {{
 }}
 
 verified : Native.Verified application dependencies {main} {unit.total}
-{rules}
-verified = Native.verify application dependencies {main} {unit.total} {unit.fuel} types refl omega refl
+{rules} types
+verified = Native.verify application dependencies {main} {unit.total} {unit.fuel} types refl refl omega refl
 
 kept : Contract.Every (Pure.promise {unit.total}) ({behavior} {machine})
 kept = native_inherits (Pure.promise {unit.total}) verified.verdict
 
 linux_inherits {{κ μ}} : Native.LinuxInherits {{κ, μ}} application dependencies {main} ({behavior} {machine})
 linux_inherits = Native.inherit_linux application dependencies verified kept
+
+linux_kept : (input : Inputs)
+    → are_possible input ≡ true
+    → Contract.Every (PureLinux.total {unit.total} input) ({behavior} {machine})
+linux_kept = linux_inherits (PureLinux.total {unit.total}) verified.for_linux
 """
 
 
@@ -1253,10 +1261,13 @@ def certify(candidate, module, stack, options, crate, inputs):
             summary += f", {args.growth_bytes} growth bytes ({args.growth_budget} budget)"
     if args.prove_total is not None:
         modules.update({"RattleWasm.Pure", "RattleWasm.PureRun", "RattleWasm.PureLoader", "RattleTypeCheck.Items",
+                        "RattleWasm.StaticStart", "RattleWasm.PureLinux", "RattleWasm.InputArray",
+                        "RattleWasm.InputImage", "RattleWasm.InputLoad", "RattleWasm.InputPlace",
                         "RattleLinuxInputs.Inputs", "RattleLinux.SystemCalls"})
-        required.update({"types", "verified", "kept", "linux_inherits"})
+        required.update({"types", "verified", "kept", "linux_inherits", "linux_kept"})
         details["application_contract_checked"] = True
         details["conditional_linux_contract_transfer_checked"] = True
+        details["linux_mir_contract_checked"] = True
         details["total_return"] = args.prove_total
         summary += f", total MIR contract (return {args.prove_total})"
     claim = extension_claim(claim, next(iter(table)), stack, declarations, details["outcome"],

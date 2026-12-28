@@ -1,0 +1,86 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The native Linux IsVerified judgment, for all allowed arguments and
+-- environments. Loading must succeed somewhere and can never fault.
+from Prim.Native.Nat use ℕ, ◌<◌
+from Prim.Native.String use String
+from RattleDenotation.Platform use SystemCall
+from RattleDenotation.Program use Program
+from RattleGuarantees.Crates use CrateCode, link
+from RattleGuarantees.Guarantee use Claim, NoIo, main_call, usual_assumptions
+from RattleGuarantees.Typed use ProgramIsTyped
+from RattleGuarantees.Verified use IsCorrectForAllInputs, IsVerified, StartsWith
+from RattleLanguage.Target use x86_64
+from RattleLinuxInputs.Inputs use Inputs, are_possible, linux_loader
+from RattleMachine.Machine use start
+use RattleWasm.InputImage
+use RattleWasm.InputLoad
+from RattleWasm.InputPlace use loads, place
+from RattleWasm.Mir use declarations
+from RattleWasm.Pure use Holds, Returns, correct, linked, rebase
+from std.Bool use false, true
+from std.List use List, []
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌≡◌
+
+-- The claim shape emitted for a total main with no I/O and a
+-- postcondition fixing its return byte.
+abbrev pub total : ℕ → Inputs → Claim {0, 0}
+total n _ = record {
+  always = NoIo;
+  ensures = λ status _. status ≡ n;
+  may_panic = false;
+  total = some usual_assumptions;
+  detaches = false;
+  limit = none;
+}
+
+pub kept : (n : ℕ) (i : Inputs) → are_possible i ≡ true → Holds n (total n i)
+kept _ _ _ = record { invariant = record { lower = refl }; post = refl; unrestricted = refl }
+
+abbrev empty : Inputs
+empty = record { arguments = []; environment = [] }
+
+mod _ (crates : List CrateCode) (table : String → Option SystemCall) (main : ℕ) where
+  abbrev native : Program
+  native = link x86_64 declarations.limits table crates
+
+  starts : (i : Inputs)
+      → are_possible i ≡ true
+      → StartsWith linux_loader (record native { statics = [] }) main i
+  starts i ok = record {
+    is_given = ok;
+    starts = (_, (place, ap (start (main_call main)) (loads i crates table ok).1));
+  }
+
+  pub accepts :
+      native.statics ≡ []
+      → (i : Inputs) → are_possible i ≡ true
+      → StartsWith linux_loader native main i
+  accepts no_statics i ok = rw no_statics (starts i ok)
+
+mod _ {κ μ} (crates : List CrateCode) (table : String → Option SystemCall) (main n : ℕ)
+    (route : Returns (linked crates) main n) (byte : n < 256) (claim : Inputs → Claim {κ, μ})
+    (ok : (i : Inputs) → are_possible i ≡ true → Holds n (claim i)) where
+  all_inputs :
+      IsCorrectForAllInputs linux_loader
+        (record (native crates table main) { statics = [] })
+        main claim
+  all_inputs = record {
+    starts = (empty, starts crates table main empty refl);
+    given = λ i starts.
+        let p = InputImage.p i crates table in
+        correct p main n (rebase (linked crates) p (λ _. refl) route)
+          (InputLoad.defined i crates table starts.is_given) (claim i) (ok i starts.is_given)
+          starts.starts byte;
+  }
+
+  pub verified :
+      (native crates table main).statics ≡ []
+      → ProgramIsTyped x86_64 declarations.limits linux_loader.exports crates
+      → IsVerified x86_64 declarations.limits table linux_loader crates main claim
+  verified no_statics typed = record {
+    typed = typed;
+    loads = (place, [], rw no_statics refl);
+    correct = rw no_statics all_inputs;
+  }

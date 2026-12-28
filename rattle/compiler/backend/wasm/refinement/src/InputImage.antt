@@ -1,0 +1,241 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Check Linux's three read-only arrays against MIR's real encoders.
+-- Offsets may point one past an array, so allocation must leave room
+-- for the end pointer itself as well as for the last byte.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌<◌, ◌≤◌, ◌^◌
+from Prim.Native.String use String
+from RattleDenotation.Context use Context, type_layout
+from RattleDenotation.Platform use SystemCall
+from RattleDenotation.Program use Program
+from RattleGuarantees.Crates use CrateCode, link
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use number_bytes
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Layout.Scalars use int_layout, pointer_layout
+from RattleLanguage.Layout.Shapes use aggregate_layout, array_shape
+from RattleLanguage.Options use all
+from RattleLanguage.Proofs.Options use All
+from RattleLanguage.Syntax use Constant, Static, Ty, scalar_constant, static_constant, u8
+from RattleLanguage.Target use address_space, max_type_size, x86_64
+from RattleLanguage.Types use array_of, scalar
+from RattleLanguage.Value use fits, from_bits, int, no_provenance, ptr, to_bits
+from RattleLinuxInputs.Inputs use
+    Inputs, are_possible, input_bounds_id, input_bytes, input_bytes_id, input_pointers_id,
+    input_statics, is_string, pointers_to, read_only_array, terminated
+from RattleMachine.Statics use Placement, position_of
+from RattleMemory.Memory use pointer_into
+from RattleWasm.InputArray use Encodes, Found, array, initial, joined
+from RattleWasm.Mir use declarations
+from native.Bool use leb, ltb
+from native.List use length, length-append, length-map
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, some
+from std.Path use refl, ◌≡◌
+
+abbrev pub Placed : ℕ → ℕ → Type 0
+Placed base size = (0 < base) × (base + size < address_space x86_64)
+
+both : (x y : Bool) → x && y ≡ true → (x ≡ true) × (y ≡ true)
+both true y ok = (refl, ok)
+both false _ bad = absurd (false≢true bad)
+
+abbrev Small : ℕ → Type 0
+Small n = n < 256
+
+string : (xs : List ℕ) → is_string xs ≡ true → All Small xs
+string [] _ = tt
+string (x ∷ xs) ok =
+    let first = both (ltb 0 x && ltb x 256) (is_string xs) ok in
+    (grind only first.0, string xs first.1)
+
+strings : (xs : List (List ℕ)) → all is_string xs ≡ true → All Small (terminated xs)
+strings [] _ = tt
+strings (x ∷ xs) ok =
+    let first = both (is_string x) (all is_string xs) ok in
+    joined Small x (0 ∷ terminated xs) (string x first.0) (omega, strings xs first.1)
+
+split : (xs ys : List (List ℕ))
+    → all is_string (xs ++ ys) ≡ true
+    → (all is_string xs ≡ true) × (all is_string ys ≡ true)
+split [] _ ok = (refl, ok)
+split (x ∷ xs) ys ok =
+    let first = both (is_string x) (all is_string (xs ++ ys)) ok in
+    let later = split xs ys first.1 in (rw (first.0, later.0) refl, later.1)
+
+count :
+    (offset : ℕ) (xs : List (List ℕ)) → length (pointers_to offset xs) ≤ length (terminated xs) + 1
+count _ [] = omega
+count offset (x ∷ xs) =
+    omega only (length-append x (0 ∷ terminated xs), count (offset + length x + 1) xs)
+
+abbrev byte : ℕ → Constant
+byte = scalar_constant (Ty.int u8)
+
+abbrev bytes : List ℕ → List Constant
+bytes = map byte
+
+abbrev pub block : Ty → Layout → List Constant → Layout
+block ty elem items =
+    aggregate_layout x86_64 (array_of (scalar ty) (length items)) (array_shape elem (length items))
+
+mod _ (i : Inputs) where
+  abbrev middle : ℕ
+  middle = length (terminated i.arguments)
+
+  abbrev argv : List Constant
+  argv = pointers_to 0 i.arguments
+
+  abbrev envp : List Constant
+  envp = pointers_to middle i.environment
+
+  abbrev pointers : List Constant
+  pointers = argv ++ envp
+
+  abbrev pub chars : Static
+  chars = read_only_array input_bytes_id (Ty.int u8) (bytes (input_bytes i))
+
+  abbrev pub vector : Static
+  vector = read_only_array input_pointers_id Ty.raw_pointer pointers
+
+  abbrev pub bounds : Static
+  bounds = read_only_array input_bounds_id Ty.non_null (
+      map (static_constant input_bytes_id) [ 0, middle, length (input_bytes i) ]
+      ++ map (static_constant input_pointers_id) [ 0, 8 * length argv, 8 * length pointers ])
+
+  abbrev pub chars_layout : Layout
+  chars_layout = block (Ty.int u8) (int_layout x86_64 u8) (bytes (input_bytes i))
+
+  abbrev pub vector_layout : Layout
+  vector_layout = block Ty.raw_pointer (pointer_layout x86_64 0) pointers
+
+  abbrev pub bounds_layout : Layout
+  bounds_layout =
+      aggregate_layout x86_64 (array_of (scalar Ty.non_null) 6)
+        (array_shape (pointer_layout x86_64 1) 6)
+
+  mod _ (crates : List CrateCode) (table : String → Option SystemCall) where
+    abbrev pub p : Program
+    p = record (link x86_64 declarations.limits table crates) { statics = input_statics i }
+
+    abbrev c : Context
+    c = record { declarations = p.declarations; environment = [] }
+
+    abbrev lengths : length (input_bytes i) ≡ middle + length (terminated i.environment)
+    lengths = length-append (terminated i.arguments) (terminated i.environment)
+
+    abbrev sizes : chars_layout.size ≡ length (input_bytes i)
+    sizes = omega only (length-map (input_bytes i) byte)
+
+    mod _ (ok : are_possible i ≡ true) where
+      abbrev valid : all is_string (i.arguments ++ i.environment) ≡ true
+      valid =
+          (both (all is_string (i.arguments ++ i.environment))
+            (ltb (length (input_bytes i)) (2 ^ 31)) ok).0
+
+      small : length (input_bytes i) < 2 ^ 31
+      small =
+          grind only
+            (both (all is_string (i.arguments ++ i.environment))
+              (ltb (length (input_bytes i)) (2 ^ 31)) ok).1
+
+      pub byte_size : chars_layout.size < 2 ^ 31
+      byte_size = omega only (sizes, small)
+
+      pub pointer_size : vector_layout.size < 2 ^ 35
+      pointer_size =
+          omega only (lengths, small, length-append argv envp, count 0 i.arguments,
+            count middle i.environment)
+
+      pub chars_fit : type_layout c chars.type ≡ some chars_layout
+      chars_fit =
+          let low : leb chars_layout.size (max_type_size x86_64) ≡ true = grind only byte_size in
+          rw low refl
+
+      pub vector_fit : type_layout c vector.type ≡ some vector_layout
+      vector_fit =
+          let low : leb vector_layout.size (max_type_size x86_64) ≡ true =
+            grind only pointer_size in
+          rw low refl
+
+      mod _ (a : Placement x86_64) where
+        abbrev IsByte : Constant → Type 0
+        IsByte = Encodes p a input_bytes_id (int_layout x86_64 u8)
+
+        one : (n : ℕ) → Small n → IsByte (byte n)
+        one n bound =
+            let small : ltb n 256 ≡ true = grind only bound in
+            let same : from_bits u8 n ≡ pos n = grind_qf in
+            let fits_byte : fits u8 (pos n) ≡ true = grind only bound in
+            let bs = number_bytes x86_64.endianness 1 (to_bits u8 (pos n)) no_provenance in
+            (int u8 (pos n), rw (small, same, fits_byte) refl, λ _. (bs, rw fits_byte refl))
+
+        each : (xs : List ℕ) → All Small xs → All IsByte (bytes xs)
+        each [] _ = tt
+        each (x ∷ xs) all = (one x all.0, each xs all.1)
+
+        pub chars_encode : Found (initial p a chars c chars_layout)
+        chars_encode =
+            let parts = split i.arguments i.environment valid in
+            array p a input_bytes_id (int_layout x86_64 u8) (Ty.int u8) (bytes (input_bytes i)) refl
+              (each (input_bytes i) (
+                joined Small (terminated i.arguments) (terminated i.environment)
+                  (strings i.arguments parts.0) (strings i.environment parts.1)))
+
+    mod _ (a : Placement x86_64) where
+      abbrev Raw : Constant → Type 0
+      Raw = Encodes p a input_pointers_id (pointer_layout x86_64 0)
+
+      abbrev Bound : Constant → Type 0
+      Bound = Encodes p a input_bounds_id (pointer_layout x86_64 1)
+
+      point : (id lowest target index size offset : ℕ)
+          → position_of target p.statics ≡ some index
+          → lowest ≤ 1
+          → Placed (a.of_static target) size
+          → offset ≤ size
+          → Encodes p a id (pointer_layout x86_64 lowest) (static_constant target offset)
+      point id lowest target index size offset found low placed within =
+          let addr = a.of_static target + offset in
+          let it = pointer_into index addr in
+          let good : leb lowest addr && ltb addr (256 ^ 8) ≡ true =
+            grind only (low, placed.0, placed.1, within) in
+          let bs = number_bytes x86_64.endianness 8 addr it.provenance in
+          (ptr it, rw found refl, λ _. (bs, rw good refl))
+
+      mod _ (base : Placed (a.of_static input_bytes_id) chars_layout.size) where
+        raw : (offset : ℕ) (xs : List (List ℕ))
+            → offset + length (terminated xs) ≤ length (input_bytes i)
+            → All Raw (pointers_to offset xs)
+        raw _ [] _ = ((_, refl, λ _. (_, refl)), tt)
+        raw offset (x ∷ xs) fit =
+            let later = length-append x (0 ∷ terminated xs) in
+            (point input_pointers_id 0 input_bytes_id 0 chars_layout.size offset refl omega base
+                (omega only (sizes, fit)),
+              raw (offset + length x + 1) xs (omega only (later, fit)))
+
+        pub vector_encode : Found (initial p a vector c vector_layout)
+        vector_encode =
+            array p a input_pointers_id (pointer_layout x86_64 0) Ty.raw_pointer pointers refl (
+              joined Raw argv envp (raw 0 i.arguments (omega only lengths))
+                (raw middle i.environment (omega only lengths)))
+
+        pub bounds_encode :
+            Placed (a.of_static input_pointers_id) vector_layout.size
+            → Found (initial p a bounds c bounds_layout)
+        bounds_encode placed =
+            let bytes_at = λ (n : ℕ).
+              point input_bounds_id 1 input_bytes_id 0 chars_layout.size n refl omega base in
+            let ptrs_at = λ (n : ℕ).
+              point input_bounds_id 1 input_pointers_id 1 vector_layout.size n refl omega placed in
+            let xs =
+              map (static_constant input_bytes_id) [ 0, middle, length (input_bytes i) ]
+              ++ map (static_constant input_pointers_id)
+                  [ 0, 8 * length argv, 8 * length pointers ] in
+            let each : All Bound xs = (bytes_at 0 omega,
+              (bytes_at middle (omega only (sizes, lengths)),
+              (bytes_at (length (input_bytes i)) (omega only sizes), (ptrs_at 0 omega,
+              (ptrs_at (8 * length argv) (omega only (length-append argv envp)),
+              (ptrs_at (8 * length pointers) omega, tt)))))) in
+            array p a input_bounds_id (pointer_layout x86_64 1) Ty.non_null xs refl each

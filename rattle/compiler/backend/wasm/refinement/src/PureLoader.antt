@@ -25,7 +25,8 @@ from RattleMemory.Result use Result, done, impossible, undefined
 from RattleWasm.Contract use Every
 from RattleWasm.Entry use world
 from RattleWasm.Mir use declarations
-from RattleWasm.Pure use Returns, Route, again, ask, enter_call, finish, give, linked, only, promise
+from RattleWasm.Pure use
+    Returns, Route, again, ask, enter_call, finish, give, linked, only, promise, rebase
 from std.Bool use false≢true
 from std.HLevel use ⊥_prop
 from std.List use List, [], ◌∷◌
@@ -33,14 +34,13 @@ from std.Logic use ∥∥₁_elim, ∥∥₁_map, ∥∥₁_prop
 from std.Option use Option, none-ne-some, some, some-injective
 from std.Path use refl, subst, ◌≡◌
 
-mod _ (p q : Program) (same : (fn : Invocation) → enter p fn ≡ enter q fn) (mem : Memory)
-    (v : Value) where
+mod _ (p : Program) (mem : Memory) (v : Value) where
   abbrev live : Thread → State
   live t = running [ t ] (record world { memory = mem })
 
-  march : {t : Thread} → Route p v t → Steps q (live t) (halted (returned v) [])
-  march (enter_call {fn} more) =
-      first_step (schedules _ _ 0 _ refl refl (moves (calls _ _ _))) (rw⁻¹ (same fn) (march more))
+  march : {t : Thread} → Route p v t → Steps p (live t) (halted (returned v) [])
+  march (enter_call more) =
+      first_step (schedules _ _ 0 _ refl refl (moves (calls _ _ _))) (march more)
   march (ask more) = first_step (schedules _ _ 0 _ refl refl (moves (reserves _ _ _))) (march more)
   march (give more) = first_step (schedules _ _ 0 _ refl refl (moves (returns _ _ _))) (march more)
   march (again more) =
@@ -62,7 +62,7 @@ mod _ {κ μ} (p q : Program) (main n : ℕ) (route : Returns p main n)
           absurd (
             ∥∥₁_elim (proof.ends_well faulted [] (_, proof.starts.1, rw eq (no_steps _))) ⊥_prop
               λ bad. bad.lower)
-      finish_at (done mem) ok = rw⁻¹ (some-injective _ _ ok) (march p q same mem _ route)
+      finish_at (done mem) ok = rw⁻¹ (some-injective _ _ ok) (march q mem _ (rebase p q same route))
 
   post : MayEndAs claim (returned (int u8 (pos n))) [] → claim.ensures n []
   post (i, _, equal, holds) =

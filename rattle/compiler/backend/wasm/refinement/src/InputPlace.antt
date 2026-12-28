@@ -1,0 +1,81 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An aligned placement for every valid MIR input, independent of any
+-- Wasm address. Bytes occupy less than 2^31 bytes, pointers less than
+-- 2^35, and the final six bounds fit in 48 bytes.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌^◌
+from Prim.Native.String use String
+from RattleDenotation.Context use Context
+from RattleDenotation.Platform use SystemCall
+from RattleDenotation.Program use Program
+from RattleGuarantees.Crates use CrateCode
+from RattleLanguage.Bytes use Bytes, overlap, range
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Syntax use Static
+from RattleLanguage.Target use address_space, x86_64
+from RattleLanguage.Value use uninit
+from RattleLinuxInputs.Inputs use Inputs, are_possible, input_bytes_id, input_pointers_id
+from RattleMachine.Statics use Placement, add_statics, initial_memory
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use done
+from RattleWasm.InputArray use Found, initial
+use RattleWasm.InputImage
+from RattleWasm.InputImage use bounds, bounds_layout, chars, chars_layout, vector, vector_layout
+from native.Bool use eqb, ltb
+from std.Bool use cond, false, true
+from std.List use List, []
+from std.Option use Option, some
+from std.Path use refl, ◌≡◌
+
+abbrev pub place : Placement x86_64
+place = record {
+  of_static =
+      λ id. cond (eqb id input_bytes_id) 4096 (cond (eqb id input_pointers_id) (2 ^ 32) (2 ^ 36));
+  of_nans = λ _. 0;
+  of_function = λ _ _. (0, omega);
+  of_table = λ _ _. (0, omega);
+}
+
+mod _ (i : Inputs) (crates : List CrateCode) (table : String → Option SystemCall)
+    (ok : are_possible i ≡ true) where
+  abbrev p : Program
+  p = InputImage.p i crates table
+
+  abbrev c : Context
+  c = record { declarations = p.declarations; environment = [] }
+
+  abbrev B : ℕ
+  B = (chars_layout i).size
+
+  abbrev V : ℕ
+  V = (vector_layout i).size
+
+  pass : (f : Static → Context → Layout → Option Bytes)
+      → Found (f (chars i) c (chars_layout i))
+      → Found (f (vector i) c (vector_layout i))
+      → Found (f (bounds i) c (bounds_layout i))
+      → (mem : Memory) × (add_statics p place f p.statics [] ≡ done mem)
+  pass f bs ps ends =
+      let small = InputImage.byte_size i crates table ok in
+      let few = InputImage.pointer_size i crates table ok in
+      let lo : ltb (4096 + B) (address_space x86_64) ≡ true = grind only small in
+      let hi : ltb ((2 ^ 32) + V) (address_space x86_64) ≡ true = grind only few in
+      let first : overlap (range 4096 B) (range (2 ^ 32) V) ≡ false = grind_qf only small in
+      let second : overlap (range 4096 B) (range (2 ^ 36) 48) ≡ false = grind_qf only small in
+      let third : overlap (range (2 ^ 32) V) (range (2 ^ 36) 48) ≡ false = grind_qf only few in
+      rw (InputImage.chars_fit i crates table ok, bs.1, lo, InputImage.vector_fit i crates table ok,
+          ps.1, hi, first, ends.1, second, third)
+        (_, refl)
+
+  pub loads : (mem : Memory) × (initial_memory p place ≡ done mem)
+  loads =
+      let blank = pass (λ _ _ _. some λ _. uninit) (_, refl) (_, refl) (_, refl) in
+      let base : InputImage.Placed 4096 B =
+        (omega, omega only (InputImage.byte_size i crates table ok)) in
+      let ptrs : InputImage.Placed (2 ^ 32) V =
+        (omega, omega only (InputImage.pointer_size i crates table ok)) in
+      let actual =
+        pass (initial p place) (InputImage.chars_encode i crates table ok place)
+          (InputImage.vector_encode i crates table place base)
+          (InputImage.bounds_encode i crates table place base ptrs) in
+      (actual.0, rw blank.1 actual.1)

@@ -87,9 +87,15 @@ pub mod Extension
 pub mod ExtensionCheck
 pub mod Silence
 pub mod Contract
+pub mod StaticStart
+pub mod InputArray
+pub mod InputImage
+pub mod InputLoad
+pub mod InputPlace
 pub mod Pure
 pub mod PureRun
 pub mod PureLoader
+pub mod PureLinux
 pub mod Constant
 pub mod Refusal
 pub mod Timeline

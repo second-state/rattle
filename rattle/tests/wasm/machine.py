@@ -1812,6 +1812,28 @@ def check_linked_units():
             print(f"Checked the linked MIR for {name} with {count} declaration(s).")
 
 
+def check_linux_inputs(theory, module, certificate):
+    # Include an empty argument, the high byte and an environment variable.
+    example = """
+abbrev given : Inputs
+given = record { arguments = [ [ 97 ], [], [ 255 ] ]; environment = [ [ 88, 61, 49 ] ] }
+
+with_input : Contract.Every (PureLinux.total 42 given) (Observation.behavior program launch)
+with_input = linux_kept given refl
+"""
+    proof = theory / "Lib.antt"
+    proof.write_text(certificate + example)
+    check(theory, {"WasmCertificate", "RattleWasm.InputPlace", "RattleWasm.PureLinux"})
+    # A NUL inside an argument violates the Linux loader's input predicate.
+    proof.write_text(certificate + example.replace("[ 255 ]", "[ 0 ]"))
+    reference.expect_failure(theory, "with_input")
+    for mode, command in mode_commands(module):
+        run = subprocess.run([*command[:-1], "--env", "X=1", command[-1], "a", "", "bc"],
+                             capture_output=True, timeout=60)
+        if run.returncode != 42 or run.stdout or run.stderr:
+            raise SystemExit(f"unexpected {mode} outcome with arguments and environment: {run}")
+
+
 def check_native_contract(theory):
     with tempfile.TemporaryDirectory() as work:
         folder = Path(work)
@@ -1842,8 +1864,10 @@ fn main() -> u8 {
         report = json.loads(evidence.read_bytes())
         if (report.get("linked_mir_units") != ["leaf.mir", "caller.mir"]
                 or report.get("application_contract_checked") is not True
+                or report.get("linux_mir_contract_checked") is not True
                 or report.get("total_return") != 42 or report["source_contracts_checked"]):
             raise SystemExit("missing native MIR contract for the two linked units")
+        check_linux_inputs(theory, module, report["certificate"])
         # A different valid dependency keeps the same signature and result.
         # Neither the caller nor the replay proof of the original exit changes.
         leaf.write_text("pub fn visit(n: u32) -> u8 { if n == 0 { 40 } else { 40 } }\n")
@@ -1852,7 +1876,7 @@ fn main() -> u8 {
         lines = [next(row for row in item["certificate"].splitlines() if row.startswith("dependencies = "))
                  for item in (report, json.loads(evidence.read_bytes()))]
         (theory / "Lib.antt").write_text(report["certificate"].replace(*lines))
-        reference.expect_failure(theory, "included", "native_inherits", "kept", "linux_inherits",
+        reference.expect_failure(theory, "included", "native_inherits", "kept", "linux_inherits", "linux_kept",
                                  branches={"native_observation": "included"})
 
         # A guard refusal satisfies the resource part of the contract. The

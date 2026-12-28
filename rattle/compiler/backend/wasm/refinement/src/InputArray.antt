@@ -1,0 +1,67 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Build a MIR initializer from independently encodable scalar fields.
+-- All field must encode at every NaN seed the aggregate may supply.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌/◌, ◌^◌
+from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Bytes, overwrite, range
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Layout.Shapes use aggregate_layout, array_shape, elements, encode_fields
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Bytes use same_type_iff
+from RattleLanguage.Proofs.Options use All
+from RattleLanguage.Syntax use Constant, Static, Ty
+from RattleLanguage.Types use array_of, scalar
+from RattleLanguage.Value use Value, Values, next_value, no_values
+from RattleLinuxInputs.Inputs use constants_of, read_only_array
+from RattleMachine.Statics use Placement, value_of_constant, values_of_constants
+from native.List use length
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, some
+from std.Path use refl, ◌≡◌
+
+abbrev pub Found : {A : Type 0} → Option A → Type 0
+Found {A} o = (x : A) × (o ≡ some x)
+
+pub joined : {A : Type 0} (f : A → Type 0) (xs ys : List A) → All f xs → All f ys → All f (xs ++ ys)
+joined _ [] _ _ right = right
+joined f (_ ∷ xs) ys left right = (left.0, joined f xs ys left.1 right)
+
+mod _ (p : Program) (a : Placement p.declarations.target) where
+  abbrev pub empty : Context
+  empty = record { declarations = p.declarations; environment = [] }
+
+  abbrev pub initial : Static → Context → Layout → Option Bytes
+  initial s c l = bind (value_of_constant p a s.id c s.initial) (l.encode (a.of_nans s.id))
+
+  mod _ (id : ℕ) (element : Layout) where
+    abbrev pub Encodes : Constant → Type 0
+    Encodes k =
+        (v : Value) × (value_of_constant p a id empty k ≡ some v)
+        × ((seed : ℕ) → Found (element.encode seed v))
+
+    fields : (xs : List Constant) (seed offset : ℕ)
+        → All Encodes xs
+        → (vs : Values) × (values_of_constants p a id empty (constants_of xs) ≡ some vs)
+          × Found (encode_fields seed (elements element offset (length xs)) vs)
+    fields [] _ _ _ = (no_values, refl, (_, refl))
+    fields (_ ∷ rest) seed offset ok =
+        let more = fields rest seed (offset + element.size) ok.1 in
+        let first = ok.0.2 (seed / 256 ^ offset) in
+        (next_value ok.0.0 more.0, rw (ok.0.1, more.1) refl,
+          (overwrite (range offset element.size) first.0 more.2.0, rw (first.1, more.2.1) refl))
+
+    pub array : (ty : Ty) (xs : List Constant)
+        → concrete empty (Ty.array ty (length xs)) ≡ some (array_of (scalar ty) (length xs))
+        → All Encodes xs
+        → let c = array_of (scalar ty) (length xs) in
+          Found (
+            initial
+              (read_only_array id ty xs)
+              empty
+              (aggregate_layout p.declarations.target c (array_shape element (length xs))))
+    array ty xs own all =
+        let c = array_of (scalar ty) (length xs) in
+        let ok = fields xs (a.of_nans id) 0 all in
+        (ok.2.0, rw (own, ok.1, (same_type_iff c c).1 refl, ok.2.1) refl)

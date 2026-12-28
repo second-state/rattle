@@ -134,11 +134,18 @@ def main():
                                       "RattleWasm.Extension", "RattleWasm.ExtensionCheck", "RattleWasm.Transport",
                                       "RattleWasm.Contract", "RattleWasm.Silence", "RattleWasm.Constant",
                                       "RattleWasm.Pure", "RattleWasm.PureRun", "RattleWasm.PureLoader",
+                                      "RattleWasm.StaticStart", "RattleWasm.InputArray", "RattleWasm.InputImage",
+                                      "RattleWasm.InputLoad", "RattleWasm.InputPlace", "RattleWasm.PureLinux",
                                       "RattleGuarantees.Guarantee", "RattleGuarantees.Verified"}
     report = check(THEORY / "src", required, ROOT / "build/wasm/proofs/refinement.json")
     print(f"AnTT accepted {report['sums']['admitted']} declarations without holes or axioms.")
     check_reference()
-    reject_change("machine", "Pure", "(status ≡ n) ×", "(status ≡ suc n) ×", "valid")
+    reject_change("machine", "Pure", "(status ≡ n) ×", "(status ≡ suc n) ×", "verified_empty")
+    reject_change("machine", "InputPlace", "input_bytes_id) 4096", "input_bytes_id) 0",
+                  "pass", diagnostic="RewriteNoOccurrence")
+    reject_change("machine", "PureLinux", "status ≡ n", "status ≡ 0", "kept")
+    reject_change("machine", "InputImage", "point input_pointers_id 0 input_bytes_id 0",
+                  "point input_pointers_id 0 input_bytes_id 1", "raw")
     reject_change("machine", "PureLoader", "(linked crates) main n",
                   "(linked crates) main 0", "inherits")
     reject_change("machine", "Constant", "functions = [ (0, entry n) ]",

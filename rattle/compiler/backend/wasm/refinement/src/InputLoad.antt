@@ -1,0 +1,100 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The two passes of the MIR loader for programs with no statics of
+-- their own. An invalid address choice makes placement impossible.
+-- Every viable placement supplies bounds for the second pass.
+from Prim.Native.String use String
+from RattleDenotation.Context use Context, type_layout
+from RattleDenotation.Platform use SystemCall
+from RattleDenotation.Program use Program
+from RattleGuarantees.Crates use CrateCode
+from RattleLanguage.Bytes use Bytes, overwrite, range
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Options use all
+from RattleLanguage.Syntax use Static
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use uninit
+from RattleLinuxInputs.Inputs use Inputs, are_possible, input_bytes_id, input_pointers_id
+from RattleMachine.Statics use Placement, add_statics, initial_memory
+from RattleMemory.Memory use Block, Memory, holds_static, new_block, static
+from RattleMemory.Result use Result, done, impossible, undefined, ◌>>=◌
+from RattleWasm.InputArray use Found, initial
+use RattleWasm.InputImage
+from RattleWasm.InputImage use
+    Placed, bounds, bounds_layout, chars, chars_layout, vector, vector_layout
+from RattleWasm.StaticStart use placed
+from std.Bool use not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, some
+from std.Path use refl, ◌≡◌
+
+abbrev Contents : Type 0
+Contents = Static → Context → Layout → Option Bytes
+
+abbrev blank : Contents
+blank _ _ _ = some λ _. uninit
+
+mod _ (i : Inputs) (crates : List CrateCode) (table : String → Option SystemCall)
+    (ok : are_possible i ≡ true) (a : Placement x86_64) where
+  abbrev p : Program
+  p = InputImage.p i crates table
+
+  abbrev c : Context
+  c = record { declarations = p.declarations; environment = [] }
+
+  abbrev block : Static → Layout → Bytes → Block
+  block s l bytes =
+      let r = range (a.of_static s.id) l.size in
+      record (new_block (static s.id) r (overwrite r bytes λ _. uninit)) { writable = s.writable }
+
+  abbrev CharsFit : Type 0
+  CharsFit = Placed (a.of_static input_bytes_id) (chars_layout i).size
+
+  abbrev PointersFit : Type 0
+  PointersFit = Placed (a.of_static input_pointers_id) (vector_layout i).size
+
+  mod _ (f : Contents) (Q : Result Memory → Type 0) (refused : Q impossible) where
+    add : (s : Static) (rest : List Static) (mem : Memory) (l : Layout)
+        → s.terms ≡ []
+        → all (λ b. not (holds_static s.id b)) mem ≡ true
+        → type_layout c s.type ≡ some l
+        → (enc : Found (f s c l))
+        → (Placed (a.of_static s.id) l.size
+            → Q (add_statics p a f rest (mem ++ [ block s l enc.0 ])))
+        → Q (add_statics p a f (s ∷ rest) mem)
+    add s rest mem l terms fresh layout enc next =
+        let more = add_statics p a f rest in
+        rw (fresh, terms, layout, rw terms at enc.1)
+          (placed x86_64 (block s l enc.0) l.align mem (λ r. Q (r >>= more)) refused
+            λ lo hi. next (lo, hi))
+
+    pass :
+        Found (f (chars i) c (chars_layout i))
+        → Found (f (vector i) c (vector_layout i))
+        → Found (f (bounds i) c (bounds_layout i))
+        → (CharsFit → PointersFit → (mem : Memory) → Q (done mem))
+        → Q (add_statics p a f p.statics [])
+    pass bs ps ends finish =
+        let one = block (chars i) (chars_layout i) bs.0 in
+        let two = block (vector i) (vector_layout i) ps.0 in
+        add (chars i) [ vector i, bounds i ] [] (chars_layout i) refl refl
+          (InputImage.chars_fit i crates table ok) bs
+          λ lo.
+            add (vector i) [ bounds i ] [ one ] (vector_layout i) refl refl
+              (InputImage.vector_fit i crates table ok) ps
+              λ hi.
+                add (bounds i) [] [ one, two ] (bounds_layout i) refl refl refl ends
+                  λ _. finish lo hi _
+
+  abbrev Defined : Result Memory → Type 0
+  Defined r = ¬ (r ≡ undefined)
+
+  pub defined : Defined (initial_memory p a)
+  defined =
+      let actual = initial p a in
+      let fill = add_statics p a actual p.statics [] in
+      pass blank (λ r. Defined (r >>= λ _. fill)) (λ bad. cc only bad) (_, refl) (_, refl) (_, refl)
+        λ lo hi _.
+          pass actual Defined (λ bad. cc only bad) (InputImage.chars_encode i crates table ok a)
+            (InputImage.vector_encode i crates table a lo)
+            (InputImage.bounds_encode i crates table a lo hi) λ _ _ _ bad. cc only bad
