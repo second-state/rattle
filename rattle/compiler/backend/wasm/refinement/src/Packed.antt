@@ -12,8 +12,8 @@ from RattleLanguage.Syntax use
     ThreadLocal, Ty, TypeDefinition, UnaryOp, add, addr, address_of, aggregate_constant, align_of,
     apply_term, arm, array_term, assign, binary, bit_cast, block, bulk, call, cast, const_term,
     constant, construct, copy, deref, element_of, eq, exit, expose_provenance, extract, field_of,
-    function, further, impl_term, known, load, loop, lt, map_pages, method, mul, named_term, ne,
-    next_constant, no_constants, operand, otherwise, part_term, remap_pages, repeat,
+    function, further, impl_term, indirect, known, load, loop, lt, map_pages, method, mul,
+    named_term, ne, next_constant, no_constants, operand, otherwise, part_term, remap_pages, repeat,
     repeat_constant, return, saturating, saturating_cast, scalar_constant, size_of, skip,
     static_pointer, store, strict, sub, switch, truncating_cast, type_term, u16, u32, u64, u8,
     unaligned, unary, unmap_pages, variant_at, variant_of, with_addr, with_exposed_provenance,
@@ -210,6 +210,7 @@ target = tagged [
         index ← number
         args ← items generic_arg
         pure (method witness trait index args)),
+  (2, arg >>= λ source. pure (indirect source)),
 ]
 
 abbrev expression : Read Rvalue

@@ -219,7 +219,7 @@ The [machine test](../../../../tests/wasm/machine.py) passes `--project-mir main
 
 After the function rows, the projection prints [named types](#checking-named-type-layouts) as `["type", id, payload]`, [trait implementations](#resolving-static-trait-methods) as `["impl", id, payload]`, [thread locals](#looking-up-thread-local-storage) as `["thread_local", id, payload, address, size]` and [statics](#following-pointers-between-statics) as `["static", id, payload, address, size]`. A static or thread local that codegen never placed has only the first three fields. The reader also accepts earlier rows with an address alone. Addresses propose memory32 placements. Sizes guide proof splitting and can propose a block header. Both are separate from the packed declarations.
 
-The projection visits at most 1024 concrete function instances and includes up to 512 distinct functions, 64 named types, 32 impls, 32 thread locals and 32 statics. Each payload can use up to 4096 bytes. A generic declaration appears once regardless of how many instances codegen emits. The decoder accepts direct and method calls with known generic arguments, `Entry::Start` and up to 16 nested body levels including the outermost body. It reads type, named, array, const, impl, part and apply terms. Unsupported tags, malformed lengths and trailing bytes fail the lookup.
+The projection visits at most 1024 concrete function instances and includes up to 512 distinct functions, 64 named types, 32 impls, 32 thread locals and 32 statics. Each payload can use up to 4096 bytes. A generic declaration appears once regardless of how many instances codegen emits. The decoder accepts direct and method calls with known generic arguments, calls through Rattle function pointers, `Entry::Start` and up to 16 nested body levels including the outermost body. It reads type, named, array, const, impl, part and apply terms. Unsupported tags, malformed lengths and trailing bytes fail the lookup.
 
 The scalar fragment includes strict and wrapping arithmetic, `repeat`, `size_of`, `align_of`, address operations and the three page operations. For `store`, `address_of` and `load`, the decoder applies each `Field`, `Element`, `Further` or `Unaligned` projection in order. Decoding a place still requires the MIR machine to resolve its type and validate the access.
 
@@ -278,7 +278,7 @@ The [projection](../../../cli/wasm/src/projection.rt) visits each function with 
 
 [Projection](../../../cli/wasm/src/projection.rt) follows the targets of `FunctionPointer` assignments as well as direct calls. [Instances.antt](src/Instances.antt) allocates an instance once per concrete target. Taking its address also assigns it a slot in first-use order. [File.antt](src/File.antt) uses that order to encode the fixed table size and the active element segment starting at slot one. Slot zero is null. The check covers the entire module, including functions outside the executed branch.
 
-MIR allows a function pointer to have any nonzero address. [ReplayEvent.antt](src/ReplayEvent.antt) uses a nonzero `i64.const` to propose the corresponding finite choice. At a direct call or return, a scalar function pointer must have an origin naming the concrete callee at that slot. The existing ABI check still compares the address to the Wasm operand. The machine does not yet execute `call_indirect`.
+MIR allows a function pointer to have any nonzero address. [ReplayEvent.antt](src/ReplayEvent.antt) uses a nonzero `i64.const` to propose the corresponding finite choice. At a call or return, a scalar function pointer must have an origin naming the concrete callee at that slot. The ABI check also compares the address to the Wasm operand.
 
 | Program | Check | Wasm steps |
 | --- | --- | ---: |
@@ -286,6 +286,25 @@ MIR allows a function pointer to have any nonzero address. [ReplayEvent.antt](sr
 | [Inactive branch](../../../../tests/wasm/replay_cold_function.rt) | Take an address only in the arm skipped by the static flag. | 50 |
 
 Both exit 42. Swapping the element entries, changing a pointer argument to the other valid slot, or changing the unused element still gives 42 in all three WasmEdge modes. AnTT rejects the argument during replay and both element changes during file reconstruction.
+
+### Calling through a function pointer
+
+```sh
+./wasm.sh verify-mir tests/wasm/replay_indirect_mem.rt build/indirect.wasm --stack-size 512 --expect 42 --fuel 123
+./wasm.sh recheck-mir tests/wasm/replay_indirect_mem.rt build/indirect.wasm --stack-size 512 --expect 42 --fuel 123
+```
+
+[File.table_agrees](src/File.antt) proves that a successfully reconstructed file carries exactly the active entries derived from MIR. The machine and encoder share that immutable table and the ordering of signatures in the type section. [Link.selected](src/Link.antt) proves that successful dispatch selects the actual entry at the operand index and that the requested and actual parameter and result types agree.
+
+The machine pops the selector before passing the arguments. [Simulation.indirect_path](src/Simulation.antt) lifts a direct-call simulation path to a call through the table with the same MIR move and delay. Replay separately checks the concrete function instance selected by MIR, its arguments and its return, including any result slot. Indirect calls are synchronization points. An empty function can reserve its MIR frame in the same turn as the call.
+
+| Program | Check | Wasm steps |
+|---|---|---:|
+| [Same signature](../../../../tests/wasm/replay_indirect.rt) | Call two different functions with identical bodies. Forcing both calls to slot 1 preserves exit 42 but fails replay. | 107 |
+| [Stack slot](../../../../tests/wasm/replay_indirect_mem.rt) | Load and invoke a pointer, overwrite its slot, then load and invoke the new target. | 123 |
+| [Empty callee](../../../../tests/wasm/replay_indirect_empty.rt) | Invoke a function whose first instruction is a return. A second table entry takes an argument. | 61 |
+
+Changing the empty callee's selector to zero, the incompatible second slot or the out-of-bounds third slot traps on step 29 in the machine. All three WasmEdge modes report the corresponding trap. These checks cover machine behavior only. An invalid table dispatch cannot justify a MIR stack refusal. C function pointers, mutable tables and dynamic trait dispatch remain outside this rule.
 
 ### Following a switch
 
@@ -964,6 +983,7 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] Replay raw pointer arithmetic, exposed addresses and unaligned loads and stores.
 - [x] [Check named type layouts](#checking-named-type-layouts) for stack, static and mapped aggregates, including nested generic fields.
 - [x] [Rebuild the function table](#taking-a-function-address) and check scalar function pointers passed across direct calls.
+- [x] [Call through a function pointer](#calling-through-a-function-pointer) and reuse direct-call simulation paths after a checked table lookup.
 - [x] [Resolve static trait methods](#resolving-static-trait-methods) against checked impl declarations, including associated types and supertraits.
 - [x] Exercise two independently computed `usize` operands in the projected fixture and carry their strict addition into the dynamic `Element` address.
 - [x] Execute the computed-array body in the Wasm machine model, including the minimal i64 address instruction subset.

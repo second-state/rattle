@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0
+
+fn first(n: u8) -> u8 { n + 1 }
+fn second(n: u8) -> u8 { n + 2 }
+
+fn through_slot(slot: &fn(u8) -> u8, n: u8) -> u8 {
+    (*slot)(n)
+}
+
+fn main() -> u8 {
+    let mut slot: fn(u8) -> u8 = first;
+    let a = through_slot(&slot, 19);
+    slot = second;
+    a + through_slot(&slot, 20)
+}

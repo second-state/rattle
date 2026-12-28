@@ -62,7 +62,8 @@ pub data Instruction : Type 0 where
   clz32 ctz32 popcnt32 add sub mul div_u rem_u : Instruction
   and32 or32 xor32 shl32 shr_u32 rotl32 rotr32 : Instruction
   memory_size memory_grow memory_copy memory_fill : Instruction
-  br br_if call local_get local_set local_tee global_get global_set const : ℕ → Instruction
+  br br_if call call_indirect local_get local_set local_tee global_get global_set const :
+      ℕ → Instruction
   br_table : (labels : List ℕ) (fallback : ℕ) → Instruction
   -- The compiler keeps pointer values in i64 until the final Wasm32
   -- conversion. Wide integers also cross calls and support comparisons.
@@ -126,7 +127,12 @@ pub data Function : Type 0 where
       (results : List LocalType)
       → Code
       → Function
-  exit_host : Function
+  -- Each command has a single import at index zero. Carry the immutable
+  -- active table there so that code and execution use one linked image.
+  linked_host : (pointers : List ℕ) → Function
+
+abbrev pub exit_host : Function
+exit_host = linked_host []
 
 abbrev pub defined_typed :
     List LocalType → List (ℕ × LocalType) → Option LocalType → Code → Function
@@ -134,7 +140,7 @@ defined_typed params groups result =
     defined_full [] params groups (elim result [ none ↦ [] | some t ↦ [ t ] ])
 
 abbrev pub signature : Function → Option Signature
-signature exit_host = none
+signature (linked_host _) = none
 signature (defined n _ result _) = some (repeat n i32_local, cond result [ i32_local ] [])
 signature (defined_full _ params _ results _) = some (params, results)
 
@@ -163,6 +169,7 @@ opcode (br_table labels fallback) =
     14 ∷ (leb 4 128 (length labels) ++ depths labels ++ leb 4 128 fallback)
 opcode return = [ 15 ]
 opcode (call n) = 16 ∷ leb 4 128 n
+opcode (call_indirect n) = 17 ∷ (leb 4 128 n ++ [ 0 ])
 opcode discard = [ 26 ]
 opcode select = [ 27 ]
 opcode (local_get n) = 32 ∷ leb 4 128 n
@@ -251,7 +258,7 @@ locals (suc n) = 1 ∷ (leb 4 128 (suc n) ++ [ 127 ])
 
 abbrev pub bodies : Image → List Bytes
 bodies [] = []
-bodies (exit_host ∷ rest) = bodies rest
+bodies (linked_host _ ∷ rest) = bodies rest
 bodies (defined _ n _ body ∷ rest) = sized (locals n ++ encode body) ∷ bodies rest
 bodies (defined_full _ _ groups _ body ∷ rest) =
     sized (typed_locals groups ++ encode body) ∷ bodies rest
@@ -323,10 +330,15 @@ elements [] = []
 elements (i ∷ rest) =
     section 9 ([ 1, 0 ] ++ encode [ const 1 ] ++ leb 4 128 (suc (length rest)) ++ depths (i ∷ rest))
 
+abbrev pub pointers : Image → List ℕ
+pointers (linked_host entries ∷ _) = entries
+pointers _ = []
+
 abbrev pub linked :
-    (types declarations symbols : Bytes) (top root pages : ℕ) → Segments → List ℕ → Image → Bytes
-linked types declarations symbols top root pages contents pointers functions =
-    let size = leb 4 128 (suc (length pointers)) in
+    (types declarations symbols : Bytes) (top root pages : ℕ) → Segments → Image → Bytes
+linked types declarations symbols top root pages contents functions =
+    let refs = pointers functions in
+    let size = leb 4 128 (suc (length refs)) in
     [ 0, 97, 115, 109, 1, 0, 0, 0 ]
     ++ section 1 types
     ++ section 2 (
@@ -346,7 +358,7 @@ linked types declarations symbols top root pages contents pointers functions =
         ++ start_name
         ++ [ 0 ]
         ++ leb 4 128 root)
-    ++ elements pointers
+    ++ elements refs
     ++ code_section functions
     ++ data_section contents
     ++ symbols
@@ -354,7 +366,7 @@ linked types declarations symbols top root pages contents pointers functions =
 abbrev pub initialized :
     (types declarations symbols : Bytes) (top root pages : ℕ) → Segments → Image → Bytes
 initialized types declarations symbols top root pages contents =
-    linked types declarations symbols top root pages contents []
+    linked types declarations symbols top root pages contents
 
 abbrev pub envelope : (types declarations symbols : Bytes) (top root : ℕ) → Image → Bytes
 envelope types declarations symbols top root functions =

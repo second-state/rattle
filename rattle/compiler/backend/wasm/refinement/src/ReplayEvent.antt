@@ -16,11 +16,12 @@ from RattleTrees.Node use choose, fin, op, ret
 from RattleWasm.Abi use Area, calling, result, returned, scratch
 from RattleWasm.Instances use
     Slot, elements, guest, linked, mapper, remapper, support, unmapper, widening
+from RattleWasm.Link use indirect
 from RattleWasm.Machine use Frame, Image, Stack, Store
 from RattleWasm.Module use
-    Code, Instruction, LocalType, call, const64, i64_local, load128_with, load16_with, load32_with,
-    load64_with, load8, memory_copy, memory_fill, memory_grow, memory_op, return, signature,
-    store128_with, store16_with, store32_with, store64_with, store8
+    Code, Instruction, LocalType, call, call_indirect, const64, i64_local, load128_with,
+    load16_with, load32_with, load64_with, load8, memory_copy, memory_fill, memory_grow, memory_op,
+    return, signature, store128_with, store16_with, store32_with, store64_with, store8
 from RattleWasm.Packed use Table
 from RattleWasm.Placement use Bases, infer, supplied
 from RattleWasm.Product use product_result
@@ -50,6 +51,7 @@ classify (store32_with _ n) = writing 4 n
 classify (store64_with _ n) = writing 8 n
 classify (store128_with _ n) = writing 16 n
 classify (call _) = barrier
+classify (call_indirect _) = barrier
 classify memory_copy = barrier
 classify memory_fill = barrier
 classify memory_grow = barrier
@@ -62,6 +64,9 @@ growth_barrier = refl
 
 copy_barrier : classify memory_copy ≡ barrier
 copy_barrier = refl
+
+indirect_barrier : (ty : ℕ) → classify (call_indirect ty) ≡ barrier
+indirect_barrier _ = refl
 
 abbrev event : Code → Event
 event [] = barrier
@@ -304,17 +309,23 @@ mod _ (r : Area) (ds : Destinations) (decls : Declarations) (entries : Table) (c
           (keep r ds (move i bases free)) delay
     | _ ↦ delay
   ]
-  sync (at_node (op (inr (invoke target args output)) _) ks) = elim f.code [
-    | call i ∷ _ ↦
+  sync (at_node (op (inr (invoke target args output)) _) ks) =
+      let enter : ℕ → Stack → Action = λ i stack.
         cond (linked decls entries code i (guest target) && all names args)
-          (elim (calling decls r code i args output f.stack) [
+          (elim (calling decls r code i args output stack) [
             | some none ↦ keep r ds (move 0 bases free)
             | some (some a) ↦ keep r ((suc (length ks), a) ∷ ds) (move 0 bases free)
             | none ↦ reject
           ])
-          reject
-    | _ ↦ delay
-  ]
+          reject in
+      elim f.code [
+        | call i ∷ _ ↦ enter i f.stack
+        | call_indirect ty ∷ _ ↦ elim f.stack [
+          | slot ∷ rest ↦ elim (indirect code ty slot) [ some i ↦ enter i rest | none ↦ reject ]
+          | [] ↦ reject
+        ]
+        | _ ↦ delay
+      ]
   sync (at_node (ret v) (k ∷ ks)) = elim f.code [
     | return ∷ _ ↦ cond (names v) (leaving r ds decls f bases (suc (length ks)) v) reject
     | _ ↦ delay

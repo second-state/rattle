@@ -104,7 +104,9 @@ The checker can [split large initial images](refinement/README.md#checking-large
 
 For [repeated static arrays](refinement/README.md#loading-repeated-arrays), AnTT proves that encoding the element once gives the same loader result. The sample reads the last record of an 82,432-byte array and rejects a load from an equal neighboring record.
 
-The [empty vector example](refinement/README.md#computing-finite-mir-executions) checks creation, inspection and drop across a projection of 145 functions. Ordinary return proofs compute finite MIR trees and prove that every scheduled step agrees with the original MIR machine. The [thread-local example](refinement/README.md#looking-up-thread-local-storage) also checks lazy zero initialization and updates across calls. The [function pointer example](refinement/README.md#taking-a-function-address) checks the active element segment and the pointer values passed to a direct callee. Indirect calls remain open.
+The [empty vector example](refinement/README.md#computing-finite-mir-executions) checks creation, inspection and drop across a projection of 145 functions. Ordinary return proofs compute finite MIR trees and prove that every scheduled step agrees with the original MIR machine. The [thread-local example](refinement/README.md#looking-up-thread-local-storage) also checks lazy zero initialization and updates across calls.
+
+The [function pointer examples](refinement/README.md#calling-through-a-function-pointer) check the fixed function table, the signature used by `call_indirect` and the concrete target selected by MIR. One command replaces a pointer in a stack slot between calls. Another detects a call to the wrong function even when both functions return the same value.
 
 The [heap examples](refinement/README.md#checking-heap-memory-between-moves) check allocation, dereference and drop of a box in 22,200 Wasm steps and ten pushes, growth and drop of a byte vector in 23,939 steps. The proof rechecks changed bytes at each synchronization and preserves the image of untouched memory, including large page mappings. A general allocator proof remains open.
 

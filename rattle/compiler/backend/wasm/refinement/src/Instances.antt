@@ -10,8 +10,9 @@ from RattleDenotation.Expressions use read_callee, read_pointee
 from RattleLanguage.Options use any, bind, ◌>>=◌
 from RattleLanguage.Syntax use
     Arms, BinaryOp, Body, Function, Operand, Rvalue, Statement, Ty, align_of, arm, assign, binary,
-    block, bulk, call, constant, copy, eq, intrinsic, loop, lt, map_pages, mul, ne, operand,
-    otherwise, remap_pages, saturating, size_of, skip, switch, u64, unmap_pages, with_storage, ◌⨾◌
+    block, bulk, call, constant, copy, eq, indirect, intrinsic, loop, lt, map_pages, mul, ne,
+    operand, otherwise, remap_pages, saturating, size_of, skip, switch, u64, unmap_pages,
+    with_storage, ◌⨾◌
 from RattleLanguage.Types use
     Declarations, as_const, compare_concrete, compare_numbers, lookup as term_at, scalar
 from RattleLanguage.Value use Callee, is_signed
@@ -138,6 +139,7 @@ mod _ (ctx : Context) (f : Function) where
   abbrev mutual
     visit : Known → Body → Work → Option Work
     visit _ skip w = some w
+    visit k (call _ (indirect _) _ ⨾ rest) w = visit k rest w
     visit k (call _ target _ ⨾ rest) w = do
       c ← read_callee ctx (λ _. none) target
       visit k rest (add w (guest c))

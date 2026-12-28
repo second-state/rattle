@@ -1,0 +1,91 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Intern exactly the signatures in the type section. The encoder and
+-- the instruction interpreter share this numbering, including gaps.
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleLanguage.Options use bind, only_if, ◌>>=◌
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleWasm.Module use
+    Bytes, Function, Image, LocalType, Signature, defined_full, i32_local, i64_local, leb,
+    linked_host, local_byte, pointers, signature
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌≡◌
+
+abbrev same_types : List LocalType → List LocalType → Bool
+same_types [] [] = true
+same_types (a ∷ more) (b ∷ rest) = eqb (local_byte a) (local_byte b) && same_types more rest
+same_types _ _ = false
+
+abbrev same : Signature → Signature → Bool
+same (a, x) (b, y) = same_types a b && same_types x y
+
+abbrev intern : Signature → List Signature → ℕ × List Signature
+intern key [] = (0, [ key ])
+intern key (sig ∷ rest) =
+    let next = intern key rest in cond (same key sig) (0, sig ∷ rest) (suc next.0, sig ∷ next.1)
+
+abbrev prior : Function → List Signature
+prior (defined_full extra _ _ _ _) = extra
+prior _ = []
+
+abbrev declarations : Image → List Signature → Option (List Signature × Bytes)
+declarations [] types = some (types, [])
+declarations (f ∷ rest) types = do
+  sig ← signature f
+  let entry = intern sig (types ++ prior f)
+  tail ← declarations rest entry.1
+  some (tail.0, leb 4 128 entry.0 ++ tail.1)
+
+abbrev pub types : Image → Option (List Signature × Bytes)
+types (linked_host _ ∷ body) = declarations body [ ([], [ i32_local ]), ([ i32_local ], []) ]
+types _ = none
+
+-- Only table zero exists. Its first slot is null. Resolve the requested
+-- type by index but check the actual function signature structurally.
+abbrev pub element : Image → ℕ → Option ℕ
+element _ zero = none
+element image (suc slot) = get_elem? (pointers image) slot
+
+abbrev pub requested : Image → ℕ → Option Signature
+requested image ty = bind (types image) λ table. get_elem? table.0 ty
+
+abbrev pub actual : Image → ℕ → Option Signature
+actual image i = bind (get_elem? image i) signature
+
+abbrev matches : Option Signature → Option Signature → Bool
+matches (some want) (some found) = same want found
+matches _ _ = false
+
+abbrev pub indirect : Image → (ty slot : ℕ) → Option ℕ
+indirect image ty slot =
+    bind (element image slot) λ i. only_if (matches (requested image ty) (actual image i)) i
+
+equal_types : (xs ys : List LocalType) → same_types xs ys ≡ true → xs ≡ ys
+equal_types [] [] _ = refl
+equal_types (i32_local ∷ xs) (i32_local ∷ ys) ok =
+    ap (λ rest. i32_local ∷ rest) (equal_types xs ys ok)
+equal_types (i64_local ∷ xs) (i64_local ∷ ys) ok =
+    ap (λ rest. i64_local ∷ rest) (equal_types xs ys ok)
+equal_types _ _ bad = absurd (false≢true bad)
+
+signature_match : (want found : Option Signature)
+    → matches want found ≡ true
+    → (sig : Signature) × (want ≡ some sig) × (found ≡ some sig)
+signature_match (some (p, r)) (some (q, s)) ok =
+    ((p, r), refl, rw (equal_types p q (grind_qf only ok), equal_types r s (grind_qf only ok)) refl)
+signature_match _ _ bad = absurd (false≢true bad)
+
+pub selected : (image : Image) (ty slot i : ℕ)
+    → indirect image ty slot ≡ some i
+    → (element image slot ≡ some i)
+      × ((sig : Signature) × (requested image ty ≡ some sig) × (actual image i ≡ some sig))
+selected image ty slot i found =
+    let (j, here, ok) =
+      bind_found (element image slot)
+        (λ k. only_if (matches (requested image ty) (actual image k)) k) found in
+    let proof = only_if_found (matches (requested image ty) (actual image j)) j ok in
+    rw⁻¹ proof.1 (here, signature_match (requested image ty) (actual image j) proof.0)

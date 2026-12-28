@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0
+
+fn empty() {}
+fn other(n: u8) -> u8 { n }
+
+fn apply(f: fn(), _other: fn(u8) -> u8) {
+    f()
+}
+
+fn main() -> u8 {
+    apply(empty, other);
+    42
+}

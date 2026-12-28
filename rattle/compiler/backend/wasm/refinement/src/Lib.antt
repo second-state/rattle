@@ -14,6 +14,7 @@ pub mod Statics
 pub mod LinearMemory
 pub mod PointerOffset
 pub mod Word
+pub mod Link
 pub mod Machine
 pub mod Scalar
 pub mod Product

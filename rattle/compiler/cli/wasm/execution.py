@@ -56,6 +56,8 @@ def instruction(line):
         return SIMPLE[op]
     if op == "br_table" and args and all(x.isdecimal() for x in args):
         return f"br_table {reference.literal([int(x) for x in args[:-1]])} {int(args[-1])}"
+    if op == "call_indirect" and len(args) == 2 and args[0] == "(type" and args[1].isdecimal():
+        return f"call_indirect {int(args[1])}"
     if op in INDEXED and len(args) == 1 and args[0].isdecimal():
         return f"{INDEXED[op]} {int(args[0])}"
     if op in ("i32.const", "i64.const") and len(args) == 1:
@@ -97,9 +99,13 @@ def disassemble(module):
     names = subprocess.check_output(["wasm-objdump", "-x", "-j", "Function", module], text=True)
     labels = ["proc_exit", *re.findall(r"func\[\d+\] .*?<(.+)>", names)]
     symbols = ", ".join(reference.literal(label.encode()) for label in labels)
-    functions = ["exit_host"]
+    # Propose the immutable table for execution. File.projected checks
+    # every slot against MIR and re-encodes the complete element section.
+    elements = re.findall(r"^  \(elem \(;0;\) \(i32.const 1\) func((?: \d+)+)\)\)?$", wat, re.MULTILINE)
+    refs = [int(x) for x in elements[0].split()] if elements else []
+    functions = [f"linked_host {reference.literal(refs)}" if refs else "exit_host"]
     # Host intrinsics can intern a type without adding a function to the
-    # module. Preserve gaps in the sequence of first uses. File.declarations
+    # module. Preserve gaps in the sequence of first uses. Link.types
     # still reconstructs every function's type number from its signature.
     types = {int(i): f"({local_types(args.split())}, {local_types(results.split())})"
              for i, args, results in re.findall(
@@ -221,7 +227,8 @@ from RattleWasm.Machine use State, elapsed, run, same_end, within
 from RattleWasm.Module use
     align16, load128_with, store128_with,
     Bytes, Image, add, add64, align1, align2, align4, align8, and32, and64, block, br, br_if, br_table,
-    call, clz32, clz64, const, const64, ctz32, ctz64, defined, defined_full, defined_typed, discard,
+    call, call_indirect, linked_host, clz32, clz64, const, const64, ctz32, ctz64,
+    defined, defined_full, defined_typed, discard,
     div_u, div_u64, end_block, eq, eq64, eqz, eqz64, exit_host, extend_i32_u, ge_u, ge_u64, global_get,
     global_set, gt_u, gt_u64, i32_local, i64_local, if_then, le_u, le_u64, load16_with, load32_with,
     load64_16, load64_32, load64_8, load64_with, load8, local_get, local_set, local_tee, loop, lt_u,
@@ -937,6 +944,7 @@ sample = (Reference.verify (Reference.diverges certificate),
 
 
 REPLAY_MODULES = SIMULATION | reference.REFERENCE | {
+    "RattleWasm.Link", "RattleWasm.Product",
     "RattleWasm.Packed", "RattleWasm.Command", "RattleWasm.File", "RattleWasm.Entry", "RattleWasm.Status",
     "RattleWasm.Fragment", "RattleWasm.Preview", "RattleWasm.Snapshot", "RattleWasm.Compute",
     "RattleWasm.Incremental", "RattleWasm.Dirty", "RattleWasm.Delta",

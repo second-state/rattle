@@ -127,7 +127,7 @@ def main():
                                       "RattleWasm.Cycle", "RattleWasm.Observation", "RattleWasm.Refusal",
                                       "RattleWasm.Timeline", "RattleWasm.ReplayRange", "RattleWasm.Protected",
                                       "RattleWasm.Dirty", "RattleWasm.Delta", "RattleWasm.Incremental",
-                                      "RattleWasm.PageBudget", "RattleWasm.Product"}
+                                      "RattleWasm.PageBudget", "RattleWasm.Product", "RattleWasm.Link"}
     report = check(THEORY / "src", required, ROOT / "build/wasm/proofs/refinement.json")
     print(f"AnTT accepted {report['sums']['admitted']} declarations without holes or axioms.")
     check_reference()
@@ -172,6 +172,10 @@ def main():
                   "classify memory_grow = silent", "growth_barrier")
     reject_change("machine", "ReplayEvent", "classify memory_copy = barrier",
                   "classify memory_copy = silent", "copy_barrier")
+    reject_change("machine", "ReplayEvent", "classify (call_indirect _) = barrier",
+                  "classify (call_indirect _) = silent", "indirect_barrier")
+    reject_change("machine", "Machine", "invoke store (record f { stack = xs }) callers",
+                  "invoke store f callers", "via_table")
     reject_change("machine", "ReplayEvent", "store64_with _ n) = writing 8",
                   "store64_with _ n) = writing 4", "array_replay", diagnostic="NoProofFound")
     reject_change("machine", "ReplayEvent", "load8 n) = reading 1 n",

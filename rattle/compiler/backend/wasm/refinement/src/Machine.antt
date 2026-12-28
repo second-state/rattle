@@ -4,19 +4,20 @@
 -- order in locals. Operand and control stacks have the top at the head.
 from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌≤◌
 from RattleLanguage.Bits use bit_at, count_places, rotated_right
+from RattleWasm.Link use indirect
 from RattleWasm.Memory use
     Memory, byte, copy, extend, fill, fits, half, put, put_half, put_word, put_word128, put_word64,
     word, word128, word64
 from RattleWasm.Module use
-    Instruction, WordAlignment, add, add64, and32, and64, block, br, br_if, br_table, call, clz32,
-    clz64, const, const64, ctz32, ctz64, defined_full, discard, div_u, div_u64, end_block, eq, eq64,
-    eqz, eqz64, extend_i32_u, ge_u, ge_u64, global_get, global_set, gt_u, gt_u64, if_then, le_u,
-    le_u64, load128_with, load16_with, load32_with, load64_with, load8, local_count, local_get,
-    local_set, local_tee, loop, lt_u, lt_u64, memory_copy, memory_fill, memory_grow, memory_op,
-    memory_size, mul, mul64, ne, ne64, nop, or32, or64, otherwise, popcnt32, popcnt64, rem_u,
-    rem_u64, return, rotl32, rotl64, rotr32, rotr64, select, shl32, shl64, shr_u32, shr_u64,
-    store128_with, store16_with, store32_with, store64_with, store8, sub, sub64, unreachable,
-    wrap_i64, xor32, xor64
+    Instruction, WordAlignment, add, add64, and32, and64, block, br, br_if, br_table, call,
+    call_indirect, clz32, clz64, const, const64, ctz32, ctz64, defined_full, discard, div_u,
+    div_u64, end_block, eq, eq64, eqz, eqz64, extend_i32_u, ge_u, ge_u64, global_get, global_set,
+    gt_u, gt_u64, if_then, le_u, le_u64, linked_host, load128_with, load16_with, load32_with,
+    load64_with, load8, local_count, local_get, local_set, local_tee, loop, lt_u, lt_u64,
+    memory_copy, memory_fill, memory_grow, memory_op, memory_size, mul, mul64, ne, ne64, nop, or32,
+    or64, otherwise, popcnt32, popcnt64, rem_u, rem_u64, return, rotl32, rotl64, rotr32, rotr64,
+    select, shl32, shl64, shr_u32, shr_u64, store128_with, store16_with, store32_with, store64_with,
+    store8, sub, sub64, unreachable, wrap_i64, xor32, xor64
 pub from RattleWasm.Module use Code, Function, Image, defined, exit_host
 from native.Bool use eqb, leb, ltb
 from native.List use drop, get_elem?, length, set, take
@@ -165,7 +166,10 @@ invoke store f callers (some (defined_full _ types groups results code)) =
       (active store (record (frame code locals false) { results = length results })
         (outer ∷ callers))
       invalid
-invoke store f _ (some exit_host) = elim f.stack [ [] ↦ invalid | x ∷ _ ↦ stopped store (exited x) ]
+invoke store f _ (some (linked_host _)) = elim f.stack [
+  | [] ↦ invalid
+  | x ∷ _ ↦ stopped store (exited x)
+]
 invoke _ _ _ none = invalid
 
 -- A leading (trailing) zero is a position whose entire prefix
@@ -303,6 +307,10 @@ mod _ (image : Image) (store : Store) (f : Frame) (callers : List Frame) where
   dispatch (br depth) _ = jump store f callers depth
   dispatch (br_if depth) (x ∷ xs) =
       cond (eqb x 0) (push xs) (jump store (record f { stack = xs }) callers depth)
+  dispatch (call_indirect ty) (slot ∷ xs) = elim (indirect image ty slot) [
+    | some id ↦ invoke store (record f { stack = xs }) callers (get_elem? image id)
+    | none ↦ stopped store trapped
+  ]
   dispatch (call id) _ = invoke store f callers (get_elem? image id)
   dispatch return xs = leave store callers f.results xs
   dispatch _ _ = invalid
@@ -404,3 +412,17 @@ same_end _ zero _ = refl
 same_end code (suc n) (active st f back) = same_end code n (step code (active st f back))
 same_end code (suc n) (stopped st how) = sym (steady code n (stopped st how) refl)
 same_end code (suc n) invalid = sym (steady code n invalid refl)
+
+-- An indirect call consumes exactly the selector before using the same
+-- argument transfer and continuation as a direct call to that function.
+mod _ (image : Image) (st : Store) (f : Frame) (back : List Frame) (ty slot : ℕ) where
+  abbrev pub at_table : State
+  at_table = active st (record f { code = call_indirect ty ∷ f.code; stack = slot ∷ f.stack }) back
+
+  pub via_table : (i : ℕ)
+      → indirect image ty slot ≡ some i
+      → step image at_table ≡ step image (active st (record f { code = call i ∷ f.code }) back)
+  via_table i found = rw found refl
+
+  pub bad_target : indirect image ty slot ≡ none → step image at_table ≡ stopped st trapped
+  bad_target failed = rw failed refl

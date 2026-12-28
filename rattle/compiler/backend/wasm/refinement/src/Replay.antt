@@ -20,9 +20,10 @@ use RattleWasm.Entry
 from RattleWasm.Execution use Gives, exit_of, outcome
 from RattleWasm.Invariant use MemoryRelation, Relation
 from RattleWasm.LinearMemory use BlockImage, matches, released, represents
+from RattleWasm.Link use indirect
 from RattleWasm.Machine use Frame, Image, State as Wasm, Store, active, refusing, run, step
 from RattleWasm.Memory use Memory, fits
-from RattleWasm.Module use call, defined, defined_full, memory_copy, return
+from RattleWasm.Module use call, call_indirect, defined, defined_full, memory_copy, return
 from RattleWasm.Packed use Table
 from RattleWasm.Placement use Bases, infer, propose, supplied
 from RattleWasm.ReplayEvent use
@@ -107,13 +108,20 @@ copying _ _ _ = none
 
 -- A callee with no prologue needs the frame reservation at the call.
 -- Guarded functions keep a separate turn, including overflow prefixes.
+abbrev reservation : Image → ℕ → Extra
+reservation image i = elim (get_elem? image i) [
+  | some (defined _ _ false (return ∷ _)) ↦ some frame
+  | some (defined_full _ _ _ [] (return ∷ _)) ↦ some frame
+  | _ ↦ none
+]
+
 abbrev pub extra : Image → Wasm → State → Extra
 extra image (active _ f _) m = elim f.code [
   | memory_copy ∷ _ ↦ elim f.stack [ n ∷ _ ∷ dst ∷ _ ↦ copying dst n m | _ ↦ none ]
-  | call i ∷ _ ↦ elim (get_elem? image i) [
-    | some (defined _ _ false (return ∷ _)) ↦ some frame
-    | some (defined_full _ _ _ [] (return ∷ _)) ↦ some frame
-    | _ ↦ none
+  | call i ∷ _ ↦ reservation image i
+  | call_indirect ty ∷ _ ↦ elim f.stack [
+    | slot ∷ _ ↦ bind (indirect image ty slot) (reservation image)
+    | [] ↦ none
   ]
   | _ ↦ none
 ]

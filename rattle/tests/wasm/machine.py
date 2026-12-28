@@ -14,7 +14,7 @@ from finish import mode_commands, run_modes
 
 sys.path.insert(0, str(ROOT / "compiler/cli/wasm"))
 from checker import SCALAR, check
-from execution import (STATIC_CHECKS, STATIC_MODULES, SUMMARY_MODULES, cycle_claim, disassemble,
+from execution import (STATIC_CHECKS, STATIC_MODULES, SUMMARY_MODULES, command_input, cycle_claim, disassemble,
                        overflow_claim, projected_tables, projection, refusal_claim, replay_claim, static_claim,
                        summary_claim, validate_claim)
 import reference
@@ -1659,7 +1659,51 @@ def check_methods(theory):
             reject_replay(theory, static_claim(module, table, rows, 512, 42), change)
 
 
+def check_indirect(theory):
+    with tempfile.TemporaryDirectory() as work:
+        module = Path(work) / "indirect.wasm"
+        for name, steps in [("indirect_mem", 123), ("indirect", 107), ("indirect_empty", 61)]:
+            source = ROOT / f"tests/wasm/replay_{name}.rt"
+            table = compile_projected(source, module, 512)
+            verify_replay(theory, module, table, 512, 42, budget=steps, exact=steps, source=source)
+            if name == "indirect_mem":
+                continue
+            # Change only the selector in the callee, after the argument
+            # check. Keep the table, type index and passed pointer intact.
+            original = module.read_bytes()
+            before = bytes.fromhex("20 00 a7 11 02 00")
+            if original.count(before) != 1:
+                raise SystemExit("missing call_indirect selector")
+            if name == "indirect":
+                module.write_bytes(original.replace(before, bytes.fromhex("42 01") + before[2:]))
+                check_modes(module, 42, trap=False)
+                reject_replay(theory, replay_claim(module, table, 512, 42, budget=steps),
+                              "calling the first function twice with identical results")
+                continue
+            for slot, reason in [(0, b"uninitialized element"), (2, b"indirect call type mismatch"),
+                                 (3, b"undefined element")]:
+                module.write_bytes(original.replace(before, bytes([0x42, slot]) + before[2:]))
+                for mode, result in run_modes(module):
+                    if result.returncode != 134 or b"execution failed: " + reason not in result.stdout + result.stderr:
+                        raise SystemExit(f"unexpected {mode} outcome for table slot {slot}: {result}")
+                # This is a machine trap, not evidence for a MIR stack refusal.
+                _, _, _, header = command_input(module, table, 512)
+                claim = "from RattleWasm.Execution use trap\n" + header + """
+before : outcome (run program 28 launch) ≡ none
+before = refl
+
+failed : outcome (run program 29 launch) ≡ some trap
+failed = refl
+"""
+                (theory / "Lib.antt").write_text(claim)
+                report = check(theory, reference.REFERENCE | {"WasmCertificate", "RattleWasm.Link"}, declared=True)
+                if not {"aligned", "encoded", "before", "failed"} <= set(report["declared"]["WasmCertificate"]):
+                    raise SystemExit("missing indirect trap checks")
+                print(f"AnTT and WasmEdge trap at the indirect call for slot {slot}.")
+
+
 def check_function_pointers(theory):
+    check_indirect(theory)
     with tempfile.TemporaryDirectory() as work:
         module = Path(work) / "address.wasm"
         source = ROOT / "tests/wasm/replay_function.rt"

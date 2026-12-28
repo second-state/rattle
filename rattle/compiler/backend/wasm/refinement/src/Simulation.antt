@@ -13,12 +13,15 @@ from RattleMachine.Machine use
 from RattleMachine.Thread use Thread
 from RattleMachine.World use World
 from RattleWasm.Invariant use MemoryRelation, MemoryStateInvariant, Relation
+from RattleWasm.Link use indirect
 from RattleWasm.Machine use
-    Frame, Image, Outcome, State as Wasm, Store, active, exited, invalid, returned as normal, run,
-    steady, step, stopped
+    Frame, Image, Outcome, State as Wasm, Store, active, at_table, exited, invalid,
+    returned as normal, run, steady, step, stopped, via_table
+from RattleWasm.Module use call
 from RattleWasm.Termination use finished, terminal
 from std.Bool use false
 from std.List use List, [], ◌∷◌
+from std.Option use some
 from std.Path use refl, subst, ◌≡◌
 
 -- A synchronization point must spend a real MIR scheduling step.
@@ -178,3 +181,23 @@ mod _ {source : Source} {image : Image} {entry : Wasm} (sim : Simulation source 
   allowed fuel code end =
       finished source sim.states.invariant.initial sim.states.invariant.starts code [] (λ _ _. refl)
         (ended end (explains sim fuel))
+
+-- Reuse an entire direct-call simulation path once the table lookup has
+-- selected its function. The MIR move, memory and delay are unchanged.
+pub indirect_path :
+    {p : Program} {image : Image} {m : State} (st : Store) (f : Frame) (back : List Frame)
+    (ty slot i : ℕ)
+    → indirect image ty slot ≡ some i
+    → Path p image m (active st (record f { code = call i ∷ f.code }) back)
+    → Path p image m (at_table image st f back ty slot)
+indirect_path {p} {image} {m} st f back ty slot i found path =
+    let direct = active st (record f { code = call i ∷ f.code }) back in
+    let next = from_path m direct path in
+    segment (memory m (path_memory m direct path)) next.1 next.2
+      (rw (via_table image st f back ty slot i found) next.3)
+  where
+    memory : (state : State)
+        → MemoryRelation state (active st (record f { code = call i ∷ f.code }) back)
+        → MemoryRelation state (at_table image st f back ty slot)
+    memory (running _ _) ok = ok
+    memory (halted _ _) _ = tt

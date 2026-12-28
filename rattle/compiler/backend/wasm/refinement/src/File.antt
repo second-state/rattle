@@ -2,21 +2,22 @@
 
 -- Rebuild the whole proc_exit command. The backend interns signatures in
 -- discovery order, starting with main and finish. The host uses type 1.
-from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌/◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌/◌
 from RattleLanguage.Options use only_if, ◌>>=◌
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
 from RattleLanguage.Types use Declarations
 from RattleWasm.Command use Refines, source
 from RattleWasm.Instances use elements
+from RattleWasm.Link use types
 from RattleWasm.Module use
-    Bytes, Function, Image, LocalType, Segments, Signature, defined_full, exit_host, i32_local, leb,
-    linked, local_byte, names, signature
+    Bytes, Image, Segments, Signature, leb, linked, linked_host, local_byte, names, pointers
 from RattleWasm.Packed use Table
 from native.Bool use eqb, ltb
 from native.List use length
-from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
-from std.Path use ◌≡◌
+from std.Path use refl, ◌≡◌
 
 abbrev signatures : List Signature → Bytes
 signatures [] = []
@@ -28,45 +29,30 @@ signatures ((params, result) ∷ rest) =
     ++ map local_byte result
     ++ signatures rest
 
-abbrev same_types : List LocalType → List LocalType → Bool
-same_types [] [] = true
-same_types (a ∷ more) (b ∷ rest) = eqb (local_byte a) (local_byte b) && same_types more rest
-same_types _ _ = false
+abbrev same_entries : List ℕ → List ℕ → Bool
+same_entries [] [] = true
+same_entries (i ∷ rest) (j ∷ more) = eqb i j && same_entries rest more
+same_entries _ _ = false
 
-abbrev same : Signature → Signature → Bool
-same (a, x) (b, y) = same_types a b && same_types x y
-
-abbrev intern : Signature → List Signature → ℕ × List Signature
-intern key [] = (0, [ key ])
-intern key (sig ∷ rest) =
-    let next = intern key rest in cond (same key sig) (0, sig ∷ rest) (suc next.0, sig ∷ next.1)
-
-abbrev prior : Function → List Signature
-prior (defined_full extra _ _ _ _) = extra
-prior _ = []
-
-abbrev declarations : Image → List Signature → Option (List Signature × Bytes)
-declarations [] types = some (types, [])
-declarations (f ∷ rest) types = do
-  sig ← signature f
-  let entry = intern sig (types ++ prior f)
-  tail ← declarations rest entry.1
-  some (tail.0, leb 4 128 entry.0 ++ tail.1)
-
-abbrev with_table : List ℕ → Image → (root stack pages : ℕ) → Segments → List Bytes → Option Bytes
-with_table pointers (exit_host ∷ body) root stack pages contents labels = do
-  let image = exit_host ∷ body
+abbrev emit : Image → (root stack pages : ℕ) → Segments → List Bytes → Option Bytes
+emit (linked_host refs ∷ body) root stack pages contents labels = do
+  let image = linked_host refs ∷ body
   _ ←
       only_if
         (ltb (1024 + stack) 4294967296
           && ltb root (length image)
           && eqb (length labels) (length image))
         tt
-  table ← declarations body [ ([], [ i32_local ]), ([ i32_local ], []) ]
+  table ← types image
   let types = leb 4 128 (length table.0) ++ signatures table.0
   let ids = leb 4 128 (length body) ++ table.1
-  some (linked types ids (names labels) (1024 + stack) root pages contents pointers image)
-with_table _ _ _ _ _ _ _ = none
+  some (linked types ids (names labels) (1024 + stack) root pages contents image)
+emit _ _ _ _ _ _ = none
+
+abbrev with_table : List ℕ → Image → (root stack pages : ℕ) → Segments → List Bytes → Option Bytes
+with_table refs image root stack pages segments labels = do
+  _ ← only_if (same_entries refs (pointers image)) tt
+  emit image root stack pages segments labels
 
 abbrev pub with_data : Image → (root stack pages : ℕ) → Segments → List Bytes → Option Bytes
 with_data = with_table []
@@ -75,13 +61,33 @@ abbrev pub binary : Image → (root stack : ℕ) → List Bytes → Option Bytes
 binary image root stack labels =
     with_data image root stack ((1024 + stack + 65535) / 65536) [] labels
 
--- Table size and the active segment are determined by the MIR. The
--- disassembler supplies neither the entries nor their order.
+-- The disassembler proposes a linked image. Require exactly the entries
+-- and order derived from the MIR, even for slots never read at runtime.
 abbrev pub projected :
     Declarations → Table → Image → (root stack pages : ℕ) → Segments → List Bytes → Option Bytes
 projected decls entries image root stack pages segments labels = do
-  pointers ← elements decls entries image
-  with_table pointers image root stack pages segments labels
+  refs ← elements decls entries image
+  with_table refs image root stack pages segments labels
+
+entries_equal : (xs ys : List ℕ) → same_entries xs ys ≡ true → xs ≡ ys
+entries_equal [] [] _ = refl
+entries_equal (x ∷ xs) (y ∷ ys) ok =
+    let first : x ≡ y = grind_qf only ok in rw (first, entries_equal xs ys (grind_qf only ok)) refl
+entries_equal _ _ bad = absurd (false≢true bad)
+
+pub table_agrees :
+    (decls : Declarations) (entries : Table) (image : Image) (root stack pages : ℕ)
+    (segments : Segments) (labels : List Bytes) (bytes : Bytes)
+    → projected decls entries image root stack pages segments labels ≡ some bytes
+    → elements decls entries image ≡ some (pointers image)
+table_agrees decls entries image root stack pages segments labels bytes ok =
+    let (refs, found, result) =
+      bind_found (elements decls entries image)
+        (λ xs. with_table xs image root stack pages segments labels) ok in
+    let matches = same_entries refs (pointers image) in
+    let proof =
+      bind_found (only_if matches tt) (λ _. emit image root stack pages segments labels) result in
+    rw⁻¹ (entries_equal refs (pointers image) (only_if_found matches tt proof.1).0) found
 
 abbrev pub compiled : Table → ℕ → Image → (root stack : ℕ) → List Bytes → Option Bytes
 compiled entries main image root stack labels =

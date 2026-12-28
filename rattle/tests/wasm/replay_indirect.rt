@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+
+fn first(n: u8) -> u8 { n + 1 }
+fn second(n: u8) -> u8 { n + 1 }
+
+fn apply(f: fn(u8) -> u8, n: u8) -> u8 {
+    f(n)
+}
+
+fn main() -> u8 {
+    apply(first, 19) + apply(second, 21)
+}

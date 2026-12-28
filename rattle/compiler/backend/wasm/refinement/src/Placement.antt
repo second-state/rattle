@@ -10,7 +10,7 @@ from RattleMachine.Thread use Thread, at_node
 from RattleMemory.Memory use Block
 from RattleTrees.Node use op
 from RattleWasm.Machine use Image, State as Wasm, active, step
-from RattleWasm.Module use call, global_set, return
+from RattleWasm.Module use call, call_indirect, global_set, return
 from native.Bool use eqb, leb, ltb
 from native.List use length
 from std.Bool use cond, ◌&&◌
@@ -23,6 +23,7 @@ abbrev floor : Image → ℕ → Wasm → ℕ → ℕ
 floor _ zero _ top = top
 floor code (suc n) (active st f back) top = elim f.code [
   | call _ ∷ _ ↦ top
+  | call_indirect _ ∷ _ ↦ top
   | return ∷ _ ↦ top
   | [] ↦ top
   | global_set zero ∷ _ ↦ elim f.stack [ base ∷ _ ↦ cond (leb base top) base top | [] ↦ top ]
