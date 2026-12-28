@@ -1,0 +1,98 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Pure MIR routes do not depend on the loader's initial memory. Replay
+-- them from a verified loader input to inherit its particular contract.
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from RattleBehavior.Behavior use Behavior
+from RattleDenotation.Operations use Invocation
+from RattleDenotation.Platform use SystemCall
+from RattleDenotation.Program use Program, enter
+from RattleGuarantees.Crates use CrateCode, link
+from RattleGuarantees.Guarantee use Claim, IsCorrect, MayEndAs, main_call, usual_assumptions
+from RattleGuarantees.Verified use IsVerified, Loader, StartsWith, loaded
+from RattleIntegers.Integer use pos
+from RattleLanguage.Syntax use u8
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use Value, int
+from RattleMachine.Machine use
+    State, Steps, faulted, first_step, halted, halts, moves, no_steps, returned, running, schedules,
+    start
+from RattleMachine.Statics use initial_memory
+from RattleMachine.Thread use Thread, calls, chooses, reserves, returns
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use Result, done, impossible, undefined
+from RattleWasm.Contract use Every
+from RattleWasm.Entry use world
+from RattleWasm.Mir use declarations
+from RattleWasm.Pure use Returns, Route, again, ask, enter_call, finish, give, linked, only, promise
+from std.Bool use false≢true
+from std.HLevel use ⊥_prop
+from std.List use List, [], ◌∷◌
+from std.Logic use ∥∥₁_elim, ∥∥₁_map, ∥∥₁_prop
+from std.Option use Option, none-ne-some, some, some-injective
+from std.Path use refl, subst, ◌≡◌
+
+mod _ (p q : Program) (same : (fn : Invocation) → enter p fn ≡ enter q fn) (mem : Memory)
+    (v : Value) where
+  abbrev live : Thread → State
+  live t = running [ t ] (record world { memory = mem })
+
+  march : {t : Thread} → Route p v t → Steps q (live t) (halted (returned v) [])
+  march (enter_call {fn} more) =
+      first_step (schedules _ _ 0 _ refl refl (moves (calls _ _ _))) (rw⁻¹ (same fn) (march more))
+  march (ask more) = first_step (schedules _ _ 0 _ refl refl (moves (reserves _ _ _))) (march more)
+  march (give more) = first_step (schedules _ _ 0 _ refl refl (moves (returns _ _ _))) (march more)
+  march (again more) =
+      first_step (schedules _ _ 0 _ refl refl (moves (chooses _ _ _ only))) (march more)
+  march finish = first_step (schedules _ _ 0 _ refl refl (halts _ _ refl)) (no_steps _)
+
+mod _ {κ μ} (p q : Program) (main n : ℕ) (route : Returns p main n)
+    (same : (fn : Invocation) → enter p fn ≡ enter q fn) (claim : Claim {κ, μ})
+    (proof : IsCorrect q main claim) where
+  ran : Steps q proof.starts.0 (halted (returned (int u8 (pos n))) [])
+  ran = finish_at (initial_memory q proof.starts.1.0) proof.starts.1.1
+    where
+      finish_at : (initial : Result Memory)
+          → start (main_call main) initial ≡ some proof.starts.0
+          → Steps q proof.starts.0 (halted (returned (int u8 (pos n))) [])
+      finish_at impossible bad = absurd (none-ne-some _ bad)
+      finish_at undefined ok =
+          let eq : halted faulted [] ≡ proof.starts.0 = some-injective _ _ ok in
+          absurd (
+            ∥∥₁_elim (proof.ends_well faulted [] (_, proof.starts.1, rw eq (no_steps _))) ⊥_prop
+              λ bad. bad.lower)
+      finish_at (done mem) ok = rw⁻¹ (some-injective _ _ ok) (march p q same mem _ route)
+
+  post : MayEndAs claim (returned (int u8 (pos n))) [] → claim.ensures n []
+  post (i, _, equal, holds) =
+      let eq : i ≡ n = grind_qf only equal in subst (λ j. claim.ensures j []) eq holds
+
+  transfer : (whole : Behavior) → Every (promise n) whole → Every claim whole
+  transfer whole promise_kept body view =
+      let known = promise_kept body view in
+      let always : ∥ claim.always [] ∥₁ = proof.always [] (_, _, proof.starts.1, ran, refl) in
+      let ensures : ∥ claim.ensures n [] ∥₁ =
+        ∥∥₁_map (proof.ends_well _ [] (_, proof.starts.1, ran)) post in
+      record {
+        safe = known.safe;
+        always = λ i. ∥∥₁_elim (known.always i) ∥∥₁_prop λ empty. rw empty always;
+        ensures = λ i status exits.
+            ∥∥₁_elim (known.ensures i status exits) ∥∥₁_prop λ ok. rw (ok.0, ok.1) ensures;
+        panic = λ i bad. absurd (∥∥₁_elim (known.panic i bad) ⊥_prop false≢true);
+        total = λ _ _. known.total usual_assumptions refl;
+      }
+
+mod _ (crates : List CrateCode) (main n : ℕ) (whole : Behavior)
+    (route : Returns (linked crates) main n) (kept : Every (promise n) whole) where
+  pub inherits {κ μ} :
+      {Input : Type 0} (loader : Loader Input) (table : String → Option SystemCall)
+      (claim : Input → Claim {κ, μ})
+      → IsVerified x86_64 declarations.limits table loader crates main claim
+      → (input : Input)
+      → StartsWith loader (link x86_64 declarations.limits table crates) main input
+      → Every (claim input) whole
+  inherits loader table claim checked input starts =
+      transfer (linked crates)
+        (loaded loader (link x86_64 declarations.limits table crates) main input) main n route
+        (λ _. refl) (claim input) (checked.correct.given input starts) whole kept

@@ -286,6 +286,8 @@ Exact and whole-page budgets have identical statuses and call traces. Map refusa
 
 `Contract.verified` takes the native [`IsVerified`](../../../../logic/guarantees/src/Verified.antt) theorem for crates linked with a bare loader. The projected declarations use the native linker's `any_trait_id`. Applying this to a particular source build still requires matching its definitions, declarations, ordered statics and entry. The CLI does not consume an arbitrary source verdict and keeps `source_contracts_checked` false.
 
+The native Linux loader adds argument and environment statics and installs a syscall table. For a pure route, [PureLoader.antt](src/PureLoader.antt) constructs a successful MIR run from the verified input's initial state. Each call uses the same function definition. The route makes no memory or host requests, so it works for any initial memory. The native verdict on this run supplies the input's invariant and postcondition. The Wasm proof supplies safety, progress, absence of panic and agreement on the returned byte and empty trace.
+
 ### Proving a total contract for linked MIR
 
 ```sh
@@ -300,6 +302,8 @@ This option includes `--link-units`. [Native.antt](reference/src/Native.antt) pr
 [PureRun.antt](src/PureRun.antt) computes a route through calls, frame and table reservations, loop iterations and returns. Each step uses the actual denotation and caller continuation. A loop step has one legal choice. The evaluator rejects unresolved choices, memory and host requests, suspended subtrees and exhausted fuel. `--fuel` bounds this search separately from the Wasm replay.
 
 [Pure.antt](src/Pure.antt) checks every possible MIR scheduling step against the remaining route. A pause preserves the rank, each scheduled step decreases it and a refused reservation ends the run. Fairness rules out endless pauses. This gives native `IsVerified` under the bare loader. `kept` transfers that proof to every allowed sampling of the checked module.
+
+The certificate also includes `linux_inherits` and sets `conditional_linux_contract_transfer_checked`. Given a Linux `IsVerified` verdict for these crates and this entry, and `StartsWith` for a particular input, the theorem transfers that input's claim to every sampling of the same Wasm execution.
 
 The totality proof currently requires a program with no statics. The report sets `application_contract_checked` and records `total_return`. This contract is independently derived from MIR. `source_contracts_checked` stays false.
 
@@ -1023,6 +1027,7 @@ All checks assume a single thread with no foreign code or input. Replay supports
 - [x] [Check the application unit](#checking-the-application-unit) and transfer replay to its complete function table with projected imports.
 - [x] [Link local MIR units](#linking-local-mir-units) with their full declarations and native static order for every replay outcome.
 - [x] [Prove total contracts for pure linked MIR](#proving-a-total-contract-for-linked-mir), including calls between crates, finite loops and recursion.
+- [x] [Transfer input-specific Linux loader guarantees](#inheriting-a-verified-mir-contract) given a native verdict and a loadable input for a pure route.
 - [ ] **Link source contracts and whole-program proofs.** Match a specific verified source build to the entry projection, account for additional declarations and statics, and consume its native verdict.
 
 ## Trust boundary

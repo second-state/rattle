@@ -1852,7 +1852,7 @@ fn main() -> u8 {
         lines = [next(row for row in item["certificate"].splitlines() if row.startswith("dependencies = "))
                  for item in (report, json.loads(evidence.read_bytes()))]
         (theory / "Lib.antt").write_text(report["certificate"].replace(*lines))
-        reference.expect_failure(theory, "included", "native_inherits", "kept",
+        reference.expect_failure(theory, "included", "native_inherits", "kept", "linux_inherits",
                                  branches={"native_observation": "included"})
 
         # A guard refusal satisfies the resource part of the contract. The

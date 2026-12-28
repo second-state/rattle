@@ -89,6 +89,7 @@ pub mod Silence
 pub mod Contract
 pub mod Pure
 pub mod PureRun
+pub mod PureLoader
 pub mod Constant
 pub mod Refusal
 pub mod Timeline

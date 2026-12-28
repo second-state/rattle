@@ -3,7 +3,7 @@
 -- Close the projection against the compiler's own code_of for the
 -- application and its dependencies. No function from the projection fills a missing import.
 from Prim.Native.Nat use ℕ, ◌<◌
-from Rattle.codegen.specs.Program use code_of
+from Rattle.codegen.specs.Program use code_of, program_of
 from RattleBehavior.Behavior use Behavior, Source
 from RattleDenotation.Program use Program
 from RattleGuarantees.Crates use CrateCode, all_code
@@ -11,12 +11,13 @@ from RattleGuarantees.Guarantee use Claim
 from RattleGuarantees.Typed use
     AreTyped, CrateHeaders, CrateIsTyped, ItemHeader, ProgramIsTyped, has_distinct_ids, next_crate,
     no_crates, own_headers
-from RattleGuarantees.Verified use IsVerified
+from RattleGuarantees.Verified use IsVerified, StartsWith
 from RattleIntegers.Integer use pos
 from RattleLanguage.Options use repeat
 from RattleLanguage.Syntax use Function, u8
 from RattleLanguage.Target use x86_64
 from RattleLanguage.Value use int
+from RattleLinuxInputs.Inputs use Inputs, linux_loader
 from RattleTypeCheck.Headers use a_type
 use RattleWasm.Contract
 from RattleWasm.Extension use Contains, Covers, includes
@@ -24,6 +25,7 @@ from RattleWasm.Mir use declarations
 from RattleWasm.Module use Bytes
 from RattleWasm.Packed use Table
 use RattleWasm.Pure
+use RattleWasm.PureLoader
 use RattleWasm.PureRun
 from RattleWasmReference use reference
 from RattleWasmReference.Application use Checked, Read, decode
@@ -83,10 +85,13 @@ mod _ (raw : Bytes) (deps : List Bytes) where
   abbrev pub Typed : Type 0
   Typed = ProgramIsTyped x86_64 declarations.limits [] crates
 
-  abbrev pub Verified : ℕ → ℕ → Type 0
-  Verified main n =
-      IsVerified x86_64 declarations.limits (λ _. none) Contract.bare_loader crates main
-        λ _. Pure.promise n
+  pub record Verified (main n : ℕ) : Type 0 where
+    pub route : Pure.Returns program main n
+    pub verdict :
+        IsVerified x86_64 declarations.limits
+          (λ _. none)
+          Contract.bare_loader crates main
+          λ _. Pure.promise n
 
   pub verify : (main n fuel : ℕ)
       → Typed
@@ -95,7 +100,8 @@ mod _ (raw : Bytes) (deps : List Bytes) where
       → PureRun.result program main fuel ≡ some (int u8 (pos n))
       → Verified main n
   verify main n fuel typed empty byte result =
-      Pure.verified crates main n empty (PureRun.returns program main fuel n result) byte typed
+      let route = PureRun.returns program main fuel n result in
+      record { route = route; verdict = Pure.verified crates main n empty route byte typed }
 
   abbrev pub source : Source → Source
   source src = record src { program = program }
@@ -130,3 +136,22 @@ mod _ (raw : Bytes) (deps : List Bytes) where
       → Inherits {κ, μ} main whole
   inherit transfer inside =
       Contract.verified transfer x86_64 declarations.limits (λ _. none) crates inside
+
+  -- The native compiler uses a Linux syscall table and adds argument
+  -- and environment statics. Its contract can depend on that input.
+  abbrev linux : Program
+  linux = program_of declarations.limits crates
+
+  abbrev pub LinuxInherits {κ μ} : ℕ → Behavior → Type ((κ ⊔ μ) + 1)
+  LinuxInherits main whole =
+      (claim : Inputs → Claim {κ, μ})
+      → IsVerified x86_64 declarations.limits linux.system_calls linux_loader crates main claim
+      → (input : Inputs) → StartsWith linux_loader linux main input
+      → Contract.Every (claim input) whole
+
+  pub inherit_linux {κ μ} : {main n : ℕ} {whole : Behavior}
+      → Verified main n
+      → Contract.Every (Pure.promise n) whole
+      → LinuxInherits {κ, μ} main whole
+  inherit_linux {main} {n} {whole} proof kept =
+      PureLoader.inherits crates main n whole proof.route kept linux_loader linux.system_calls

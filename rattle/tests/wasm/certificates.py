@@ -269,6 +269,8 @@ def exercise_replay(folder):
         extension = f"Metered {basis}" if "growth_budget" in fields else "Linkable"
         total = "--prove-total" in options
         if (report.get("application_contract_checked", False) is not total
+                or report.get("conditional_linux_contract_transfer_checked", False) is not total
+                or ("linux_inherits {κ μ} : Native.LinuxInherits " in report["certificate"]) != total
                 or ("verified : Native.Verified " in report["certificate"]) != total
                 or ("kept : Contract.Every " in report["certificate"]) != total):
             raise SystemExit(f"bad native contract check for {source}")
