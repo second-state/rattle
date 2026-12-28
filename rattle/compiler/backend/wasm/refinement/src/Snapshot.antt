@@ -59,7 +59,7 @@ then_checked {A = A} {o = o} {k = k} first next =
 abbrev pub Part : Type 0
 Part = Fragment (Op ⊕ Call) Value
 
-abbrev Stack : Type 0
+abbrev pub Stack : Type 0
 Stack = List (Value → Part)
 
 pub data Snapshot : Type 0 where
@@ -69,7 +69,7 @@ pub data Snapshot : Type 0 where
 abbrev stack : Stack → List Caller
 stack = map λ k v. tree (k v)
 
-abbrev thread : Part → Stack → Thread
+abbrev pub thread : Part → Stack → Thread
 thread t ks = at_node (view t) (stack ks)
 
 abbrev pub state : Snapshot → State

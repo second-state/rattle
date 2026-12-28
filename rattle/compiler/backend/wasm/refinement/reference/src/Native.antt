@@ -1,0 +1,122 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Close the projection against the compiler's own code_of for the
+-- application and its dependencies. No function from the projection fills a missing import.
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.codegen.specs.Program use code_of
+from RattleBehavior.Behavior use Behavior, Source
+from RattleDenotation.Program use Program
+from RattleGuarantees.Crates use CrateCode
+from RattleGuarantees.Typed use
+    AreTyped, CrateHeaders, CrateIsTyped, ItemHeader, ProgramIsTyped, next_crate, no_crates,
+    own_headers
+from RattleGuarantees.Verified use IsVerified
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use repeat
+from RattleLanguage.Syntax use Function, u8
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use int
+from RattleTypeCheck.Headers use a_type
+use RattleWasm.Contract
+from RattleWasm.Extension use Contains, Covers, includes
+from RattleWasm.Mir use declarations
+from RattleWasm.Module use Bytes
+from RattleWasm.Packed use Table
+use RattleWasm.Pure
+use RattleWasm.PureRun
+from RattleWasmReference use reference
+from RattleWasmReference.Application use Checked, Read, decode
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+-- Propose one signature per function in codegen order. Both the
+-- signatures and the bodies must pass the native MIR type checker.
+abbrev headers : List ItemHeader → CrateCode → CrateHeaders
+headers prior c = record {
+  type_kinds = [];
+  impl_kinds = [];
+  traits = [];
+  imported = prior;
+  signatures =
+      map
+        (λ (fn : ℕ × Function). record {
+          scope = record {
+            generics = fn.1.generics;
+            kinds = repeat fn.1.generics.parameter_count a_type;
+          };
+          parameters = fn.1.parameters;
+          result = fn.1.result;
+        })
+        c.functions;
+}
+
+-- The driver supplies user crates in dependency order. A crate sees
+-- earlier definitions only through their headers. HeadersAgree checks
+-- those imports against the very definitions the linker will see.
+abbrev scoped : List ItemHeader → List CrateCode → Type 0
+scoped _ [] = Unit
+scoped prior (c ∷ cs) =
+    let h = headers prior c in
+    CrateIsTyped x86_64 declarations.limits c h × scoped (own_headers c h ++ prior) cs
+
+abbrev pub each : (prior : List ItemHeader) (cs : List CrateCode)
+    → scoped prior cs
+    → AreTyped x86_64 declarations.limits cs
+each _ [] _ = no_crates
+each prior (c ∷ cs) ok =
+    let h = headers prior c in next_crate c h ok.0 (each (own_headers c h ++ prior) cs ok.1)
+
+abbrev pub ReadAll : List Bytes → Type 0
+ReadAll [] = Unit
+ReadAll (b ∷ bs) = Read b × ReadAll bs
+
+mod _ (raw : Bytes) (deps : List Bytes) where
+  abbrev pub crates : List CrateCode
+  crates = map (λ b. code_of (decode b)) (deps ++ [ raw ])
+
+  abbrev pub program : Program
+  program = Pure.linked crates
+
+  abbrev pub Typed : Type 0
+  Typed = ProgramIsTyped x86_64 declarations.limits [] crates
+
+  abbrev pub Verified : ℕ → ℕ → Type 0
+  Verified main n =
+      IsVerified x86_64 declarations.limits (λ _. none) Contract.bare_loader crates main
+        λ _. Pure.promise n
+
+  pub verify : (main n fuel : ℕ)
+      → Typed
+      → program.statics ≡ []
+      → n < 256
+      → PureRun.result program main fuel ≡ some (int u8 (pos n))
+      → Verified main n
+  verify main n fuel typed empty byte result =
+      Pure.verified crates main n empty (PureRun.returns program main fuel n result) byte typed
+
+  abbrev pub source : Source → Source
+  source src = record src { program = program }
+
+  pub contains : {name : Bytes} {main : ℕ} {entries : Table} {src : Source}
+      → Checked raw name main entries src
+      → ReadAll deps
+      → src.program.declarations ≡ program.declarations
+      → src.program.statics ≡ program.statics
+      → Covers reference entries program
+      → Contains src.program program
+  contains {entries = entries} checks _ same ordered rows = record {
+    declarations = same;
+    statics = ordered;
+    functions =
+        λ id f found. includes reference entries program rows id f (rw checks.functions at found);
+  }
+
+  pub keeps : {src : Source} {main : ℕ} {whole : Behavior} {n : ℕ}
+      → Contract.Inherits {0, 0} src main whole
+      → Contains src.program program
+      → Verified main n
+      → Contract.Every (Pure.promise n) whole
+  keeps {n = n} inherit inside proof =
+      Contract.verified inherit x86_64 declarations.limits (λ _. none) crates inside
+        (Pure.promise n) proof

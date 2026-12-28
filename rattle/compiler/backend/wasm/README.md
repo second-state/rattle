@@ -102,6 +102,8 @@ The [execution replay proof](refinement/README.md#replaying-a-compiled-command) 
 
 Add [`--check-unit`](refinement/README.md#checking-the-application-unit) to a replay to check the application’s checksummed `.mir` payload, entry name and function definitions against the projection. Imported functions and declarations still come from the projection. Use the same option on recheck.
 
+For a pure target built from local crates, [`--prove-total BYTE`](refinement/README.md#proving-a-total-contract-for-linked-mir) also checks the actual MIR units with the native type checker and proves termination under fair scheduling. It checks the returned byte independently of the Wasm outcome, even when a short guest stack causes overflow.
+
 For [commands with statics](refinement/README.md#loading-statics-and-active-data-segments), all three replay outcomes check the packed initializers and the complete active data section. The MIR loader checks placement hints from codegen. Its memory and the Wasm model must agree on every initialized byte, including bytes the command never reads. The projection [follows pointers between statics](refinement/README.md#following-pointers-between-statics), including cycles and offsets into arrays. Returning and overflowing commands can also use proved recursive calls.
 
 The checker can [split large initial images](refinement/README.md#checking-large-static-objects) into separate AnTT proofs. The final range includes every remaining byte regardless of the size hint. Replay can reuse the comparison for unchanged statics [across stack writes](refinement/README.md#preserving-statics-across-writes) by checking the memory after each instruction.

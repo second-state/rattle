@@ -21,6 +21,7 @@ def prepare(folder):
     crates = rebased(folder / "Claim")["mounts"]
     config = rebased(THEORY)
     config["mounts"]["RattleWasm"] = str(THEORY)
+    config["mounts"]["RattleTypeCheck"] = rebased(ROOT / "logic/guarantees")["mounts"]["RattleTypeCheck"]
     for crate in ("Rattle.mir.specs", "Rattle.mir.types", "Rattle.encoding.specs",
                   "Rattle.codegen.specs", "Rattle.codegen.types"):
         config["mounts"][crate] = crates[crate]
@@ -73,12 +74,18 @@ def literal(data):
     return "[ " + ", ".join(map(str, data)) + " ]" if data else "[]"
 
 
-def application(crate, inputs):
-    """Keep the original checksummed (Unit, Foreign) after the compiler header and limits."""
-    paths = [Path(name) for name in inputs if Path(name).name.split(".", 1)[0] == crate]
-    if len(paths) != 1:
+def units(crate, inputs, work):
+    """wasm.sh builds the application and its local dependencies together in dependency order."""
+    local = [path for path in map(Path, inputs) if path.parent == work]
+    matches = [path for path in local if path.name.split(".", 1)[0] == crate]
+    if len(matches) != 1 or matches[0] != local[-1]:
         raise ValueError("expected one application MIR unit")
-    data = paths[0].read_bytes()
+    return local[-1], local[:-1]
+
+
+def payload(path):
+    """Keep the original checksummed (Unit, Foreign) after the compiler header and limits."""
+    data = path.read_bytes()
     line, newline, rest = data.partition(b"\n")
     if (not newline or not line.startswith(b"rattle ") or not line.endswith(b" mir")
             or len(rest) < 8):

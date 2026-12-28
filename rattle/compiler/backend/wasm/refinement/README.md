@@ -278,6 +278,25 @@ Exact and whole-page budgets have identical statuses and call traces. Map refusa
 
 `Contract.verified` takes the native [`IsVerified`](../../../../logic/guarantees/src/Verified.antt) theorem for crates linked with a bare loader. The projected declarations use the native linker's `any_trait_id`. Applying this to a particular source build still requires matching its definitions, declarations, ordered statics and entry. The CLI does not consume an arbitrary source verdict and keeps `source_contracts_checked` false.
 
+### Proving a total contract for linked MIR
+
+```sh
+./wasm.sh verify-mir tests/prover/claims/total:total build/total.wasm --expect 3 --prove-total 3 --fuel 40
+./wasm.sh recheck-mir tests/prover/claims/total:total build/total.wasm --expect 3 --prove-total 3 --fuel 40
+```
+
+`--expect` states the observed Wasm exit. `--prove-total BYTE` independently proves a fixed contract for the linked MIR. The program performs no system calls, never panics, terminates under fair scheduling and returns that byte on success. A stack or table reservation may fail. For example, `--overflow --prove-total 42` requires both a Wasm guard refusal and a proof that a successful MIR return would be 42. A silent infinite execution contradicts totality.
+
+[Native.antt](reference/src/Native.antt) applies the compiler’s [`code_of`](../../codegen/specs/Program.antt) to each checksummed local unit in dependency order. The proof uses the native linker and checks the entry, every projected function, declarations and ordered statics. It proposes signatures with type parameters and makes earlier headers available to later crates. The native checker verifies all bodies and header agreement, including definitions outside the observed path.
+
+[PureRun.antt](src/PureRun.antt) computes a route through calls, frame and table reservations, loop iterations and returns. Each step uses the actual denotation and caller continuation. A loop step has one legal choice. The evaluator rejects unresolved choices, memory and host requests, suspended subtrees and exhausted fuel. `--fuel` bounds this search separately from the Wasm replay.
+
+[Pure.antt](src/Pure.antt) checks every possible MIR scheduling step against the remaining route. A pause preserves the rank, each scheduled step decreases it and a refused reservation ends the run. Fairness rules out endless pauses. This gives native `IsVerified` under the bare loader. `kept` transfers that proof to every allowed sampling of the checked module.
+
+Use a `FOLDER:NAME` target with self-contained local MIR and no statics. The single-file driver normally adds the standard allocator and its static heap. Prebuilt library units such as `core` and `wasi` remain outside the linked program. All projected definitions must be present in the local units. The report lists them in `linked_mir_units`, sets `application_contract_checked` and records `total_return`. This contract is independently derived from MIR. `source_contracts_checked` stays false.
+
+The [integration test](../../../../tests/wasm/machine.py) checks a two-crate loop with a generic call and recursion. Changing a dependency to return the same byte by a different path invalidates the link. A second check rejects a false return contract even when the Wasm run ends at a stack guard.
+
 ### Resolving generic calls and raw pointers
 
 [Instances.antt](src/Instances.antt) constructs the expected call targets from the packed bodies. Starting at `main`, it instantiates the caller's environment and uses MIR's `read_callee` to resolve the arguments of each direct call. It visits the emitted branches, assigns each new instance a number on discovery and expands the most recently discovered pending body first, following the [compiler](../src/generator.rt). It also reserves indices for page operations and follows calls in their emitted bodies to account for private runtime helpers. A gap in that numbering fails the lookup.
@@ -994,6 +1013,7 @@ All checks assume a single thread with no foreign code or input. Replay supports
 - [x] [Transfer a linked MIR contract](#inheriting-a-verified-mir-contract) to every sampling of a silent replay, given native correctness for the same entry.
 - [x] [Prove the projected constant entry's contract](#check-a-constant-return) with the native MIR type checker and all-schedules semantics.
 - [x] [Check the application unit](#checking-the-application-unit) and transfer replay to its complete function table with projected imports.
+- [x] [Prove total contracts for pure linked MIR](#proving-a-total-contract-for-linked-mir), including calls between crates, finite loops and recursion.
 - [ ] **Link source contracts and whole-program proofs.** Match a specific verified source build to the entry projection, account for additional declarations and statics, and consume its native verdict.
 
 ## Trust boundary

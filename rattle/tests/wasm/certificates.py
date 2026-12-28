@@ -93,7 +93,8 @@ def exercise_replay(folder):
     evidence = folder / "replay.wasm.proof.json"
     ordinary = folder / "ordinary.wasm"
     for source, stack, outcome, options, fields in [
-        (TOTAL, [], "exited", ["--check-unit", "--expect", "3", "--fuel", "40"], {"exit_status": 3, "fuel": 40}),
+        (TOTAL, [], "exited", ["--prove-total", "3", "--expect", "3", "--fuel", "40"],
+         {"exit_status": 3, "fuel": 40, "linked_mir_units": ["total.mir"], "total_return": 3}),
         ("tests/wasm/replay_tree.rt", ["--stack-size", "47"], "stack_overflow", ["--overflow"],
          {"requested_stack": 47, "stack": 48, "projected_functions": 3}),
         ("tests/wasm/replay_loop.rt", ["--stack-size", "64"], "diverges", ["--check-unit", "--cycle", "26", "2"],
@@ -266,7 +267,13 @@ def exercise_replay(folder):
             build("recheck-mir", source, module, *stack, "--expect", "42", "--refused-map", "4294901761",
                   error="TypeMismatch: in `measured`")
         extension = f"Metered {basis}" if "growth_budget" in fields else "Linkable"
-        unit = "--check-unit" in options
+        total = "--prove-total" in options
+        if (report.get("application_contract_checked", False) is not total
+                or ("verified : Native.Verified " in report["certificate"]) != total
+                or ("kept : Contract.Every " in report["certificate"]) != total
+                or ("native_observation : " in report["certificate"]) != total):
+            raise SystemExit(f"bad native contract check for {source}")
+        unit = "--check-unit" in options or total
         if (report.get("application_functions_checked", False) is not unit
                 or ("matches : Application.Checked " in report["certificate"]) != unit
                 or ("application_observation : " in report["certificate"]) != unit):
@@ -307,6 +314,9 @@ def exercise_replay(folder):
           error="--summarize requires --expect")
     build("verify-mir", source, module, *options, "--summarize", error="no candidate")
     build("verify-mir", source, module, "--expect", "256", error="must be a byte")
+    build("verify-mir", source, module, "--expect", "42", "--prove-total", "256", error="must be a byte")
+    build("verify-mir", source, module, "--cycle", "0", "1", "--prove-total", "0",
+          error="incompatible with divergence")
     build("verify-mir", source, module, *options, "--overflow", error="not allowed with argument")
     build("verify-mir", source, module, *options, error="no-antt", ANTT=str(folder / "no-antt"))
     if module.read_bytes() != body or evidence.read_bytes() != original:

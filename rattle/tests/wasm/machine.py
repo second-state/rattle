@@ -1773,6 +1773,63 @@ def check_application(theory):
         print("AnTT rejected a changed application body, checksum and entry name.")
 
 
+def check_native_contract(theory):
+    with tempfile.TemporaryDirectory() as work:
+        folder = Path(work)
+        (folder / "BUILD.bazel").write_text("""
+rattle_library(name = "leaf", root = "leaf.rt")
+rattle_binary(name = "caller", root = "caller.rt", deps = [":leaf"])
+rattle_binary(name = "branches", root = "branches.rt")
+""")
+        (folder / "caller.rt").write_text("""
+fn identity<T>(it: T) -> T { it }
+
+fn main() -> u8 {
+    let mut i = 0u32;
+    while i < 3 { i += 1; }
+    identity(leaf::visit(i)) + 2
+}
+""")
+        leaf = folder / "leaf.rt"
+        leaf.write_text("pub fn visit(n: u32) -> u8 { if n == 0 { 40 } else { visit(n - 1) } }\n")
+        source = f"{folder}:caller"
+        module = folder / "caller.wasm"
+        options = ("--stack-size", "512", "--expect", "42", "--prove-total", "42")
+        evidence = module.with_suffix(".wasm.proof.json")
+        verify_module("verify-mir", source, module, *options)
+        verify_module("recheck-mir", source, module, *options)
+        check_ordinary(module, 512, source)
+        check_modes(module, 42, trap=False)
+        report = json.loads(evidence.read_bytes())
+        if (report.get("linked_mir_units") != ["leaf.mir", "caller.mir"]
+                or report.get("application_contract_checked") is not True
+                or report.get("total_return") != 42 or report["source_contracts_checked"]):
+            raise SystemExit("missing native MIR contract for the two linked units")
+        # A different valid dependency keeps the same signature and result.
+        # Neither the caller nor the replay proof of the original exit changes.
+        leaf.write_text("pub fn visit(n: u32) -> u8 { if n == 0 { 40 } else { 40 } }\n")
+        verify_module("verify-mir", source, module, *options)
+        check_modes(module, 42, trap=False)
+        lines = [next(row for row in item["certificate"].splitlines() if row.startswith("dependencies = "))
+                 for item in (report, json.loads(evidence.read_bytes()))]
+        (theory / "Lib.antt").write_text(report["certificate"].replace(*lines))
+        reference.expect_failure(theory, "included", "native_observation", branches={"kept": "included"})
+
+        # A guard refusal satisfies the resource part of the contract. The
+        # MIR proof still has to compute the right return byte independently.
+        (folder / "branches.rt").write_bytes((ROOT / "tests/wasm/replay_branches.rt").read_bytes())
+        source = f"{folder}:branches"
+        options = ("--stack-size", "32", "--overflow", "--summarize", "--prove-total", "42")
+        verify_module("verify-mir", source, module, *options)
+        check_ordinary(module, 32, source)
+        check_modes(module, 134, trap=True)
+        saved = module.read_bytes(), evidence.read_bytes()
+        verify_module("verify-mir", source, module, *options[:-1], "41", error="TypeMismatch: in `verified`")
+        if saved != (module.read_bytes(), evidence.read_bytes()):
+            raise SystemExit("a rejected contract changed the saved module or proof")
+        print("AnTT transferred a total contract across a loop, generic call, linked recursion and refusal.")
+
+
 def check_indirect(theory):
     with tempfile.TemporaryDirectory() as work:
         module = Path(work) / "indirect.wasm"
@@ -2718,6 +2775,7 @@ def main(theory):
     check_aggregates(theory)
     check_widths(theory)
     check_application(theory)
+    check_native_contract(theory)
     check_replays(theory)
     check_overflows(theory)
     check_cycles(theory)

@@ -1,0 +1,276 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A finite sequence of deterministic MIR calls, reservations and returns.
+-- Prove it for every MIR schedule, including arbitrary pauses and
+-- early exhaustion at any frame, scope or table reservation.
+from Prim.Native.Nat use zero, suc, ℕ, ◌<◌, ◌≤◌
+from RattleDenotation.Operations use Invocation, Room, for_frame, for_scope, for_tables, reserve
+from RattleDenotation.Platform use Event
+from RattleDenotation.Program use Program, enter
+from RattleGuarantees.Crates use CrateCode, link
+from RattleGuarantees.Guarantee use
+    Assumptions, Claim, IsCorrect, IsUnfinished, MayEndAs, main_call, may_block, usual_assumptions
+from RattleGuarantees.Typed use ProgramIsTyped
+from RattleGuarantees.Verified use IsVerified
+from RattleIntegers.Integer use pos
+from RattleLanguage.Syntax use stack_overflow, table_overflow, u8
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use Value, int
+from RattleMachine.Fairness use IsFair, MayHang, Run, is_runnable, mover
+from RattleMachine.Machine use
+    Starts, State, Step, StepBy, Steps, aborted, cleans_up, exhausts, first_step, halted, halts,
+    has_returned, moves, no_steps, pauses, returned, running, schedules, trace_of, wakes_up
+from RattleMachine.Statics use Placement
+from RattleMachine.Thread use
+    Caller, Computation, Thread, at_node, calls, chooses, new_thread, reserves, returns
+from RattleMachine.World use World
+from RattleTrees.Node use Choice, choose, fin, op, ret
+from RattleTrees.Tree use root
+from RattleWasm.Contract use bare_loader
+from RattleWasm.Entry use world
+from RattleWasm.Mir use declarations
+from native.Bridge use le_prop
+from std.Bool use false, false≢true, true, ◌||◌
+from std.HLevel use Σ_prop_path
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, none-ne-some, some, some-injective
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub promise : ℕ → Claim {0, 0}
+promise n = record {
+  always = λ trace. trace ≡ [];
+  ensures = λ status trace. (status ≡ n) × (trace ≡ []);
+  may_panic = false;
+  total = some usual_assumptions;
+  detaches = false;
+  limit = none;
+}
+
+abbrev pub only : Choice (fin 0)
+only = (0, omega)
+
+singleton : (x : Choice (fin 0)) → x ≡ only
+singleton (i, bound) = Σ_prop_path (λ _. le_prop) omega
+
+-- The continuation in each node is the actual machine continuation.
+-- No stored result or position supplied by the compiler can replace it.
+pub data Route (p : Program) (result : Value) : Thread → Type 0 where
+  enter_call : {fn : Invocation} {k : Caller} {ks : List Caller}
+      → Route p result (at_node (root (enter p fn)) (k ∷ ks))
+      → Route p result (at_node (op (inr fn) k) ks)
+  ask : {r : Room} {k : Unit {0} → Computation} {ks : List Caller}
+      → Route p result (at_node (root (k tt)) ks)
+      → Route p result (at_node (op (inl (reserve r)) k) ks)
+  give : {v : Value} {k : Caller} {ks : List Caller}
+      → Route p result (at_node (root (k v)) ks)
+      → Route p result (at_node (ret v) (k ∷ ks))
+  again : {k : Choice (fin 0) → Computation} {ks : List Caller}
+      → Route p result (at_node (root (k only)) ks)
+      → Route p result (at_node (choose (fin 0) k) ks)
+  finish : Route p result (at_node (ret result) [])
+
+abbrev cost : {p : Program} {v : Value} {t : Thread} → Route p v t → ℕ
+cost (enter_call rest) = suc (cost rest)
+cost (ask rest) = suc (cost rest)
+cost (give rest) = suc (cost rest)
+cost (again rest) = suc (cost rest)
+cost finish = 1
+
+abbrev pub linked : List CrateCode → Program
+linked = link x86_64 declarations.limits λ _. none
+
+abbrev pub Returns : Program → ℕ → ℕ → Type 0
+Returns p main n = Route p (int u8 (pos n)) (new_thread (main_call main))
+
+mod _ (crates : List CrateCode) (main n : ℕ) where
+  abbrev program : Program
+  program = record (linked crates) { statics = [] }
+
+  abbrev value : Value
+  value = int u8 (pos n)
+
+  abbrev live : Thread → State
+  live t = running [ t ] world
+
+  data Phase : State → Type 0 where
+    active : {t : Thread} → Route program value t → Phase (live t)
+    done : Phase (halted (returned value) [])
+    refused : Phase (halted (aborted stack_overflow) [])
+    tables : Phase (halted (aborted table_overflow) [])
+
+  abbrev remaining : {m : State} → Phase m → ℕ
+  remaining (active here) = cost here
+  remaining _ = 0
+
+  mod _ (start : Returns program main n) where
+    action : {t : Thread} {after : State} (at : Route program value t)
+        → StepBy program [ t ] world 0 t after
+        → (next : Phase after) × remaining next < remaining (active at)
+    action (enter_call rest) (moves (calls _ _ _)) = (active rest, omega)
+    action (ask rest) (moves (reserves _ _ _)) = (active rest, omega)
+    action (give rest) (moves (returns _ _ _)) = (active rest, omega)
+    action (again rest) (moves (chooses _ _ _ i)) = rw (singleton i) (active rest, omega)
+    action (ask {r = for_frame} _) (exhausts _ same) =
+        rw (sym (some-injective _ _ same)) (refused, omega)
+    action (ask {r = for_scope _} _) (exhausts _ same) =
+        rw (sym (some-injective _ _ same)) (refused, omega)
+    action (ask {r = for_tables} _) (exhausts _ same) =
+        rw (sym (some-injective _ _ same)) (tables, omega)
+    action finish (halts _ _ same) = rw (sym (some-injective _ _ same)) (done, omega)
+    action finish (cleans_up _ _ _ bad) = absurd (none-ne-some _ bad)
+    action _ (halts _ _ bad) = absurd (none-ne-some _ bad)
+    action _ (exhausts _ bad) = absurd (none-ne-some _ bad)
+    action finish (moves bad) = elim bad [ ]
+    action at (StepBy.performs _ _ _ _ _ _ _) = elim at [ ]
+    action at (StepBy.violates _ _ _ _ _) = elim at [ ]
+    action at (StepBy.calls_platform _ _ _ _ _ _ _ _) = elim at [ ]
+    action at (StepBy.misuses_platform _ _ _ _ _ _) = elim at [ ]
+    action at (StepBy.spawns _ _ _) = elim at [ ]
+    action at (StepBy.spawn_fails _ _ _) = elim at [ ]
+
+    advance : {m after : State} (at : Phase m) (step : Step program m after)
+        → (next : Phase after) × (remaining next ≤ remaining at)
+          × (¬ (mover step ≡ none) → remaining next < remaining at)
+    advance at (pauses _) = (at, omega, λ moved. absurd (moved refl))
+    advance (active _) (wakes_up _ _ _ bad) = absurd (false≢true bad)
+    advance (active _) (schedules _ _ (suc _) _ bad _ _) = absurd (none-ne-some _ bad)
+    advance (active {t} here) (schedules _ _ zero other same _ step) =
+        let eq : t ≡ other = some-injective _ _ same in
+        let tick = action here (subst (λ own. StepBy program [ t ] world 0 own _) (sym eq) step) in
+        (tick.0, omega tick.1, λ _. tick.1)
+
+    follow : {a b : State} → Phase a → Steps program a b → Phase b
+    follow here (no_steps _) = here
+    follow here (first_step act more) = follow (advance here act).0 more
+
+    began : {m : State} → Starts program (main_call main) m → Phase m
+    began (_, ok) = subst Phase (some-injective _ _ ok) (active start)
+
+    empty : {m : State} → Phase m → trace_of m ≡ []
+    empty (active _) = refl
+    empty done = refl
+    empty refused = refl
+    empty tables = refl
+
+    valid :
+        n < 256
+        → {end : RattleMachine.Machine.Outcome} {trace : List Event} → Phase (halted end trace)
+        → MayEndAs (promise n) end trace
+    valid byte done = (n, byte, refl, (refl, refl))
+    valid _ refused = tt
+    valid _ tables = tt
+
+    mod _ (run : Run program) (first : Starts program (main_call main) (run.state 0)) where
+      abbrev at : (i : ℕ) → Phase (run.state i)
+      at zero = began first
+      at (suc i) = (advance (at i) (run.step i)).0
+
+      abbrev rank : ℕ → ℕ
+      rank i = remaining (at i)
+
+      later : (i j : ℕ) → i ≤ j → rank j ≤ rank i
+      later i zero bound = let eq : i ≡ 0 = omega in rw eq omega
+      later i (suc j) bound =
+          let cases : (i ≡ suc j) ⊎ (i ≤ j) = omega in
+          elim cases [
+            | inl eq ↦ rw eq omega
+            | inr le ↦ omega (later i j le, (advance (at j) (run.step j)).1)
+          ]
+
+      -- Fairness gives a later turn if thread 0 stays runnable.
+      -- Between those turns the scheduler may pause for any finite time.
+      mod _ (may : MayHang) (fair : IsFair may run) (since : ℕ)
+          (ready : (time : ℕ) → since ≤ time → is_runnable may (run.state time) 0 ≡ true) where
+        smaller : (now : ℕ) → since ≤ now → (next : ℕ) × since ≤ next × rank next < rank now
+        smaller now le =
+            let (j, bound, move) = fair.to_threads 0 now in
+            let turn = move (ready j (omega bound)) in
+            let shrank =
+              (advance (at j) (run.step j)).2 λ still. none-ne-some _ (sym still ∙ turn.1) in
+            (suc j, omega bound, omega (later now j bound, shrank))
+
+        impossible : (fuel now : ℕ) → since ≤ now → rank now ≤ fuel → ⊥
+        impossible zero now le low = omega (smaller now le).2
+        impossible (suc fuel) now le low =
+            let (next, later, less) = smaller now le in impossible fuel next later omega
+
+        stops : ⊥
+        stops = impossible (rank since) since omega omega
+
+    runs : (it : Assumptions) {ts : List Thread} {w : World}
+        → Phase (running ts w)
+        → is_runnable (may_block it) (running ts w) 0 ≡ true
+    runs _ (active (enter_call _)) = refl
+    runs _ (active (ask _)) = refl
+    runs _ (active (give _)) = refl
+    runs _ (active (again _)) = refl
+    runs _ (active finish) = refl
+
+    abbrev exempt : Assumptions → MayHang
+    exempt it t = has_returned t || may_block it t
+
+    unfinished : (it : Assumptions) {m : State}
+        → Phase m
+        → (id : ℕ) → IsUnfinished m id
+        → is_runnable (exempt it) m 0 ≡ true
+    unfinished _ (active _) (suc _) (_, bad, _) = absurd (none-ne-some _ bad)
+    unfinished _ (active (enter_call _)) zero _ = refl
+    unfinished _ (active (ask _)) zero _ = refl
+    unfinished _ (active (give _)) zero _ = refl
+    unfinished _ (active (again _)) zero _ = refl
+    unfinished _ (active finish) zero (_, same, bad) = absurd grind_qf
+    unfinished _ done _ bad = absurd bad
+    unfinished _ refused _ bad = absurd bad
+    unfinished _ tables _ bad = absurd bad
+
+    abbrev place : Placement x86_64
+    place = record {
+      of_static = λ _. 0;
+      of_nans = λ _. 0;
+      of_function = λ _ _. (0, omega);
+      of_table = λ _ _. (0, omega);
+    }
+
+    correct : n < 256 → IsCorrect program main (promise n)
+    correct byte = record {
+      starts = (live (new_thread (main_call main)), (place, refl));
+      always = λ trace (_, _, starts, steps, same).
+          ∣ rw⁻¹ same (rw (empty (follow (began starts) steps)) refl) ∣₁;
+      ends_well = λ _ _ (_, starts, steps). ∣ valid byte (follow (began starts) steps) ∣₁;
+      terminates = λ it _ run starts meets forever.
+          stops run starts (may_block it) meets.is_fair 0 λ time _.
+            let (ts, w, same) = forever time in
+            rw same (runs it (subst Phase same (at run starts time)));
+      threads_return = λ it _ _ run _ id starts _ fair _ info.
+          stops run starts (exempt it) fair info.0
+            λ time le. unfinished it (at run starts time) id (info.1 time le);
+      keeps_limit = tt;
+    }
+
+    verified_empty :
+        n < 256
+        → ProgramIsTyped x86_64 declarations.limits [] crates
+        → (linked crates).statics ≡ []
+        → IsVerified x86_64 declarations.limits (λ _. none) bare_loader crates main λ _. promise n
+    verified_empty byte typed no_statics =
+        let proof = correct byte in
+        record {
+          typed = typed;
+          loads = (place, [], rw no_statics refl);
+          correct = record {
+            starts = (tt, record { is_given = refl; starts = rw no_statics proof.starts });
+            given = λ _ _. rw no_statics proof;
+          };
+        }
+
+  pub verified :
+      (linked crates).statics ≡ []
+      → Returns (linked crates) main n
+      → n < 256
+      → ProgramIsTyped x86_64 declarations.limits [] crates
+      → IsVerified x86_64 declarations.limits (λ _. none) bare_loader crates main λ _. promise n
+  verified empty path byte typed =
+      verified_empty
+        (subst (λ xs. Returns (record (linked crates) { statics = xs }) main n) empty path) byte
+        typed empty

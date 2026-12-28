@@ -4,6 +4,7 @@
 -- and the MIR semantics used in its specification.
 pub mod Loaded
 pub mod Application
+pub mod Native
 from Prim.Native.Nat use ℕ
 from Rattle.encoding.specs.File use read_all
 from Rattle.mir.specs.Formats.PackedPackedFunction use format

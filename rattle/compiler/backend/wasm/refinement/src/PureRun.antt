@@ -1,0 +1,58 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Compute a finite route through the MIR denotation. Each successor
+-- recovers its actual tree root, including the caller after a return.
+from Prim.Native.Nat use zero, suc, ℕ
+from RattleDenotation.Operations use reserve
+from RattleDenotation.Program use Program
+from RattleGuarantees.Guarantee use main_call
+from RattleIntegers.Integer use pos
+from RattleLanguage.Syntax use u8
+from RattleLanguage.Value use Value, int
+from RattleMachine.Thread use Thread
+from RattleTrees.Node use fin
+from RattleTrees.Tree use root
+from RattleWasm.Fragment use branch, exposed, request, value
+from RattleWasm.Preview use invoke
+from RattleWasm.Pure use Returns, Route, again, ask, enter_call, finish, give, only
+from RattleWasm.Snapshot use Part, Stack, thread
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+mod _ (p : Program) where
+  abbrev Result : Thread → Type 0
+  Result t = (o : Option Value) × ((v : Value) → o ≡ some v → Route p v t)
+
+  abbrev fail : {t : Thread} → Result t
+  fail = (none, λ v bad. absurd (none-ne-some v bad))
+
+  abbrev run : (limit fuel : ℕ) (t : Part) (ks : Stack) → Result (thread t ks)
+  run _ zero _ _ = fail
+  run limit (suc fuel) (request (inr fn) k) ks =
+      let part = invoke limit p fn in
+      let same = sym (ap root part.1) ∙ exposed part.0 in
+      let next = run limit fuel part.0 (k ∷ ks) in
+      (next.0, λ v ok. enter_call (rw same (next.1 v ok)))
+  run limit (suc fuel) (request (inl (reserve r)) k) ks =
+      let next = run limit fuel (k tt) ks in
+      (next.0, λ v ok. ask (rw (exposed (k tt)) (next.1 v ok)))
+  run limit (suc fuel) (branch (fin zero) k) ks =
+      let next = run limit fuel (k only) ks in
+      (next.0, λ v ok. again (rw (exposed (k only)) (next.1 v ok)))
+  run limit (suc fuel) (value a) (k ∷ ks) =
+      let next = run limit fuel (k a) ks in
+      (next.0, λ v ok. give (rw (exposed (k a)) (next.1 v ok)))
+  run _ (suc _) (value a) [] = (some a, λ v ok. rw (some-injective _ _ ok) finish)
+  run _ _ _ _ = fail
+
+  mod _ (main fuel : ℕ) where
+    abbrev start : Part
+    start = request (inr (main_call main)) value
+
+    abbrev pub result : Option Value
+    result = (run fuel fuel start []).0
+
+    pub returns : (n : ℕ) → result ≡ some (int u8 (pos n)) → Returns p main n
+    returns n ok = (run fuel fuel start []).1 _ ok

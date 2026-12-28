@@ -133,11 +133,12 @@ def main():
                                       "RattleWasm.PageBudget", "RattleWasm.Product", "RattleWasm.Link",
                                       "RattleWasm.Extension", "RattleWasm.ExtensionCheck", "RattleWasm.Transport",
                                       "RattleWasm.Contract", "RattleWasm.Silence", "RattleWasm.Constant",
+                                      "RattleWasm.Pure", "RattleWasm.PureRun",
                                       "RattleGuarantees.Guarantee", "RattleGuarantees.Verified"}
     report = check(THEORY / "src", required, ROOT / "build/wasm/proofs/refinement.json")
     print(f"AnTT accepted {report['sums']['admitted']} declarations without holes or axioms.")
     check_reference()
-    reject_change("machine", "Constant", "(status ≡ n) ×", "(status ≡ suc n) ×", "valid")
+    reject_change("machine", "Pure", "(status ≡ n) ×", "(status ≡ suc n) ×", "valid")
     reject_change("machine", "Constant", "functions = [ (0, entry n) ]",
                   "functions = [ (1, entry n) ]", "included")
     reject_change("machine", "ExtensionCheck", "zero ↦ no_foreign_code 0",

@@ -2,12 +2,13 @@
 """Generate and check execution claims against ordinary Wasm code and projected MIR."""
 
 import argparse
+from dataclasses import dataclass
 from itertools import groupby
 import json
 import re
 import subprocess
 
-from checker import SIMULATION, check
+from checker import SIMULATION, check, ensure_table
 import mir_reference as reference
 
 
@@ -1007,6 +1008,16 @@ def parse_outcome(parser, argv=None):
     return args
 
 
+@dataclass(frozen=True)
+class Application:
+    payload: bytes
+    dependencies: tuple[bytes, ...]
+    name: bytes
+    count: int
+    total: int | None
+    fuel: int
+
+
 def extension_claim(claim, main, stack, declarations, outcome="exited", growth_budget=None, *, unit=None):
     """Preserve observations and inherit a linked main's contract if given its correctness."""
     theorem = {"exited": "linkable", "stack_overflow": "overflow", "diverges": "diverging"}[outcome]
@@ -1044,10 +1055,14 @@ inherits = Contract.{inherit} {main} refl refl {mode}{machine} linkable
 """
     if unit is None:
         return claim
-    return application_claim(claim, main, source, observation, machine, declarations or growth_budget, *unit)
+    return application_claim(claim, main, source, observation, behavior, machine, declarations or growth_budget, unit)
 
 
-def application_claim(claim, main, source, observation, machine, has_items, payload, name, count):
+def equalities(count):
+    return "(refl, " * count + "tt" + ")" * count
+
+
+def application_claim(claim, main, source, observation, behavior, machine, has_items, unit):
     """Prove the same observation with the application's full function table in scope."""
     imports = "use RattleWasmReference.Application\nuse Rattle.encoding.specs.Checksum\n"
     if not has_items:
@@ -1055,15 +1070,16 @@ def application_claim(claim, main, source, observation, machine, has_items, payl
     rules = f"""{reference.UNFOLDING}{DECLARATION_RULES}
     Primitives.compact Primitives.short_byte_string Primitives.text Primitives.list_of Primitives.repeat
     File.read_file File.payload_of File.checksum_of Checksum.hash_of Checksum.lane_after Checksum.mix"""
-    return imports + claim + f"""
+    covers = equalities(unit.count)
+    claim = imports + claim + f"""
 abbrev application : Bytes
-application = {reference.literal(payload)}
+application = {reference.literal(unit.payload)}
 
 read_application : Application.Read application
 {rules}
 read_application = refl
 
-matches : Application.Checked application {reference.literal(name)} {main} entries {source}
+matches : Application.Checked application {reference.literal(unit.name)} {main} entries {source}
 {rules}
 matches = record {{
     read = read_application;
@@ -1072,11 +1088,43 @@ matches = record {{
     entry = refl;
     functions = refl;
     present = tt;
-    covered = {"(refl, " * count + "tt" + ")" * count};
+    covered = {covers};
 }}
 
 application_observation : {observation} (Application.attached application {source}) {machine}
 application_observation = linkable _ (Application.contains matches)
+"""
+    if unit.total is None:
+        return claim
+    deps = ", ".join(map(reference.literal, unit.dependencies))
+    return "use RattleWasmReference.Native\nuse RattleWasm.Pure\n" + claim + f"""
+abbrev dependencies : List Bytes
+dependencies = {f"[ {deps} ]" if deps else "[]"}
+
+read_dependencies : Native.ReadAll dependencies
+{rules}
+read_dependencies = {equalities(len(unit.dependencies))}
+
+included : Extension.Contains {source}.program (Native.program application dependencies)
+{rules}
+included = Native.contains application dependencies matches read_dependencies refl refl {covers}
+
+native_observation : {observation} (Native.source application dependencies {source}) {machine}
+native_observation = linkable _ included
+
+types : Native.Typed application dependencies
+{rules}
+types = record {{
+    each = Native.each [] (Native.crates application dependencies) {equalities(len(unit.dependencies) + 1)};
+    agree = refl;
+}}
+
+verified : Native.Verified application dependencies {main} {unit.total}
+{rules}
+verified = Native.verify application dependencies {main} {unit.total} {unit.fuel} types refl omega refl
+
+kept : Contract.Every (Pure.promise {unit.total}) ({behavior} {machine})
+kept = Native.keeps application dependencies inherits included verified
 """
 
 
@@ -1086,7 +1134,15 @@ def certify(candidate, module, stack, options, crate, inputs):
                                      allow_abbrev=False, add_help=False)
     parser.add_argument("--check-unit", action="store_true",
                         help="also check the application's MIR function table against the replay")
+    parser.add_argument("--prove-total", type=int, metavar="BYTE",
+                        help="prove a total pure MIR contract for the application unit, including --check-unit")
     args = parse_outcome(parser, options)
+    if args.prove_total is not None:
+        if not 0 <= args.prove_total < 256:
+            parser.error("--prove-total must be a byte")
+        if args.cycle:
+            parser.error("--prove-total is incompatible with divergence")
+        args.check_unit = True
     work = candidate.parent
     table, declarations = projected_tables((work / "witness").read_text())
     details = {
@@ -1154,11 +1210,24 @@ def certify(candidate, module, stack, options, crate, inputs):
             summary += f", {args.growth_bytes} growth bytes ({args.growth_budget} budget)"
     unit = None
     if args.check_unit:
-        unit = (reference.application(crate, inputs), f"{crate}::main".encode(), len(table))
+        app, deps = reference.units(crate, inputs, work)
+        imports = tuple(map(reference.payload, deps)) if args.prove_total is not None else ()
+        unit = Application(reference.payload(app), imports, f"{crate}::main".encode(),
+                           len(table), args.prove_total, args.fuel)
         modules.update({"RattleWasmReference.Application", "Rattle-codegen-specs.Formats.Unit",
                         "Rattle-encoding-specs.Checksum"})
         required.update({"read_application", "matches", "application_observation"})
         details["application_functions_checked"] = True
+        if unit.total is not None:
+            # The compiler's code_of lives in Program alongside the native backend theorem.
+            ensure_table()
+            modules.update({"RattleWasmReference.Native", "Rattle-codegen-specs.Program", "RattleWasm.Pure",
+                            "RattleWasm.PureRun", "RattleGuarantees.Typed", "RattleTypeCheck.Items"})
+            required.update({"read_dependencies", "included", "native_observation", "types", "verified", "kept"})
+            details["application_contract_checked"] = True
+            details["linked_mir_units"] = [path.name for path in [*deps, app]]
+            details["total_return"] = unit.total
+            summary += f", total MIR contract (return {unit.total})"
     claim = extension_claim(claim, next(iter(table)), stack, declarations, details["outcome"],
                             args.growth_budget, unit=unit)
     modules.update({"RattleWasm.Extension", "RattleWasm.Transport", "RattleWasm.Contract",
