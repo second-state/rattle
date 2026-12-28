@@ -482,7 +482,28 @@ def check_silence(module, source, prefix, period):
     print("All three WasmEdge modes remained silent during bounded observation.")
 
 
+def check_saturating_product(theory):
+    with tempfile.TemporaryDirectory() as work:
+        source = ROOT / "tests/wasm/replay_saturating.rt"
+        module = Path(work) / "saturating.wasm"
+        table = compile_projected(source, module, 512)
+        verify_replay(theory, module, table, 512, 42, budget=377, exact=377, source=source)
+        # Clear bit 31 of the low word or replace the high word with a >> 32.
+        # Both corrupt only the overflowing product and still cause saturation.
+        original = module.read_bytes()
+        for before, after, word in [
+                ("20 0e 42 ff ff ff ff 0f 83", "20 0e 42 ff ff ff ff 07 83", "low"),
+                ("20 19 10 06", "20 07 10 06", "high")]:
+            if original.count(bytes.fromhex(before)) != 1:
+                raise SystemExit(f"missing the {word} half of the widening product")
+            module.write_bytes(original.replace(bytes.fromhex(before), bytes.fromhex(after)))
+            check_modes(module, 42, trap=False)
+            reject_replay(theory, replay_claim(module, table, 512, 42, budget=377),
+                          f"a changed {word} word before saturation")
+
+
 def check_integers(theory):
+    check_saturating_product(theory)
     with tempfile.TemporaryDirectory() as work:
         for name, steps in [("bits32", 128), ("bits64", 130), ("zeros", 144),
                             ("rotate", 121), ("casts", 60), ("boundary", 105), ("signed_arg", 51)]:
@@ -986,20 +1007,21 @@ def check_static_updates(theory):
         print("AnTT rejected the changed unread static outside the protected array.")
 
 
-def check_box(theory):
-    with tempfile.TemporaryDirectory() as work:
-        source = ROOT / "tests/wasm/replay_box.rt"
-        module = Path(work) / "box.wasm"
-        table, rows = compile_tables(source, module, 8192)
-        claim = static_claim(module, table, rows, 8192, 42, budget=22200)
-        claim += """
-exact : duration ≡ 22200
+def check_heap(theory):
+    for name, steps in [("box", 22200), ("vec", 23939)]:
+        source = ROOT / f"tests/wasm/replay_{name}.rt"
+        with tempfile.TemporaryDirectory() as work:
+            module = Path(work) / f"{name}.wasm"
+            table, rows = compile_tables(source, module, 8192)
+            claim = static_claim(module, table, rows, 8192, 42, budget=steps)
+            claim += f"""
+exact : duration ≡ {steps}
 exact = refl
 """
-        check_claim(theory, module, 8192, claim, STATIC_MODULES,
-                    STATIC_CHECKS | {"effects", "compared", "before_exit", "exact"}, source)
-        check_modes(module, 42, trap=False)
-        print("AnTT and WasmEdge agree on Box allocation, dereference and drop in 22200 steps.")
+            check_claim(theory, module, 8192, claim, STATIC_MODULES,
+                        STATIC_CHECKS | {"effects", "compared", "before_exit", "exact"}, source)
+            check_modes(module, 42, trap=False)
+            print(f"AnTT and WasmEdge agree for {source.stem} in {steps} steps, exit 42.")
 
 
 def check_empty_vec(theory):
@@ -1180,7 +1202,7 @@ def check_static_addresses(theory):
 
 
 def check_initializers(theory):
-    check_box(theory)
+    check_heap(theory)
     check_empty_vec(theory)
     check_repeated_static(theory)
     check_static_stack(theory)

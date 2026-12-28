@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+
+fn main() -> u8 {
+    let mut v = Vec::<u8>::new();
+    let mut i = 0u8;
+    // The ninth push must grow the initial eight-byte buffer.
+    while i < 10 {
+        v.push(i);
+        i += 1;
+    }
+    v[3] + v[9] + 30
+}

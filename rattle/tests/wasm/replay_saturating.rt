@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
+
+fn product(a: u64, b: u64) -> u64 {
+    a.saturating_mul(b)
+}
+
+fn main() -> u8 {
+    // Overflow discards the low word and only tests the high word for zero.
+    if product(0x8000000040000001, 2) == 0xffffffffffffffff {
+        product(6, 7) as u8
+    } else {
+        1
+    }
+}

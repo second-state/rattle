@@ -127,7 +127,7 @@ def main():
                                       "RattleWasm.Cycle", "RattleWasm.Observation", "RattleWasm.Refusal",
                                       "RattleWasm.Timeline", "RattleWasm.ReplayRange", "RattleWasm.Protected",
                                       "RattleWasm.Dirty", "RattleWasm.Delta", "RattleWasm.Incremental",
-                                      "RattleWasm.PageBudget"}
+                                      "RattleWasm.PageBudget", "RattleWasm.Product"}
     report = check(THEORY / "src", required, ROOT / "build/wasm/proofs/refinement.json")
     print(f"AnTT accepted {report['sums']['admitted']} declarations without holes or axioms.")
     check_reference()
@@ -152,6 +152,8 @@ def main():
                   "put overwritten 12287 37", "after_hole")
     reject_change("machine", "Machine", "x ∷ take n xs", "x ∷ take 0 xs", "two_results")
     reject_change("machine", "Machine", "right left ∷ xs", "left right ∷ xs", "select_zero")
+    reject_change("machine", "Product", "local_get 2, local_get 4, select",
+                  "local_get 3, local_get 4, select", "saturating_product")
     reject_change("machine", "Machine", "none ↦ fallback", "none ↦ 0", "table_miss")
     reject_change("machine", "Machine", "rem_u64 (b ∷ a ∷ xs) = cond (eqb b 0)",
                   "rem_u64 (b ∷ a ∷ xs) = cond (eqb b 1)", "remainder_zero")

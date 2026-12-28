@@ -106,11 +106,11 @@ For [repeated static arrays](refinement/README.md#loading-repeated-arrays), AnTT
 
 The [empty vector example](refinement/README.md#computing-finite-mir-executions) checks creation, inspection and drop across a projection of 145 functions. Ordinary return proofs compute finite MIR trees and prove that every scheduled step agrees with the original MIR machine. The [thread-local example](refinement/README.md#looking-up-thread-local-storage) also checks lazy zero initialization and updates across calls. The [function pointer example](refinement/README.md#taking-a-function-address) checks the active element segment and the pointer values passed to a direct callee. Indirect calls remain open.
 
-The [Box example](refinement/README.md#checking-heap-memory-between-moves) checks a heap allocation, dereference and drop in 22,200 Wasm steps. The proof rechecks changed bytes at each synchronization and preserves the image of untouched memory, including large page mappings. This covers the actual allocator path in the command. A general allocator proof remains open.
+The [heap examples](refinement/README.md#checking-heap-memory-between-moves) check allocation, dereference and drop of a box in 22,200 Wasm steps and ten pushes, growth and drop of a byte vector in 23,939 steps. The proof rechecks changed bytes at each synchronization and preserves the image of untouched memory, including large page mappings. A general allocator proof remains open.
 
 [Switch replay](refinement/README.md#following-a-switch) follows the MIR arm selected by the real value. It checks variant tags, optional pointer niches, constant branches and dense Wasm branch tables.
 
-[Integer replay](refinement/README.md#checking-integer-operations) checks unsigned division, remainder, comparisons, shifts, rotations and bit counts on u32 and u64. The call checks also accept i32 values. Signed division and signed ordering remain open.
+[Integer replay](refinement/README.md#checking-integer-operations) checks unsigned division, remainder, comparisons, shifts, rotations and bit counts on u32 and u64. For saturating u64 multiplication it checks both words returned by the widening helper before the caller handles overflow. The call checks also accept i32 values. Signed division and signed ordering remain open.
 
 [Aggregate calls](refinement/README.md#passing-aggregates-across-calls) check zero to four i64 words per value against the MIR layout, including mixed signatures and calls returning a pointer field.
 

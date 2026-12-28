@@ -178,7 +178,7 @@ def projected_tables(output):
             table = declarations
             kind, key, payload = row
             counts[kind] += 1
-            if counts[kind] > 32:
+            if counts[kind] > (64 if kind == "type" else 32):
                 raise ValueError(f"too many projected {kind}s")
         elif len(row) == 2 and not declarations:
             table = functions

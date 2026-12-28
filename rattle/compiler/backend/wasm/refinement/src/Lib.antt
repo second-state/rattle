@@ -16,6 +16,7 @@ pub mod PointerOffset
 pub mod Word
 pub mod Machine
 pub mod Scalar
+pub mod Product
 pub mod Locals
 pub mod Guard
 pub mod Leaf

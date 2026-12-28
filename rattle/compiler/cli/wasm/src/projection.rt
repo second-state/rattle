@@ -74,7 +74,7 @@ impl References {
         for term in terms {
             match term {
                 Term::Named(id, _) if !self.types.contains(&id) => {
-                    if self.types.len() >= 32 {
+                    if self.types.len() >= 64 {
                         return Err(String::from("error: too many named types in MIR projection"));
                     }
                     self.types.push(id);

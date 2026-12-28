@@ -219,7 +219,7 @@ The [machine test](../../../../tests/wasm/machine.py) passes `--project-mir main
 
 After the function rows, the projection prints [named types](#checking-named-type-layouts) as `["type", id, payload]`, [trait implementations](#resolving-static-trait-methods) as `["impl", id, payload]`, [thread locals](#looking-up-thread-local-storage) as `["thread_local", id, payload, address, size]` and [statics](#following-pointers-between-statics) as `["static", id, payload, address, size]`. A static or thread local that codegen never placed has only the first three fields. The reader also accepts earlier rows with an address alone. Addresses propose memory32 placements. Sizes guide proof splitting and can propose a block header. Both are separate from the packed declarations.
 
-The projection visits at most 1024 concrete function instances and includes up to 512 distinct functions, 32 named types, 32 impls, 32 thread locals and 32 statics. Each payload can use up to 4096 bytes. A generic declaration appears once regardless of how many instances codegen emits. The decoder accepts direct and method calls with known generic arguments, `Entry::Start` and up to 16 nested body levels including the outermost body. It reads type, named, array, const, impl, part and apply terms. Unsupported tags, malformed lengths and trailing bytes fail the lookup.
+The projection visits at most 1024 concrete function instances and includes up to 512 distinct functions, 64 named types, 32 impls, 32 thread locals and 32 statics. Each payload can use up to 4096 bytes. A generic declaration appears once regardless of how many instances codegen emits. The decoder accepts direct and method calls with known generic arguments, `Entry::Start` and up to 16 nested body levels including the outermost body. It reads type, named, array, const, impl, part and apply terms. Unsupported tags, malformed lengths and trailing bytes fail the lookup.
 
 The scalar fragment includes strict and wrapping arithmetic, `repeat`, `size_of`, `align_of`, address operations and the three page operations. For `store`, `address_of` and `load`, the decoder applies each `Field`, `Element`, `Further` or `Unaligned` projection in order. Decoding a place still requires the MIR machine to resolve its type and validate the access.
 
@@ -312,6 +312,10 @@ The dense switch test redirects key 13 to the default. Both arms return 42. Ever
 
 [Scalar.antt](src/Scalar.antt) relates MIR's leading zeros, trailing zeros, population count and wrapping unsigned right shift to individual Wasm steps for arbitrary operands at both widths. Each rule preserves the rest of the operand stack and the surrounding frames. [Machine.antt](src/Machine.antt) treats a zero divisor as a trap. An arithmetic trap cannot justify a stack overflow certificate.
 
+Saturating multiplication on `u64` and `usize` can reserve a widening helper even in a branch the program never takes. [Instances.antt](src/Instances.antt) reserves that function and follows the calls in its body. At runtime [ReplayEvent.antt](src/ReplayEvent.antt) checks the helper's signature, records the full product of its operands and waits for its return at the original call depth. It permits nested calls to private helpers with the same signature and rejects memory accesses. The two words must equal the quotient and remainder modulo 2⁶⁴. Both stack globals must be restored.
+
+Given that check, [Product.saturating_product](src/Product.antt) proves that the helper return and the wrapper's following twelve instructions deliver MIR's saturated result to any caller. The helper body itself is checked by executing it for the concrete arguments. The test changes each word separately on an overflowing product. Both changes leave the final exit at 42 in all three WasmEdge modes. AnTT rejects each at the helper return.
+
 The [integration tests](../../../../tests/wasm/machine.py) pin the first exit step on ordinary builds. Replacing the MIR operation `x | 4` by `x & 4` leaves a valid packed function. Its result disagrees with the unchanged Wasm file and replay fails.
 
 | Program | Operation | Steps |
@@ -322,6 +326,7 @@ The [integration tests](../../../../tests/wasm/machine.py) pin the first exit st
 | [Casts](../../../../tests/wasm/replay_casts.rt) | Widen u8 and u32 to u64 | 60 |
 | [Full-width shifts](../../../../tests/wasm/replay_boundary.rt) | Mask the shift amount and complement a word | 105 |
 | [Signed argument](../../../../tests/wasm/replay_signed_arg.rt) | Preserve the i32 representation of −42 across a call and return | 51 |
+| [Saturating multiplication](../../../../tests/wasm/replay_saturating.rt) | Saturate an overflowing u64 product and then compute 6 × 7 | 377 |
 
 ### Checking a compiled stack slot
 
@@ -504,9 +509,13 @@ A zero-sized stack object still receives a fresh MIR block. Its address follows 
 
 The [Box example](../../../../tests/wasm/replay_box.rt) allocates a byte, reads it back and drops the box. Its projection includes 267 functions, 31 named types, three impls, three thread locals and 13 statics. AnTT checks all 22,200 Wasm steps, including the allocator, and derives exit 42 from the original MIR execution.
 
+The [vector example](../../../../tests/wasm/replay_vec.rt) pushes the bytes 0 through 9. The ninth push grows the original eight-byte buffer. The command reads indices 3 and 9 and drops the vector. The proof follows 23,939 Wasm steps across a projection of 299 functions, 33 named types, three impls, three thread locals and 14 statics.
+
 ```sh
 ./wasm.sh verify-mir tests/wasm/replay_box.rt build/box.wasm --stack-size 8192 --expect 42 --fuel 22200
 ./wasm.sh recheck-mir tests/wasm/replay_box.rt build/box.wasm --stack-size 8192 --expect 42 --fuel 22200
+./wasm.sh verify-mir tests/wasm/replay_vec.rt build/vec.wasm --stack-size 8192 --expect 42 --fuel 23939
+./wasm.sh recheck-mir tests/wasm/replay_vec.rt build/vec.wasm --stack-size 8192 --expect 42 --fuel 23939
 ./wasm.sh verify-mir tests/wasm/replay_sparse.rt build/sparse.wasm --stack-size 512 --expect 42 --fuel 922
 ```
 
@@ -991,6 +1000,7 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] [Bound the difference between 4 KiB and 64 KiB page budgets](#allowing-whole-wasm-pages) for cumulative host growth.
 - [x] [Compute finite MIR trees](#computing-finite-mir-executions) and replay the compiled creation, inspection and drop of an empty vector.
 - [x] [Check heap memory between moves](#checking-heap-memory-between-moves) and replay allocation, dereference and drop of a box.
+- [x] Replay vector growth and drop, including discovery of [widening multiplication helpers](#checking-integer-operations).
 - [ ] Prove the higher-level heap allocator correct for arbitrary request sequences.
 - [x] [Observe the whole pure execution](#observing-the-full-execution) through one fair MIR run for every nondecreasing, unbounded sampling of the Wasm machine.
 - [x] [Prove silent divergence](#proving-silent-divergence) for productive serial invariants, including replayed cycles with branching, calls and live memory.

@@ -1,0 +1,76 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The two results of the widening helper arrive high word first on
+-- the Wasm operand stack. Check them before the caller drops either.
+from Prim.Native.Nat use zero, suc, ℕ, ◌%◌, ◌*◌, ◌/◌, ◌<◌
+from RattleIntegers.Integer use ltb_ℤ, pos
+from RattleLanguage.Operators use binary_value, clamp
+from RattleLanguage.Syntax use mul, saturating, u64
+from RattleLanguage.Value use fits, int
+from RattleWasm.Machine use Frame, Image, Stack, Store, active, run
+from RattleWasm.Module use
+    const64, local_get, local_set, local_tee, ne64, return, select, unreachable
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, ◌≡◌
+
+abbrev pub product_result : ℕ → ℕ → ℕ → Stack → Stack → Bool
+product_result product top bottom [ hi, lo ] [ sp, base ] =
+    eqb hi (product / 18446744073709551616)
+    && eqb lo (product % 18446744073709551616)
+    && eqb sp top
+    && eqb base bottom
+product_result _ _ _ _ _ = false
+
+abbrev selected : ℕ → ℕ → ℕ
+selected hi lo = cond (eqb (cond (eqb hi 0) 0 1) 0) lo 18446744073709551615
+
+saturates : (p hi lo : ℕ)
+    → hi ≡ p / 18446744073709551616
+    → lo ≡ p % 18446744073709551616
+    → (selected hi lo < 18446744073709551616) × (clamp u64 (pos p) ≡ pos (selected hi lo))
+saturates p zero lo high low =
+    let ok : fits u64 (pos p) ≡ true = grind_qf only high in
+    (omega only low, rw ok (ap pos (omega only (high, low))))
+saturates p (suc n) lo high low =
+    let overflow : fits u64 (pos p) ≡ false = grind_qf only high in
+    let nonnegative : ltb_ℤ (pos p) (pos 0) ≡ false = grind_qf in
+    let positive : eqb (suc n) 0 ≡ false = grind_qf in
+    rw (positive, overflow, nonnegative) (omega, refl)
+
+-- The actual suffix of the two-argument saturating wrapper.
+abbrev pub suffix : ℕ → ℕ → Frame
+suffix a b = record {
+  code = [ local_set 3, local_set 2, local_get 3, const64 0, ne64, local_set 4,
+      const64 18446744073709551615, local_get 2, local_get 4, select, local_tee 5, return,
+      unreachable ];
+  stack = [];
+  locals = [ a, b, 0, 0, 0, 0 ];
+  results = 1;
+  labels = [];
+}
+
+-- Include the helper's return itself. The saved locals and labels of
+-- that frame, the store, and the outer continuation are arbitrary.
+pub saturating_product : (a b top bottom hi lo sp base : ℕ)
+    → product_result (a * b) top bottom [ hi, lo ] [ sp, base ] ≡ true
+    → (n : ℕ) × (n < 18446744073709551616)
+      × (binary_value (mul saturating) (int u64 (pos a)) (int u64 (pos b)) ≡ some (int u64 (pos n)))
+      × ((image : Image) (st : Store) (helper outer : Frame) (back : List Frame)
+          → run image 13 (
+              active
+                (record st { globals = [ sp, base ] })
+                (record helper { code = return ∷ helper.code; stack = [ hi, lo ]; results = 2 })
+                (suffix a b ∷ outer ∷ back))
+            ≡ active
+                (record st { globals = [ top, bottom ] })
+                (record outer { stack = n ∷ outer.stack })
+                back)
+saturating_product a b top bottom hi lo sp base checked =
+    let rule = saturates (a * b) hi lo (grind_qf only checked) (grind_qf only checked) in
+    let restored : sp ≡ top = grind_qf only checked in
+    let lower : base ≡ bottom = grind_qf only checked in
+    (selected hi lo, rule.0, ap (λ z. some (int u64 z)) rule.1,
+      λ _ _ _ _ _. rw (restored, lower) refl)
