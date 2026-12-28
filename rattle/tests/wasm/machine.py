@@ -1773,6 +1773,45 @@ def check_application(theory):
         print("AnTT rejected a changed application body, checksum and entry name.")
 
 
+def check_linked_units():
+    cases = [
+        ("static", 512, 3, ["--expect", "42"]),
+        ("static_record", 512, 3, ["--expect", "42"]),
+        ("static_loop", 32, 1, ["--cycle", "9", "2"]),
+        ("tree", 48, 0, ["--overflow", "--summarize", "--fuel", "78"]),
+        ("pages", 512, 0, ["--expect", "42", "--growth-bytes", "65536", "--growth-budget", "wasm",
+                           "--fuel", "964"]),
+    ]
+    with tempfile.TemporaryDirectory() as work:
+        folder = Path(work)
+        (folder / "BUILD.bazel").write_text("".join(
+            f'rattle_binary(name = "{name}", root = "{name}.rt")\n' for name, *_ in cases))
+        for name, stack, count, flags in cases:
+            target = f"{folder}:{name}"
+            module = folder / f"{name}.wasm"
+            options = ["--stack-size", str(stack), "--link-units", *flags]
+            (folder / f"{name}.rt").write_bytes((ROOT / f"tests/wasm/replay_{name}.rt").read_bytes())
+            verify_module("verify-mir", target, module, *options)
+            check_ordinary(module, stack, target)
+            report = json.loads(module.with_suffix(".wasm.proof.json").read_bytes())
+            if (report.get("linked_mir_units") != [f"{name}.mir"] or report.get("linked_declarations") != count
+                    or "native_inherits {κ μ} : Native.Inherits " not in report["certificate"]
+                    or report.get("application_contract_checked") or report["source_contracts_checked"]):
+                raise SystemExit(f"wrong linked scope for {name}")
+            if name == "static_record":
+                # The unit also defines an impl missing from the projection.
+                if "projected_impls" in report or report["projected_types"] != 1:
+                    raise SystemExit("expected an extra impl outside the projection")
+                verify_module("recheck-mir", target, module, *options)
+            if "--cycle" in flags:
+                check_silence(module, None, 9, 2)
+            elif "--overflow" in flags:
+                check_modes(module, 134, trap=True)
+            else:
+                check_modes(module, 42, trap=False)
+            print(f"Checked the linked MIR for {name} with {count} declaration(s).")
+
+
 def check_native_contract(theory):
     with tempfile.TemporaryDirectory() as work:
         folder = Path(work)
@@ -1813,7 +1852,8 @@ fn main() -> u8 {
         lines = [next(row for row in item["certificate"].splitlines() if row.startswith("dependencies = "))
                  for item in (report, json.loads(evidence.read_bytes()))]
         (theory / "Lib.antt").write_text(report["certificate"].replace(*lines))
-        reference.expect_failure(theory, "included", "native_observation", branches={"kept": "included"})
+        reference.expect_failure(theory, "included", "native_inherits", "kept",
+                                 branches={"native_observation": "included"})
 
         # A guard refusal satisfies the resource part of the contract. The
         # MIR proof still has to compute the right return byte independently.
@@ -2775,6 +2815,7 @@ def main(theory):
     check_aggregates(theory)
     check_widths(theory)
     check_application(theory)
+    check_linked_units()
     check_native_contract(theory)
     check_replays(theory)
     check_overflows(theory)

@@ -6,6 +6,7 @@ from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌<◌
 from RattleBehavior.Behavior use Source, StartsIn
 from RattleDenotation.Context use type_layout
 from RattleDenotation.Program use Program
+from RattleGuarantees.Crates use with_id
 from RattleLanguage.Options use bind, traverse
 from RattleLanguage.Syntax use Impl, Static, ThreadLocal, TypeDefinition
 from RattleLanguage.Target use x86_64
@@ -43,28 +44,30 @@ globals [] = []
 globals (global item ∷ rest) = item ∷ globals rest
 globals (_ ∷ rest) = globals rest
 
-abbrev definitions : List Item → ℕ → Option TypeDefinition
-definitions [] _ = none
-definitions (named index t ∷ rest) id = cond (eqb id index) (some t) (definitions rest id)
-definitions (_ ∷ rest) id = definitions rest id
+-- Use the native linker's lookup on each ordered list. Equality of the
+-- lists now suffices for equality of the entire declaration environment.
+abbrev definitions : List Item → List (ℕ × TypeDefinition)
+definitions [] = []
+definitions (named index t ∷ rest) = (index, t) ∷ definitions rest
+definitions (_ ∷ rest) = definitions rest
 
-abbrev impls : List Item → ℕ → Option Impl
-impls [] _ = none
-impls (implementation index item ∷ rest) id = cond (eqb id index) (some item) (impls rest id)
-impls (_ ∷ rest) id = impls rest id
+abbrev impls : List Item → List (ℕ × Impl)
+impls [] = []
+impls (implementation index item ∷ rest) = (index, item) ∷ impls rest
+impls (_ ∷ rest) = impls rest
 
-abbrev locals : List Item → ℕ → Option ThreadLocal
-locals [] _ = none
-locals (local index item ∷ rest) id = cond (eqb id index) (some item) (locals rest id)
-locals (_ ∷ rest) id = locals rest id
+abbrev locals : List Item → List (ℕ × ThreadLocal)
+locals [] = []
+locals (local index item ∷ rest) = (index, item) ∷ locals rest
+locals (_ ∷ rest) = locals rest
 
 abbrev pub attach : List Item → Source → Source
 attach items src = record src {
   program = record src.program {
     declarations = record src.program.declarations {
-      types = definitions items;
-      thread_locals = locals items;
-      impls = impls items;
+      types = with_id (definitions items);
+      thread_locals = with_id (locals items);
+      impls = with_id (impls items);
     };
     statics = globals items;
   };

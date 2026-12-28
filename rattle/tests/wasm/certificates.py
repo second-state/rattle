@@ -270,10 +270,14 @@ def exercise_replay(folder):
         total = "--prove-total" in options
         if (report.get("application_contract_checked", False) is not total
                 or ("verified : Native.Verified " in report["certificate"]) != total
-                or ("kept : Contract.Every " in report["certificate"]) != total
-                or ("native_observation : " in report["certificate"]) != total):
+                or ("kept : Contract.Every " in report["certificate"]) != total):
             raise SystemExit(f"bad native contract check for {source}")
-        unit = "--check-unit" in options or total
+        linked = "--link-units" in options or total
+        if (("linked_mir_units" in report) != linked or ("linked_declarations" in report) != linked
+                or ("native_inherits {κ μ} : Native.Inherits " in report["certificate"]) != linked
+                or ("native_observation : " in report["certificate"]) != linked):
+            raise SystemExit(f"bad native link check for {source}")
+        unit = "--check-unit" in options or linked
         if (report.get("application_functions_checked", False) is not unit
                 or ("matches : Application.Checked " in report["certificate"]) != unit
                 or ("application_observation : " in report["certificate"]) != unit):

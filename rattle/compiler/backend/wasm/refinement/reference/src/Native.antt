@@ -6,10 +6,11 @@ from Prim.Native.Nat use ℕ, ◌<◌
 from Rattle.codegen.specs.Program use code_of
 from RattleBehavior.Behavior use Behavior, Source
 from RattleDenotation.Program use Program
-from RattleGuarantees.Crates use CrateCode
+from RattleGuarantees.Crates use CrateCode, all_code
+from RattleGuarantees.Guarantee use Claim
 from RattleGuarantees.Typed use
-    AreTyped, CrateHeaders, CrateIsTyped, ItemHeader, ProgramIsTyped, next_crate, no_crates,
-    own_headers
+    AreTyped, CrateHeaders, CrateIsTyped, ItemHeader, ProgramIsTyped, has_distinct_ids, next_crate,
+    no_crates, own_headers
 from RattleGuarantees.Verified use IsVerified
 from RattleIntegers.Integer use pos
 from RattleLanguage.Options use repeat
@@ -26,6 +27,7 @@ use RattleWasm.Pure
 use RattleWasm.PureRun
 from RattleWasmReference use reference
 from RattleWasmReference.Application use Checked, Read, decode
+from std.Bool use true
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Option use none, some
 from std.Path use ◌≡◌
@@ -101,22 +103,30 @@ mod _ (raw : Bytes) (deps : List Bytes) where
   pub contains : {name : Bytes} {main : ℕ} {entries : Table} {src : Source}
       → Checked raw name main entries src
       → ReadAll deps
+      → has_distinct_ids (all_code crates) ≡ true
       → src.program.declarations ≡ program.declarations
       → src.program.statics ≡ program.statics
       → Covers reference entries program
       → Contains src.program program
-  contains {entries = entries} checks _ same ordered rows = record {
+  contains {entries = entries} checks _ _ same ordered rows = record {
     declarations = same;
     statics = ordered;
     functions =
         λ id f found. includes reference entries program rows id f (rw checks.functions at found);
   }
 
-  pub keeps : {src : Source} {main : ℕ} {whole : Behavior} {n : ℕ}
-      → Contract.Inherits {0, 0} src main whole
+  -- The observation can be used with any verified contract of these
+  -- crates, independently of how the caller obtains that verdict.
+  abbrev pub Inherits {κ μ} : ℕ → Behavior → Type ((κ ⊔ μ) + 1)
+  Inherits main whole =
+      (claim : Claim {κ, μ})
+      → IsVerified x86_64 declarations.limits (λ _. none) Contract.bare_loader crates main
+          (λ _. claim)
+      → Contract.Every claim whole
+
+  pub inherit {κ μ} : {src : Source} {main : ℕ} {whole : Behavior}
+      → Contract.Inherits {κ, μ} src main whole
       → Contains src.program program
-      → Verified main n
-      → Contract.Every (Pure.promise n) whole
-  keeps {n = n} inherit inside proof =
-      Contract.verified inherit x86_64 declarations.limits (λ _. none) crates inside
-        (Pure.promise n) proof
+      → Inherits {κ, μ} main whole
+  inherit transfer inside =
+      Contract.verified transfer x86_64 declarations.limits (λ _. none) crates inside

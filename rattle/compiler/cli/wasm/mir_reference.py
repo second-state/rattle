@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check the scalar decoder against the compiler's own AnTT specifications."""
 
+from io import BytesIO
 import json
 from pathlib import Path
 import shutil
@@ -96,6 +97,33 @@ def payload(path):
     if rest[offset:offset + 4] != (128).to_bytes(4, "little") or len(rest) < offset + 12 + 11:
         raise ValueError("invalid application MIR limits or truncated payload")
     return rest[offset + 12:]
+
+
+def declarations(payload):
+    """Propose packed rows in linker order. AnTT checks both parsers and the full linked program."""
+    data = BytesIO(payload[:-8])
+
+    def take(size):
+        chunk = data.read(size)
+        if len(chunk) != size:
+            raise ValueError("truncated MIR item")
+        return chunk
+
+    def count():
+        first = take(1)[0]
+        return first if first < 255 else int.from_bytes(take(4), "little")
+
+    def rows():
+        # UnitNamed stores an ItemId, a compact name and a length-prefixed body.
+        for _ in range(count()):
+            key = int.from_bytes(take(8), "little")
+            take(count())
+            size = take(4)
+            yield key, size + take(int.from_bytes(size, "little"))
+
+    for _ in rows():  # Skip the function table.
+        pass
+    yield from rows()
 
 
 def alignment(table):

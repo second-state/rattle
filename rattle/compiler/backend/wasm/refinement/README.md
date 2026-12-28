@@ -266,6 +266,14 @@ The unit’s functions take precedence over the projection. The proof checks eve
 
 Imported functions still use their projected definitions. The unit parser reads all declarations, but the observation uses the projection’s type, impl, thread-local and static declarations. This check alone does not establish a link of every dependency or verify source contracts.
 
+### Linking local MIR units
+
+`--link-units` includes the checks from `--check-unit`. It also checks the application and all dependencies freshly compiled by `wasm.sh` in dependency order. The report lists these files in `linked_mir_units`. Prebuilt libraries such as `core` and `wasi` are outside this list. Each projected function and declaration must be defined in the local units. Use a self-contained `FOLDER:NAME` target. A standalone `.rt` file normally brings in a default allocator that needs library definitions.
+
+[Native.antt](reference/src/Native.antt) parses the checksummed units and links the compiler’s [`code_of`](../../codegen/specs/Program.antt) results. The driver proposes all local declarations in that order. AnTT checks them against both the packed declaration format and the linked program. The native lookup supplies types, impls and thread locals. The native ordering of statics fixes their MIR block IDs. Wasm addresses still come from placement hints keyed by ID. The loader, disjointness and initial byte checks use the resulting memory from the beginning of replay. `linked_declarations` includes declarations outside the projection.
+
+`native_observation` checks the same execution against this link for exit, stack refusal, silent divergence and metered growth. `native_inherits` accepts a native `IsVerified` proof for those exact crates and entry under the bare loader. This step is conditional. The [tests](../../../../tests/wasm/machine.py) cover multiple statics in a different discovery order, an extra impl outside the projection, a loop reading a static, an overflowing recursive call and a page mapping.
+
 ### Inheriting a verified MIR contract
 
 Each execution replay certificate also includes `inherits` and sets `conditional_contract_transfer_checked`. [Contract.antt](src/Contract.antt) fixes the entry ID, the absence of loader inputs and the observed Wasm behavior. Given a larger MIR program satisfying `Contains` and a proof of [`IsCorrect`](../../../../logic/guarantees/src/Guarantee.antt) for its `main`, every nondecreasing, unbounded sampling keeps these properties.
@@ -287,13 +295,13 @@ Exact and whole-page budgets have identical statuses and call traces. Map refusa
 
 `--expect` states the observed Wasm exit. `--prove-total BYTE` independently proves a fixed contract for the linked MIR. The program performs no system calls, never panics, terminates under fair scheduling and returns that byte on success. A stack or table reservation may fail. For example, `--overflow --prove-total 42` requires both a Wasm guard refusal and a proof that a successful MIR return would be 42. A silent infinite execution contradicts totality.
 
-[Native.antt](reference/src/Native.antt) applies the compiler’s [`code_of`](../../codegen/specs/Program.antt) to each checksummed local unit in dependency order. The proof uses the native linker and checks the entry, every projected function, declarations and ordered statics. It proposes signatures with type parameters and makes earlier headers available to later crates. The native checker verifies all bodies and header agreement, including definitions outside the observed path.
+This option includes `--link-units`. [Native.antt](reference/src/Native.antt) proposes signatures with type parameters and makes earlier headers available to later crates. The native checker verifies all bodies and header agreement, including definitions outside the observed path.
 
 [PureRun.antt](src/PureRun.antt) computes a route through calls, frame and table reservations, loop iterations and returns. Each step uses the actual denotation and caller continuation. A loop step has one legal choice. The evaluator rejects unresolved choices, memory and host requests, suspended subtrees and exhausted fuel. `--fuel` bounds this search separately from the Wasm replay.
 
 [Pure.antt](src/Pure.antt) checks every possible MIR scheduling step against the remaining route. A pause preserves the rank, each scheduled step decreases it and a refused reservation ends the run. Fairness rules out endless pauses. This gives native `IsVerified` under the bare loader. `kept` transfers that proof to every allowed sampling of the checked module.
 
-Use a `FOLDER:NAME` target with self-contained local MIR and no statics. The single-file driver normally adds the standard allocator and its static heap. Prebuilt library units such as `core` and `wasi` remain outside the linked program. All projected definitions must be present in the local units. The report lists them in `linked_mir_units`, sets `application_contract_checked` and records `total_return`. This contract is independently derived from MIR. `source_contracts_checked` stays false.
+The totality proof currently requires a program with no statics. The report sets `application_contract_checked` and records `total_return`. This contract is independently derived from MIR. `source_contracts_checked` stays false.
 
 The [integration test](../../../../tests/wasm/machine.py) checks a two-crate loop with a generic call and recursion. Changing a dependency to return the same byte by a different path invalidates the link. A second check rejects a false return contract even when the Wasm run ends at a stack guard.
 
@@ -1013,6 +1021,7 @@ All checks assume a single thread with no foreign code or input. Replay supports
 - [x] [Transfer a linked MIR contract](#inheriting-a-verified-mir-contract) to every sampling of a silent replay, given native correctness for the same entry.
 - [x] [Prove the projected constant entry's contract](#check-a-constant-return) with the native MIR type checker and all-schedules semantics.
 - [x] [Check the application unit](#checking-the-application-unit) and transfer replay to its complete function table with projected imports.
+- [x] [Link local MIR units](#linking-local-mir-units) with their full declarations and native static order for every replay outcome.
 - [x] [Prove total contracts for pure linked MIR](#proving-a-total-contract-for-linked-mir), including calls between crates, finite loops and recursion.
 - [ ] **Link source contracts and whole-program proofs.** Match a specific verified source build to the entry projection, account for additional declarations and statics, and consume its native verdict.
 
