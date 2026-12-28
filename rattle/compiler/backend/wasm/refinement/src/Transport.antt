@@ -1,0 +1,269 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A closed projection can omit functions linked into the full program.
+-- A successful simulation cannot have entered any omitted definition.
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from RattleDenotation.Operations use Invocation, call, for_frame, reserve
+from RattleDenotation.Platform use Event
+from RattleDenotation.Program use Program, enter, no_foreign_code
+from RattleLanguage.Syntax use AbortKind, Function
+from RattleMachine.Fairness use missed_writes
+from RattleMachine.Machine use
+    State, StepBy, aborted, calls_platform, cleans_up, exhausts, faulted, halted, halts, is_asleep,
+    misuses_platform, moves, performs, running, schedules, spawn_fails, spawns, violates
+from RattleMachine.Thread use
+    Caller, Computation, Thread, at_node, calls, chooses, reserves, returns
+from RattleMachine.World use World
+from RattleMemory.Result use done as completed, undefined
+from RattleTrees.Node use fault, op
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use root
+from RattleWasm.Serial use BatchFor, TraceMode, cons, one, turn
+from RattleWasm.Simulation use Move, compose, schedule
+from std.Bool use false
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+-- A missing definition in a standalone program reserves a frame and
+-- then faults. Even the alternative refusal cannot lead to a return.
+pub data Lost : State → Type 0 where
+  failed : {trace : List Event} → Lost (halted faulted trace)
+  refused : {kind : AbortKind} {trace : List Event} → Lost (halted (aborted kind) trace)
+  stuck : {ks : List Caller} {w : World} → Lost (running [ at_node fault ks ] w)
+  pending : {ks : List Caller} {w : World} {k : Unit {0} → Computation}
+      → root (k tt) ≡ fault
+      → Lost (running [ at_node (op (inl (reserve for_frame)) k) ks ] w)
+
+abbrev pub Viable : State → Type 0
+Viable m = Lost m → ⊥
+
+stays : {p : Program} {t : Thread} {w : World} {after : State}
+    → Lost (running [ t ] w)
+    → StepBy p [ t ] w 0 t after
+    → Lost after
+stays (pending bad) (moves (reserves _ k ks)) = rw bad stuck
+stays (pending _) (exhausts _ _) = refused
+stays stuck (exhausts _ bad) = absurd (none-ne-some _ bad)
+stays stuck (halts _ end proof) = let same : faulted ≡ end = grind_qf only proof in rw⁻¹ same failed
+stays (pending _) (halts _ _ bad) = absurd (none-ne-some _ bad)
+stays stuck (moves bad) = elim bad [ ]
+
+-- Match the declarations and every existing function, while permitting
+-- additional definitions at all other ids. The system call and foreign
+-- tables of the larger program are unrestricted.
+pub record Contains (p q : Program) : Type 0 where
+  pub declarations : p.declarations ≡ q.declarations
+  pub statics : p.statics ≡ q.statics
+  pub functions : (id : ℕ) (f : Function) → p.functions id ≡ some f → q.functions id ≡ some f
+
+-- If the call was missing, the continuation under its frame reservation
+-- can change. The caller stack, world and reservation itself cannot.
+pub data Related : State → State → Type 0 where
+  intact : {m : State} → Related m m
+  changed : {ks : List Caller} {w : World} {k next : Unit {0} → Computation}
+      → root (k tt) ≡ fault
+      → Related
+          (running [ at_node (op (inl (reserve for_frame)) k) ks ] w)
+          (running [ at_node (op (inl (reserve for_frame)) next) ks ] w)
+
+pub data Fault : State → Type 0 where
+  ended : {trace : List Event} → Fault (halted faulted trace)
+  broken : {ks : List Caller} {w : World} → Fault (running [ at_node fault ks ] w)
+
+abbrev pub Safe : State → Type 0
+Safe m = Fault m → ⊥
+
+safe : {m : State} → Viable m → Safe m
+safe ok ended = ok failed
+safe ok broken = ok stuck
+
+back : {p : Program} {t : Thread} {w : World} {after : State}
+    → StepBy p [ t ] w 0 t after
+    → Safe after
+    → Safe (running [ t ] w)
+back (exhausts _ bad) _ broken = absurd (none-ne-some _ bad)
+back (halts _ end proof) ok broken =
+    let eq : faulted ≡ end = grind_qf only proof in ok (rw⁻¹ eq ended)
+back (moves bad) _ broken = elim bad [ ]
+back _ _ bad = elim bad [ ]
+
+-- Every replacement enters through the same reservation, even
+-- if the added function is foreign or its arguments would be ill-typed.
+reserves_first : (p : Program) (fn : Invocation)
+    → (k : Unit {0} → Computation) × root (enter p fn) ≡ op (inl (reserve for_frame)) k
+reserves_first p (call c args output) = go (p.functions c.id) refl
+  where
+    go : (f : Option Function)
+        → p.functions c.id ≡ f
+        → (k : Unit {0} → Computation) × root (enter p (call c args output))
+            ≡ op (inl (reserve for_frame)) k
+    go (some f) ok = rw ok (_, root-node _)
+    go none ok = rw ok (_, root-node _)
+
+-- An extension preserves defined system calls. A missing MIR function
+-- may be filled freely if its old foreign implementation always faults.
+-- Other foreign implementations remain available at the same IDs.
+pub record Compatible (p q : Program) : Type 0 where
+  pub contains : Contains p q
+  pub foreign : (id : ℕ)
+      → p.functions id ≡ none
+      → (p.foreign id ≡ no_foreign_code id)
+        ⊎ ((q.functions id ≡ none) × (p.foreign id ≡ q.foreign id))
+  pub system :
+      (name : String) → (p.system_calls name ≡ none) ⊎ (p.system_calls name ≡ q.system_calls name)
+
+pub standalone : {p q : Program}
+    → Contains p q
+    → p.foreign ≡ no_foreign_code
+    → ((name : String) → p.system_calls name ≡ none)
+    → Compatible p q
+standalone ext closed pure = record {
+  contains = ext;
+  foreign = λ id _. inl λ i. closed i id;
+  system = λ name. inl (pure name);
+}
+
+mod _ {p q : Program} (ext : Compatible p q) where
+  called : (fn : Invocation) (k : Caller) (ks : List Caller) (w : World)
+      → Related
+          (running [ at_node (root (enter p fn)) (k ∷ ks) ] w)
+          (running [ at_node (root (enter q fn)) (k ∷ ks) ] w)
+  called (call c args output) k ks w = check (p.functions c.id) refl
+    where
+      check : (found : Option Function)
+          → p.functions c.id ≡ found
+          → Related
+              (running [ at_node (root (enter p (call c args output))) (k ∷ ks) ] w)
+              (running [ at_node (root (enter q (call c args output))) (k ∷ ks) ] w)
+      check (some f) ok =
+          rw (ok, ext.contains.functions c.id f ok, ext.contains.declarations) intact
+      check none missing = elim (ext.foreign c.id missing) [
+        | inl closed ↦
+            let absent : root (enter p (call c args output))
+                ≡ op (inl (reserve for_frame)) (λ _. no_foreign_code c.id args output) =
+              rw (missing, closed) (root-node _) in
+            rw (absent, (reserves_first q (call c args output)).1) (changed (root-node _))
+        | inr kept ↦ rw (missing, kept.0, kept.1) intact
+      ]
+
+  transfer :
+      {t : Thread} {w : World} {after : State} (awake : is_asleep w 0 ≡ false)
+      (action : StepBy p [ t ] w 0 t after)
+      → Safe after
+      → (b : State) × Related after b
+        × (tick : StepBy q [ t ] w 0 t b) × missed_writes (schedules [ t ] w 0 t refl awake tick)
+            ≡ missed_writes (schedules [ t ] w 0 t refl awake action)
+  transfer _ (moves (chooses a k ks x)) _ = (_, intact, moves (chooses a k ks x), refl)
+  transfer _ (moves (reserves r k ks)) _ = (_, intact, moves (reserves r k ks), refl)
+  transfer {w = w} _ (moves (calls fn k ks)) _ = (_, called fn k ks w, moves (calls fn k ks), refl)
+  transfer _ (moves (returns v k ks)) _ = (_, intact, moves (returns v k ks), refl)
+  transfer _ (halts t o ok) _ = (_, intact, halts t o ok, refl)
+  transfer _ (performs r k ks choice v after ok) _ =
+      (_, intact, performs r k ks choice v after (rw⁻¹ ext.contains.declarations ok), refl)
+  transfer _ (violates _ _ _ _ _) ok = absurd (ok ended)
+  transfer _ (calls_platform name args k ks junk it after ok) _ = elim (ext.system name) [
+    | inl absent ↦ absurd (impossible (rw absent at ok))
+    | inr kept ↦ (_, intact,
+        calls_platform name args k ks junk it after (rw⁻¹ (kept, ext.contains.declarations) ok),
+        refl)
+  ]
+    where
+      impossible : {A : Type 0} {x : A} → undefined ≡ completed x → ⊥
+      impossible bad = grind_qf only bad
+  transfer _ (misuses_platform _ _ _ _ _ _) ok = absurd (ok ended)
+  transfer _ (exhausts t proof) _ = (_, intact, exhausts t proof, refl)
+  transfer _ (cleans_up v id o ok) _ = (_, intact, cleans_up v id o ok, refl)
+  transfer _ (spawns fn k ks) _ = (_, intact, spawns fn k ks, refl)
+  transfer _ (spawn_fails fn k ks) _ = (_, intact, spawn_fails fn k ks, refl)
+
+  unchanged : {a b : State} → Viable a → Related a b → a ≡ b
+  unchanged _ intact = refl
+  unchanged ok (changed bad) = absurd (ok (pending bad))
+
+  pub lift : {a b : State} → Move p a b → Viable b → Viable a × Move q a b
+  lift (schedule awake action) ok =
+      let it = transfer awake action (safe ok) in
+      (λ bad. ok (stays bad action), rw (unchanged ok it.1) (schedule awake it.2))
+  lift (compose first more) ok =
+      let tail = lift more ok in let head = lift first tail.0 in (head.0, compose head.1 tail.1)
+
+  -- Preserve which writes are passed over, for both finite ledgers
+  -- and fair infinite runs.
+  pub batch : {mode : TraceMode} {a b : State}
+      → BatchFor mode p a b
+      → Viable b
+      → Viable a × BatchFor mode q a b
+  batch (one (turn quiet awake action clean)) ok =
+      let it = transfer awake action (safe ok) in
+      (λ bad. ok (stays bad action),
+        rw (unchanged ok it.1) (one (turn quiet awake it.2 (it.3 ∙ clean))))
+  batch (cons (turn quiet awake action clean) more) ok =
+      let tail = batch more ok in
+      let it = transfer awake action (safe tail.0) in
+      let first = turn quiet awake it.2 (it.3 ∙ clean) in
+      (λ bad. tail.0 (stays bad action), cons first (rw⁻¹ (unchanged tail.0 it.1) tail.1))
+
+  -- In a refusal path a missing definition may be the very last call.
+  -- If its frame is granted, the old continuation would fault. Thus
+  -- only the refusal itself can follow a changed reservation.
+  changed_step : {w : World} {ks : List Caller} {k next : Unit {0} → Computation} {b : State}
+      → root (k tt) ≡ fault
+      → (awake : is_asleep w 0 ≡ false)
+      → let t = at_node (op (inl (reserve for_frame)) k) ks in
+        StepBy p [ t ] w 0 t b
+        → Safe b
+        → (y : State) × Related b y
+          × Move q (running [ at_node (op (inl (reserve for_frame)) next) ks ] w) y
+  changed_step bad _ (moves (reserves _ k ks)) ok = absurd (ok (rw bad broken))
+  changed_step _ awake (exhausts _ proof) _ = (_, intact, schedule awake (exhausts _ proof))
+  changed_step _ _ (halts _ _ bad) _ = absurd (none-ne-some _ bad)
+
+  step_related : {x b : State} {t : Thread} {w : World}
+      → Related (running [ t ] w) x
+      → (awake : is_asleep w 0 ≡ false) → StepBy p [ t ] w 0 t b
+      → Safe b
+      → (y : State) × Related b y × Move q x y
+  step_related intact awake action ok =
+      let it = transfer awake action ok in (it.0, it.1, schedule awake it.2)
+  step_related (changed bad) awake action ok = changed_step bad awake action ok
+
+  pub advance : {a b : State}
+      → Move p a b
+      → Safe b
+      → Safe a × ((x : State) → Related a x → (y : State) × Related b y × Move q x y)
+  advance (schedule awake action) ok = (back action ok, λ _ r. step_related r awake action ok)
+  advance (compose first more) ok =
+      let tail = advance more ok in
+      let head = advance first tail.0 in
+      (head.0,
+        λ x r.
+          let left = head.1 x r in
+          let right = tail.1 left.0 left.1 in (right.0, right.1, compose left.2 right.2))
+
+-- Even the longest path from a lost state stops after two turns.
+-- Three nonempty moves suffice to rule it out without inspecting any
+-- particular loop or imposing a finite bound on the whole execution.
+mod _ {p : Program} where
+  live : {b : State} {o : RattleMachine.Machine.Outcome} {trace : List Event}
+      → Move p (halted o trace) b
+      → ⊥
+  live (compose first _) = live first
+
+  two : {a b c : State} → Move p a b → Move p b c → Safe a
+  two (compose first rest) more bad = two first (compose rest more) bad
+  two (schedule _ (exhausts _ bad)) _ broken = absurd (none-ne-some _ bad)
+  two (schedule _ (halts _ _ _)) more broken = live more
+  two (schedule _ (moves bad)) _ broken = elim bad [ ]
+  two (schedule _ _) _ bad = elim bad [ ]
+
+  pub three : {a b c d : State} → Move p a b → Move p b c → Move p c d → Viable a
+  three (compose first rest) more last bad = three first (compose rest more) last bad
+  three (schedule _ (exhausts _ _)) more _ _ = live more
+  three (schedule _ (halts _ _ _)) more _ _ = live more
+  three (schedule _ (moves bad)) _ _ stuck = elim bad [ ]
+  three (schedule _ (moves (reserves _ k ks))) more last (pending bad) =
+      two more last (rw bad broken)
+  three (schedule _ _) _ _ bad = elim bad [ ]

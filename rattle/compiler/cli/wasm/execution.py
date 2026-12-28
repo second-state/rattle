@@ -526,12 +526,16 @@ def mapping_check(args, expected, growth):
     {proof}"""
 
 
+def page_basis(growth_budget):
+    return "PageBudget.host_pages" if growth_budget == "wasm" else "PageBudget.exact"
+
+
 def refusal_claim(module, table, stack, expected, sizes, *, growth=0, growth_budget="mir",
                   statics=None, budget=512, binary=None):
     entry, main, _, header, pages, loaded = static_input(
         module, table, statics or {}, stack, binary=binary, watch_maps=True)
     args = f"entries {main} {stack} items"
-    basis = "PageBudget.host_pages" if growth_budget == "wasm" else "PageBudget.exact"
+    basis = page_basis(growth_budget)
     return """use RattleWasm.PageBudget
 use RattleWasm.Refusal
 from RattleWasm.ReplayMir use tracing
@@ -1002,18 +1006,25 @@ def parse_outcome(parser, argv=None):
     return args
 
 
-def extension_claim(claim, main, stack, declarations):
-    """Transport a returning certificate to a larger program with the same declarations and statics."""
+def extension_claim(claim, main, stack, declarations, outcome="exited", growth_budget=None):
+    """Preserve the selected observation and ledger when linking additional MIR functions."""
+    theorem = {"exited": "linkable", "stack_overflow": "overflow", "diverges": "diverging"}[outcome]
+    target = "Extension.Linkable"
+    machine = "program launch"
+    if growth_budget is not None:
+        theorem = "growth"
+        target = f"Extension.Metered {page_basis(growth_budget)}"
+        machine = "program page_mapper launch"
     source = f"(compiler_source entries {main} {stack})"
-    if declarations:
+    if declarations or growth_budget is not None:
         source = f"(Statics.attach items {source})"
-        proof = f"""subst (λ base. Extension.Linkable (Statics.attach items base) program launch)
+        proof = f"""subst (λ base. {target} (Statics.attach items base) {machine})
     (Reference.same_source entries {main} {stack} aligned)
-    (Extension.linkable certificate refl (λ _. refl))"""
+    (Extension.{theorem} certificate refl (λ _. refl))"""
     else:
-        proof = "Extension.linkable certificate.refines refl (λ _. refl)"
+        proof = f"Extension.{theorem} certificate.refines refl (λ _. refl)"
     return "use RattleWasm.Extension\n" + claim + f"""
-linkable : Extension.Linkable {source} program launch
+linkable : {target} {source} {machine}
 linkable = {proof}
 """
 
@@ -1088,11 +1099,10 @@ def certify(candidate, module, stack, options):
         summary = f"exit {args.expect}"
         if args.growth_bytes is not None:
             summary += f", {args.growth_bytes} growth bytes ({args.growth_budget} budget)"
-        else:
-            claim = extension_claim(claim, next(iter(table)), stack, declarations)
-            modules.add("RattleWasm.Extension")
-            required.add("linkable")
-            details["function_extensions_checked"] = True
+    claim = extension_claim(claim, next(iter(table)), stack, declarations, details["outcome"], args.growth_budget)
+    modules.update({"RattleWasm.Extension", "RattleWasm.Transport"})
+    required.add("linkable")
+    details["function_extensions_checked"] = True
     theory = reference.prepare(work / "execution")
     verdict = validate_claim(theory, candidate, claim, modules, required)
     return verdict, claim, details, summary

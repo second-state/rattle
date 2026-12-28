@@ -128,10 +128,14 @@ def main():
                                       "RattleWasm.Timeline", "RattleWasm.ReplayRange", "RattleWasm.Protected",
                                       "RattleWasm.Dirty", "RattleWasm.Delta", "RattleWasm.Incremental",
                                       "RattleWasm.PageBudget", "RattleWasm.Product", "RattleWasm.Link",
-                                      "RattleWasm.Extension"}
+                                      "RattleWasm.Extension", "RattleWasm.ExtensionCheck", "RattleWasm.Transport"}
     report = check(THEORY / "src", required, ROOT / "build/wasm/proofs/refinement.json")
     print(f"AnTT accepted {report['sums']['admitted']} declarations without holes or axioms.")
     check_reference()
+    reject_change("machine", "ExtensionCheck", "zero ↦ no_foreign_code 0",
+                  "zero ↦ foreign.foreign 0", "kept")
+    reject_change("machine", "ExtensionCheck", "functions = (complete 42 0).program.functions",
+                  "functions = (complete 42 0).program.functions; system_calls = λ _. none", "kept")
     reject_change("machine", "Machine", "(a + b) % 4294967296", "(a * b) % 4294967296", "addition")
     reject_change("machine", "Machine", "(a + b) % 18446744073709551616",
                   "(a * b) % 18446744073709551616", "dynamic_execution")

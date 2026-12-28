@@ -82,7 +82,9 @@ pub mod Serial
 pub mod Divergence
 pub mod Cycle
 pub mod Observation
+pub mod Transport
 pub mod Extension
+pub mod ExtensionCheck
 pub mod Refusal
 pub mod Timeline
 pub mod PageBudget

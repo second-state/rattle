@@ -197,6 +197,7 @@ earlier {p} {code} {after = after} {st = st} {f = f} {back = back} (suc n) ticks
 
 pub record OverflowFrom (src : Source) (first : State) (code : Image) (entry : Wasm) (ticks : ℕ)
     : Type 1 where
+  pub starts : StartsIn src first
   pub path : Path src.program code first entry
   pub at_guard : guard (run code ticks entry) ≡ true
   pub trapped_at : did_trap (run code (ticks + 7) entry) ≡ true
@@ -216,6 +217,7 @@ conclude_from src first code entry ticks began paired seen =
     let end : did_trap (run code (ticks + 7) entry) ≡ true =
       ap did_trap (run_after code ticks 7 entry) ∙ fires code (run code ticks entry) seen in
     record {
+      starts = began;
       path = paired;
       at_guard = seen;
       trapped_at = end;

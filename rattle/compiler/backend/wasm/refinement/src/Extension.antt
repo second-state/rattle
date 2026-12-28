@@ -4,45 +4,43 @@
 -- A successful simulation cannot have entered any omitted definition.
 from Prim.Native.Nat use zero, suc, ℕ
 from Prim.Native.String use String
-from RattleBehavior.Behavior use Source, StartsIn, as_loaded
+from RattleBehavior.Behavior use Behavior, Source, StartsIn, as_loaded
 from RattleDenotation.Context use Context
-from RattleDenotation.Operations use Invocation, call, for_frame, reserve
 from RattleDenotation.Platform use Event
-from RattleDenotation.Program use Program, enter, no_foreign_code
+from RattleDenotation.Program use Program, no_foreign_code
 from RattleLanguage.Bytes use Bytes
 from RattleLanguage.Layout use Layout
 from RattleLanguage.Options use bind
 from RattleLanguage.Syntax use
-    AbortKind, Constant, Constants, Function, Static, aggregate_constant, next_constant,
-    repeat_constant
+    Constant, Constants, Function, Static, aggregate_constant, next_constant, repeat_constant
 from RattleLanguage.Value use uninit
-from RattleMachine.Machine use
-    State, StepBy, aborted, calls_platform, cleans_up, exhausts, faulted, halted, halts,
-    misuses_platform, moves, performs, running, spawn_fails, spawns, violates
+from RattleMachine.Machine use State, halted, running
 from RattleMachine.Statics use
     Placement, add_statics, initial_memory, value_of_constant, values_of_constants
-from RattleMachine.Thread use
-    Caller, Computation, Thread, at_node, calls, chooses, reserves, returns
-from RattleMachine.World use World
 from RattleMemory.Memory use Memory
-from RattleMemory.Result use done as completed, undefined, ◌>>=◌
-from RattleTrees.Node use fault, op
-from RattleTrees.Proofs.Tree use root-node
-from RattleTrees.Tree use node, root
+from RattleMemory.Result use ◌>>=◌
 from RattleWasm.Command use ExecutionFrom
+from RattleWasm.Divergence use Diverges, Progress, progress
+from RattleWasm.Invariant use MemoryRelation
 from RattleWasm.Machine use
     Image, Outcome, State as Wasm, Store, active, exited, invalid, returned, run, steady, step,
     stopped
 from RattleWasm.Module use Bytes as Payload
 from RattleWasm.Observation use Refines, returns_from
 from RattleWasm.Packed use Table, lookup_with
+from RattleWasm.PageBudget use Basis, sample
+use RattleWasm.Refusal
+from RattleWasm.Serial use moves
 from RattleWasm.Simulation use
-    Exits, Matches, Move, Path, Simulation, allowed, compose, finish, schedule, segment,
-    simulate_path
+    Exits, Matches, Move, Path, Simulation, allowed, finish, segment, simulate_path
+use RattleWasm.Timeline
+from RattleWasm.Transport use
+    Related, Safe, Viable, advance, batch, changed, intact, lift, standalone, three
+pub from RattleWasm.Transport use Compatible, Contains
+use RattleWasm.Trap
 from native.Bool use eqb
 from std.Bool use Bool, false, true
 from std.List use List, [], ◌∷◌
-from std.Logic use inl
 from std.Option use Option, none, none-ne-some, some
 from std.Path use refl, subst, ◌≡◌
 
@@ -80,83 +78,7 @@ mod _ {src : Source} {code : Image} {entry : Wasm} (sim : Simulation src code en
       → Path src.program code sim.states.invariant.initial entry
   path fuel n end = follow fuel entry 0 _ n end sim.states.invariant.at_start
 
--- A missing definition in a standalone program reserves a frame and
--- then faults. Even the alternative refusal cannot lead to a return.
-data Lost : State → Type 0 where
-  failed : {trace : List Event} → Lost (halted faulted trace)
-  refused : {kind : AbortKind} {trace : List Event} → Lost (halted (aborted kind) trace)
-  stuck : {ks : List Caller} {w : World} → Lost (running [ at_node fault ks ] w)
-  pending : {ks : List Caller} {w : World} {k : Unit {0} → Computation}
-      → root (k tt) ≡ fault
-      → Lost (running [ at_node (op (inl (reserve for_frame)) k) ks ] w)
-
-abbrev Viable : State → Type 0
-Viable m = Lost m → ⊥
-
-stays : {p : Program} {t : Thread} {w : World} {after : State}
-    → Lost (running [ t ] w)
-    → StepBy p [ t ] w 0 t after
-    → Lost after
-stays (pending bad) (moves (reserves _ k ks)) = rw bad stuck
-stays (pending _) (exhausts _ _) = refused
-stays stuck (exhausts _ bad) = absurd (none-ne-some _ bad)
-stays stuck (halts _ end proof) = let same : faulted ≡ end = grind_qf only proof in rw⁻¹ same failed
-stays (pending _) (halts _ _ bad) = absurd (none-ne-some _ bad)
-stays stuck (moves bad) = elim bad [ ]
-
--- Match the declarations and every existing function, while permitting
--- additional definitions at all other ids. The system call and foreign
--- tables of the larger program are unrestricted.
-pub record Contains (p q : Program) : Type 0 where
-  pub declarations : p.declarations ≡ q.declarations
-  pub statics : p.statics ≡ q.statics
-  pub functions : (id : ℕ) (f : Function) → p.functions id ≡ some f → q.functions id ≡ some f
-
-mod _ {p q : Program} (ext : Contains p q) (closed : p.foreign ≡ no_foreign_code)
-    (pure : (name : String) → p.system_calls name ≡ none) where
-  called : (fn : Invocation) (k : Caller) (ks : List Caller) (w : World)
-      → Viable (running [ at_node (root (enter p fn)) (k ∷ ks) ] w)
-      → enter p fn ≡ enter q fn
-  called (call c args output) k ks w viable = check (p.functions c.id) refl
-    where
-      check : (found : Option Function)
-          → p.functions c.id ≡ found
-          → enter p (call c args output) ≡ enter q (call c args output)
-      check (some f) ok = rw (ok, ext.functions c.id f ok, ext.declarations) refl
-      check none missing =
-          let absent : root (enter p (call c args output))
-              ≡ op (inl (reserve for_frame)) (λ _. node fault) =
-            rw (missing, closed) (root-node _) in
-          absurd (viable (rw absent (pending (root-node _))))
-
-  transfer : {t : Thread} {w : World} {after : State}
-      → StepBy p [ t ] w 0 t after
-      → Viable after
-      → StepBy q [ t ] w 0 t after
-  transfer (moves (chooses a k ks x)) _ = moves (chooses a k ks x)
-  transfer (moves (reserves r k ks)) _ = moves (reserves r k ks)
-  transfer {w = w} (moves (calls fn k ks)) viable =
-      rw (called fn k ks w viable) (moves (calls fn k ks))
-  transfer (moves (returns v k ks)) _ = moves (returns v k ks)
-  transfer (halts t o ok) _ = halts t o ok
-  transfer (performs r k ks choice v after ok) _ =
-      performs r k ks choice v after (rw⁻¹ ext.declarations ok)
-  transfer (violates _ _ _ _ _) viable = absurd (viable failed)
-  transfer (calls_platform name _ _ _ _ _ _ ok) _ = absurd (impossible (rw (pure name) at ok))
-    where
-      impossible : {A : Type 0} {x : A} → undefined ≡ completed x → ⊥
-      impossible bad = grind_qf only bad
-  transfer (misuses_platform _ _ _ _ _ _) viable = absurd (viable failed)
-  transfer (exhausts _ _) viable = absurd (viable refused)
-  transfer (cleans_up v id o ok) _ = cleans_up v id o ok
-  transfer (spawns fn k ks) _ = spawns fn k ks
-  transfer (spawn_fails fn k ks) _ = spawn_fails fn k ks
-
-  lift : {a b : State} → Move p a b → Viable b → Viable a × Move q a b
-  lift (schedule awake turn) ok = (λ bad. ok (stays bad turn), schedule awake (transfer turn ok))
-  lift (compose one more) ok =
-      let tail = lift more ok in let head = lift one tail.0 in (head.0, compose head.1 tail.1)
-
+mod _ {p q : Program} (ext : Compatible p q) where
   viable_end : (m : State) (how : Outcome) → Matches m how → Viable m
   viable_end m (returned []) same = rw same λ bad. elim bad [ ]
   viable_end m (exited n) ok = rw ok.1 λ bad. elim bad [ ]
@@ -166,7 +88,7 @@ mod _ {p q : Program} (ext : Contains p q) (closed : p.foreign ≡ no_foreign_co
   extend_path {m = m} (finish {result = how} end) = (viable_end m how end, finish end)
   extend_path (segment mem move delay rest) =
       let tail = extend_path rest in
-      let head = lift move tail.0 in (head.0, segment mem head.1 delay tail.1)
+      let head = lift ext move tail.0 in (head.0, segment mem head.1 delay tail.1)
 
 -- Linking can add function definitions, platform rows and foreign code.
 -- Keep the checked declarations and static image, including their order.
@@ -215,26 +137,28 @@ pub linked_start :
 linked_start src q m (places, ok) =
     (places, rw⁻¹ (linked_memory (as_loaded src.config src.program) q places) ok)
 
--- Recover a simulation, including its initial memory, for the supplied
--- program. Retain the same entry invocation and runtime configuration.
-pub extend : {src : Source} {stack : ℕ} {code : Image} {entry : Wasm} {fuel : ℕ}
-    → ExecutionFrom src stack code entry fuel
-    → src.program.foreign ≡ no_foreign_code
-    → ((name : String) → src.program.system_calls name ≡ none)
-    → (q : Program) → Contains src.program q
-    → ExecutionFrom (record src { program = q }) stack code entry fuel
-extend {src} {code = code} {entry = entry} {fuel = fuel} it closed pure q contains =
-    let whole = record src { program = q } in
-    let same : linked src q ≡ whole = λ i. record src {
+pub starts : {src : Source} {q : Program} {m : State}
+    → Contains src.program q
+    → StartsIn src m
+    → StartsIn (record src { program = q }) m
+starts {src} {q} {m} contains began =
+    let same : linked src q ≡ record src { program = q } = λ i. record src {
       program = record q { declarations = contains.declarations i; statics = contains.statics i };
     } in
+    subst (λ s. StartsIn s m) same (linked_start src q m began)
+
+-- Recover a simulation, including its initial memory, for the supplied
+-- program. Retain the same entry invocation and runtime configuration.
+pub returning : {src : Source} {stack : ℕ} {code : Image} {entry : Wasm} {fuel : ℕ}
+    → ExecutionFrom src stack code entry fuel
+    → (q : Program) → Compatible src.program q
+    → ExecutionFrom (record src { program = q }) stack code entry fuel
+returning {src} {code = code} {entry = entry} {fuel = fuel} it q ext =
+    let whole = record src { program = q } in
     let inv = it.simulation.states.invariant in
-    let starts =
-      subst (λ s. StartsIn s inv.initial) same (linked_start src q inv.initial inv.starts) in
+    let began = starts {src = src} ext.contains inv.starts in
     let proof = path it.simulation fuel it.code it.reaches in
-    let sim =
-      simulate_path whole code entry inv.initial starts
-        (extend_path contains closed pure proof).1 in
+    let sim = simulate_path whole code entry inv.initial began (extend_path ext proof).1 in
     record {
       code = it.code;
       byte_code = it.byte_code;
@@ -244,6 +168,14 @@ extend {src} {code = code} {entry = entry} {fuel = fuel} it closed pure q contai
       explains = allowed sim fuel it.code it.reaches;
       all_exits = allowed sim;
     }
+
+pub extend : {src : Source} {stack : ℕ} {code : Image} {entry : Wasm} {fuel : ℕ}
+    → ExecutionFrom src stack code entry fuel
+    → src.program.foreign ≡ no_foreign_code
+    → ((name : String) → src.program.system_calls name ≡ none)
+    → (q : Program) → Contains src.program q
+    → ExecutionFrom (record src { program = q }) stack code entry fuel
+extend it closed pure q contains = returning it q (standalone contains closed pure)
 
 abbrev pub Linkable : Source → Image → Wasm → Type 0
 Linkable src code entry =
@@ -278,3 +210,155 @@ includes read ((key, bytes) ∷ more) q covers id f found =
         let same : id ≡ key = grind_qf only match in
         let hit : read bytes ≡ some f = rw match at found in rw (same, covers.0) hit
     check false miss next = next (rw miss at found)
+
+-- A refused reservation may have a different continuation after linking.
+-- It still has exactly the same world and memory at the Wasm guard.
+keep : {a b : State} {s : Wasm} → Related a b → MemoryRelation a s → MemoryRelation b s
+keep intact image = image
+keep {s = active _ _ _} (changed _) image = image
+keep {s = stopped _ _} (changed _) image = image
+keep {s = invalid} (changed _) image = image
+
+mod _ {p q : Program} (ext : Compatible p q) {code : Image} where
+  fixed : {b : State} → Related Trap.overflow b → b ≡ Trap.overflow
+  fixed intact = refl
+
+  guarded : {m : State} {s : Wasm}
+      → Trap.Path p code m s
+      → Safe m × ((x : State) → Related m x → Trap.Path q code x s)
+  guarded {s = s} (Trap.refusal mark mem last) =
+      let head = advance ext last λ bad. elim bad [ ] in
+      (head.0,
+        λ x r.
+          let step = head.1 x r in
+          Trap.refusal mark (keep {s = s} r mem) (rw⁻¹ (fixed step.1) step.2))
+  guarded {s = s} (Trap.segment mem move delay more) =
+      let tail = guarded more in
+      let head = advance ext move tail.0 in
+      (head.0,
+        λ x r.
+          let step = head.1 x r in
+          Trap.segment (keep {s = s} r mem) step.2 delay (tail.1 step.0 step.1))
+
+pub refused : {src : Source} {first : State} {code : Image} {entry : Wasm} {ticks : ℕ}
+    → Trap.OverflowFrom src first code entry ticks
+    → (q : Program) → Compatible src.program q
+    → Trap.OverflowFrom (record src { program = q }) first code entry ticks
+refused {src} {first} {code} {entry} {ticks} it q ext =
+    Trap.conclude_from (record src { program = q }) first code entry ticks
+      (starts {src = src} ext.contains it.starts) ((guarded ext it.path).1 first intact) it.at_guard
+
+pub overflow : {src : Source} {first : State} {code : Image} {entry : Wasm} {ticks : ℕ}
+    → Trap.OverflowFrom src first code entry ticks
+    → src.program.foreign ≡ no_foreign_code
+    → ((name : String) → src.program.system_calls name ≡ none)
+    → Linkable src code entry
+overflow it closed pure q contains =
+    RattleWasm.Observation.overflow_from (refused it q (standalone contains closed pure))
+
+-- Carry every productive invariant to the extended program. Looking
+-- ahead three batches is sufficient even for a nonperiodic execution.
+mod _ {src : Source} {code : Image} {entry : Wasm} (it : Diverges src code entry) where
+  abbrev inv : State → Wasm → Type 0
+  inv = it.simulation.states.invariant.relation
+
+  ahead : {m : State} {s : Wasm}
+      → Progress src.program code inv m s
+      → (after : State) × (next : Wasm) × Move src.program m after × inv after next
+  ahead (progress _ tick _ more) = (_, _, moves tick, more)
+
+  viable : (m : State) (s : Wasm) → inv m s → Viable m
+  viable m s here =
+      let a = ahead (it.productive m s here) in
+      let b = ahead (it.productive a.0 a.1 a.3) in
+      let c = ahead (it.productive b.0 b.1 b.3) in three a.2 b.2 c.2
+
+  mod _ (q : Program) (ext : Compatible src.program q) where
+    progress_in :
+        {m : State} {s : Wasm} → Progress src.program code inv m s → Progress q code inv m s
+    progress_in (progress memory ticks d more) =
+        progress memory (batch ext ticks (viable _ _ more)).1 d more
+
+    pub infinite : Diverges (record src { program = q }) code entry
+    infinite =
+        let initial = it.simulation.states.invariant in
+        RattleWasm.Divergence.prove (record src { program = q }) code entry initial.initial
+          (starts {src = src} ext.contains initial.starts) inv initial.at_start
+          λ m s here. progress_in (it.productive m s here)
+
+pub diverging : {src : Source} {code : Image} {entry : Wasm}
+    → Diverges src code entry
+    → src.program.foreign ≡ no_foreign_code
+    → ((name : String) → src.program.system_calls name ≡ none)
+    → Linkable src code entry
+diverging it closed pure q contains =
+    RattleWasm.Observation.diverges (infinite it q (standalone contains closed pure))
+
+-- The independent memory path and the ledger derivation must both
+-- survive extension. Preserve the final trace and all intermediate
+-- snapshots, including the credit before each request.
+mod _ {src : Source} (q : Program) (ext : Compatible src.program q) where
+  abbrev whole : Source
+  whole = record src { program = q }
+
+  credit : (m : State) (prior : ℕ) → Timeline.next src m prior ≡ Timeline.next whole m prior
+  credit (running [ t ] w) _ = refl
+  credit (running (_ ∷ _ ∷ _) _) _ = refl
+  credit (running [] _) _ = refl
+  credit (halted _ _) _ = refl
+
+  plan :
+      {end : RattleMachine.Machine.Outcome} {events : List Event} {m : State} {prior : ℕ}
+      {body : Behavior}
+      → Viable (halted end events)
+      → Timeline.Plan src end events m prior body
+      → Viable m × Timeline.Plan whole end events m prior body
+  plan ok (Timeline.finish fits fixed) = (ok, Timeline.finish fits fixed)
+  plan ok (Timeline.delay fits more) =
+      let tail = plan ok more in (tail.0, Timeline.delay fits tail.1)
+  plan {m = m} {prior} ok (Timeline.spend ticks bound more) =
+      let tail = plan ok more in
+      let head = batch ext ticks tail.0 in
+      (head.0, Timeline.spend head.1 (rw⁻¹ (credit m prior) bound) tail.1)
+
+  measured : {code : Image} {n : ℕ} {sizes : List ℕ} {m : State} {s : Wasm}
+      → Refusal.Path src.program code n sizes m s
+      → Viable m × Refusal.Path q code n sizes m s
+  measured (Refusal.done end) = (λ bad. elim bad [ ], Refusal.done end)
+  measured (Refusal.segment mem move delay more) =
+      let tail = measured more in
+      let head = lift ext move tail.0 in (head.0, Refusal.segment mem head.1 delay tail.1)
+
+  pub metered :
+      {mode : Basis} {code : Image} {index : Refusal.Hooks} {s : Wasm} {ticks n : ℕ}
+      {sizes : List ℕ} {total : ℕ}
+      → Refusal.Execution mode src code index s ticks n sizes total
+      → Refusal.Execution mode whole code index s ticks n sizes total
+  metered {mode} {code} {index} {s} it =
+      let began = starts {src = src} ext.contains it.path.1 in
+      let ledger = (plan (λ bad. elim bad [ ]) it.plan).1 in
+      record {
+        byte_code = it.byte_code;
+        reaches = it.reaches;
+        measured = it.measured;
+        path = (it.path.0, began, (measured it.path.2).1);
+        plan = ledger;
+        refines =
+            sample {mode = mode} {body = Refusal.behavior code index s}
+              (Timeline.allowed began (Timeline.schedule ledger));
+      }
+
+abbrev pub Metered : Basis → Source → Image → Refusal.Hooks → Wasm → Type 0
+Metered mode src code index s =
+    (q : Program)
+    → Contains src.program q
+    → Refusal.Refines mode (record src { program = q }) code index s
+
+pub growth :
+    {mode : Basis} {src : Source} {code : Image} {index : Refusal.Hooks} {s : Wasm} {ticks n : ℕ}
+    {sizes : List ℕ} {total : ℕ}
+    → Refusal.Execution mode src code index s ticks n sizes total
+    → src.program.foreign ≡ no_foreign_code
+    → ((name : String) → src.program.system_calls name ≡ none)
+    → Metered mode src code index s
+growth it closed pure q contains = (metered q (standalone contains closed pure) it).refines

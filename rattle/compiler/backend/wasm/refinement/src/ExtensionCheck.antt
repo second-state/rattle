@@ -1,0 +1,96 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The very first frame can be refused even if the projection omits main.
+-- Exercise both the changed reservation and nonempty external tables.
+from Prim.Native.Nat use zero, suc
+from RattleBehavior.Behavior use Source
+from RattleDenotation.Operations use for_frame, reserve
+from RattleDenotation.Platform use SystemCall
+from RattleDenotation.Program use Program, no_foreign_code
+from RattleLanguage.Syntax use Ty, u8
+from RattleLanguage.Types use scalar
+from RattleMachine.Machine use exhausts, moves
+from RattleMachine.Thread use calls
+from RattleTrees.Node use op
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use pure
+from RattleWasm.Command use initial, source
+use RattleWasm.Extension
+from RattleWasm.LinearMemory use empty_image
+from RattleWasm.Memory use empty
+from RattleWasm.Mir use entry_call, source as complete
+from RattleWasm.Module use Image, allocate, call, defined
+from RattleWasm.Observation use Refines
+from RattleWasm.Simulation use schedule
+from RattleWasm.Transport use standalone
+use RattleWasm.Trap
+from std.Bool use false
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, none-ne-some, some
+from std.Path use refl, ◌≡◌
+
+abbrev code : Image
+code = [ defined 0 0 false [ call 1 ], defined 0 1 false (allocate 0 []) ]
+
+before : Trap.Overflow (source [] 0 0) 0 0 code 0 1
+before =
+    let mem = empty_image (empty 1) omega in
+    let ask =
+      op (inl (reserve for_frame)) λ (_ : Unit {0}). no_foreign_code 0 [] (scalar (Ty.int u8)) in
+    Trap.conclude [] 0 0 code 0 1
+      (Trap.segment mem (schedule refl (moves (calls (entry_call 0) pure []))) 0
+        (rw (root-node ask) (Trap.refusal refl mem (schedule refl (exhausts _ refl)))))
+      refl
+
+after : Refines (complete 42 0) code (initial code 0 0)
+after =
+    Extension.overflow before refl (λ _. refl) (complete 42 0).program
+      (record {
+        declarations = refl;
+        statics = refl;
+        functions = λ _ f bad. absurd (none-ne-some f bad);
+      })
+
+mod _ (row : SystemCall) (foreign : Program) where
+  abbrev opened : Source
+  opened = record (source [] 0 0) {
+    program = record (source [] 0 0).program {
+      system_calls = λ _. some row;
+      foreign = λ id. elim id [ zero ↦ no_foreign_code 0 | suc n ↦ foreign.foreign (suc n) ];
+    };
+  }
+
+  abbrev linked : Program
+  linked = record opened.program { functions = (complete 42 0).program.functions }
+
+  kept : Extension.Compatible opened.program linked
+  kept = record {
+    contains = record {
+      declarations = refl;
+      statics = refl;
+      functions = λ _ f bad. absurd (none-ne-some f bad);
+    };
+    foreign = λ id _.
+        elim id
+          as (λ i.
+            (opened.program.foreign i ≡ no_foreign_code i)
+            ⊎ ((linked.functions i ≡ none) × (opened.program.foreign i ≡ linked.foreign i))) [
+              | zero ↦ inl refl
+              | suc n ↦ inr (refl, refl)
+            ];
+    system = λ _. inr refl;
+  }
+
+  with_host : Trap.Overflow (record opened { program = linked }) 0 0 code 0 1
+  with_host =
+      Extension.refused
+        (Extension.refused before opened.program (
+          standalone
+            (record {
+              declarations = refl;
+              statics = refl;
+              functions = λ _ f bad. absurd (none-ne-some f bad);
+            })
+            refl λ _. refl))
+        linked kept

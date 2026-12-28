@@ -37,7 +37,8 @@ from RattleWasm.Serial use moves, recorded
 from RattleWasm.Simulation use Exits, Move, host, success
 from RattleWasm.Statics use Locations, blocks, entry, first, initial, src, starts
 from RattleWasm.Status use expected
-from RattleWasm.Timeline use Covers, Schedule, allowed, batch, next, pause, stop
+from RattleWasm.Timeline use
+    Covers, Plan, allowed, delay, finish as settled_plan, next, schedule as timeline, spend
 from native.Bool use eqb, leb, ltb
 from native.List use get_elem?, length
 from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
@@ -355,8 +356,13 @@ mod _ (mode : Basis) (src : Source) (entries : Table) (code : Image) (index : Ho
   mod _ (sizes : List ℕ) (n total : ℕ) where
     final : (s : Wasm) (prior : ℕ)
         → Exits s n
-        → Schedule src (last n sizes) prior (charged s (complete sizes total))
-    final s prior done = stop good fixed
+        → Plan src
+            (returned (int u8 (pos n)))
+            (events sizes)
+            (last n sizes)
+            prior
+            (charged s (complete sizes total))
+    final s prior done = settled_plan good fixed
       where
         end : {k : ℕ} {t : Wasm}
             → Exits t k
@@ -384,8 +390,8 @@ mod _ (mode : Basis) (src : Source) (entries : Table) (code : Image) (index : Ho
         → bind (take s m prior plan) rec ≡ some (last n sizes)
         → ((rest : Transfer) (fee : ℕ) (b : State)
             → rec (cursor rest fee b) ≡ some (last n sizes)
-            → Schedule src b fee body)
-        → Schedule src m prior body
+            → Plan src (returned (int u8 (pos n))) (events sizes) b fee body)
+        → Plan src (returned (int u8 (pos n))) (events sizes) m prior body
     extend s m prior (wait rest) body rec ok more = more rest prior m ok
     extend s m prior (move base _ pending) body rec ok more =
         let policy = schedule (tracing src.program) code s in
@@ -393,7 +399,7 @@ mod _ (mode : Basis) (src : Source) (entries : Table) (code : Image) (index : Ho
         let tick = bind_found (take s m prior (move base infer pending)) rec ok in
         let found = bind_found (policy.take base m) (λ b. some (cursor pending fee b)) tick.1 in
         let same = some-injective (cursor pending fee found.0) tick.0 found.2 in
-        batch (policy.sound base m found.0 found.1).0 (within src m prior base)
+        spend (policy.sound base m found.0 found.1).0 (within src m prior base)
           (more pending fee found.0 (rw same tick.2))
     extend _ _ _ reject _ _ bad _ = absurd (none-ne-some (last n sizes) bad)
 
@@ -401,7 +407,7 @@ mod _ (mode : Basis) (src : Source) (entries : Table) (code : Image) (index : Ho
         → audit ticks s counts pending prior m ≡ some (last n sizes)
         → Exits (run code ticks s) n
         → meter code index s counts ticks ≡ complete sizes total
-        → Schedule src m prior (charged s counts)
+        → Plan src (returned (int u8 (pos n))) (events sizes) m prior (charged s counts)
     sound zero s counts _ prior m ok exit measured =
         rw (some-injective m (last n sizes) ok, measured) (final s prior exit)
     sound (suc k) s counts pending prior m accepted exit measured =
@@ -413,7 +419,7 @@ mod _ (mode : Basis) (src : Source) (entries : Table) (code : Image) (index : Ho
         let guard = bind_found (only_if test tt) (λ _. take s m prior plan) tick.1 in
         let ready : bind (take s m prior plan) rec ≡ some (last n sizes) = rw guard.2 tick.2 in
         let live = valid_at mode src counts prior m s (only_if_found test tt guard.1).0 in
-        pause live (
+        delay live (
           extend s m prior plan (charged (step code s) (observe index s counts)) rec ready
             λ rest fee b next.
               sound k (step code s) (observe index s counts) rest fee b next exit measured)
@@ -438,6 +444,12 @@ pub record Execution (mode : Basis) (src : Source) (code : Image) (index : Hooks
   pub reaches : Exits (run code ticks s) n
   pub measured : meter code index s (settled []) ticks ≡ complete sizes total
   pub path : (m : State) × StartsIn src m × Path src.program code n sizes m s
+  pub plan :
+      Plan src
+        (returned (int u8 (pos n)))
+        (events sizes)
+        path.0 0
+        λ t. assess mode (behavior code index s t)
   pub refines : Refines mode src code index s
 
 pub prove_from :
@@ -468,7 +480,8 @@ prove_from mode src entries code index s m ticks n sizes total bound started apa
       reaches = exit;
       measured = measured;
       path = (m, started, path);
-      refines = sample {mode = mode} {body = behavior code index s} (allowed started it);
+      plan = it;
+      refines = sample {mode = mode} {body = behavior code index s} (allowed started (timeline it));
     }
 
 -- Use the same loader for commands with or without projected statics.

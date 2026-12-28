@@ -769,6 +769,8 @@ def check_cycles(theory):
         live = Path(__file__).with_name("replay_loop.rt").read_text()
         module, table = build(folder, live, 64, name="live", functions=1)
         verify_cycle(theory, module, table, 64, 26, 2)
+        check_extension(theory, module, table, 64, claim=cycle_claim(module, table, 64, 26, 2),
+                        outcome="diverges")
         # Keep the exact looping file but supply a terminating MIR branch.
         other, changed = build(folder, live.replace("== 42", "== 7"), 64, name="other", functions=1)
         check_modes(other, 42, trap=False)
@@ -804,6 +806,8 @@ def check_overflows(theory):
                 (theory / "Lib.antt").write_text(overflow_claim(edited, table, stack))
                 reference.expect_failure(theory, "checked", "certificate", "sample", diagnostic="NoProofFound")
                 print("AnTT rejected a malformed guard with the same trap and step count.")
+        check_extension(theory, module, table, 48, claim=overflow_claim(module, table, 48),
+                        outcome="stack_overflow")
         # A later trap cannot justify refusing the earlier, successful guard.
         changed = overflow_claim(module, table, 48, guard_at=29)
         (theory / "Lib.antt").write_text(changed)
@@ -1502,8 +1506,9 @@ timeline = (refl, refl, refl, refl, refl, refl, refl, refl)
         table = compile_projected(source, module, 512)
         claim = refusal_claim(module, table, 512, 42, [], growth=65536, budget=964)
         reject_replay(theory, claim, "growth beyond the current MIR allowance", "audited", diagnostic="NoProofFound")
-        verify_refusals(theory, module, table, 512, 42, [], growth=65536, growth_budget="wasm",
-                        budget=964, source=source)
+        claim = verify_refusals(theory, module, table, 512, 42, [], growth=65536, growth_budget="wasm",
+                                budget=964, source=source)
+        check_extension(theory, module, table, 512, claim=claim, growth_budget="wasm")
         # Dividing the request by 32 KiB instead of 64 KiB asks the host
         # for two pages. Only the first is used, so the exit still matches.
         original = module.read_bytes()
@@ -1660,19 +1665,25 @@ def check_methods(theory):
             reject_replay(theory, static_claim(module, table, rows, 512, 42), change)
 
 
-def check_extension(theory, module, table, stack, statics=None):
+def check_extension(theory, module, table, stack, statics=None, *, claim=None, outcome="exited",
+                    growth_budget=None):
     main = next(iter(table))
     fresh = next(i for i in range(len(table) + 1) if i not in table)
     body = reference.literal(list(table.values())[-1])
     extended = f"compiler_source extended {main} {stack}"
-    if statics:
-        claim = static_claim(module, table, statics, stack, 42)
+    if claim is None:
+        claim = (static_claim(module, table, statics, stack, 42) if statics
+                 else replay_claim(module, table, stack, 42))
+    if statics or growth_budget:
         extended = f"Statics.attach items ({extended})"
     else:
-        claim = "use RattleWasm.Observation\n" + replay_claim(module, table, stack, 42)
+        claim = "use RattleWasm.Observation\n" + claim
+    observation = "Observation.Refines whole program launch"
+    if growth_budget == "wasm":
+        observation = "Refusal.Refines PageBudget.host_pages whole program page_mapper launch"
     # Give a copy of the last function a fresh ID. Check the original
     # simulation against the larger compiler-interpreted function table.
-    claim = extension_claim(claim, main, stack, statics) + f"""
+    claim = extension_claim(claim, main, stack, statics, outcome, growth_budget) + f"""
 abbrev extended : Table
 extended = ({fresh}, {body}) ∷ entries
 
@@ -1683,7 +1694,7 @@ covered : Extension.Covers Reference.reference entries whole.program
 {reference.UNFOLDING}
 covered = {"(refl, " * len(table) + "tt" + ")" * len(table)}
 
-whole_observation : Observation.Refines whole program launch
+whole_observation : {observation}
 whole_observation = linkable whole.program (record {{
     declarations = refl;
     statics = refl;
@@ -1691,6 +1702,18 @@ whole_observation = linkable whole.program (record {{
 }})
 """
     validate_claim(theory, module, claim, {"RattleWasm.Extension"}, {"linkable", "covered", "whole_observation"})
+    if growth_budget == "wasm":
+        changed = claim.replace(observation, observation.replace("host_pages", "exact"))
+        (theory / "Lib.antt").write_text(changed)
+        reference.expect_failure(theory, "whole_observation")
+        print("AnTT preserved the host page allowance and rejected a different budget after linking.")
+        return
+    if outcome == "diverges":
+        changed = claim.replace(extended, f"compiler_source extended {fresh} {stack}")
+        (theory / "Lib.antt").write_text(changed)
+        reference.expect_failure(theory, "whole_observation")
+        print("AnTT preserved divergence and rejected a different entry invocation.")
+        return
     if statics:
         (theory / "Lib.antt").write_text(claim.replace("whole = Statics.attach items", "whole = Statics.attach []"))
         reference.expect_failure(theory, "whole_observation")

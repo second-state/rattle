@@ -33,6 +33,9 @@ Active _ = ⊥
 
 pub record Diverges (src : Source) (code : Image) (entry : Wasm) : Type 1 where
   pub simulation : Simulation src code entry
+  pub productive : (m : State) (s : Wasm)
+      → simulation.states.invariant.relation m s
+      → Progress src.program code simulation.states.invariant.relation m s
   pub forever : (fuel : ℕ) → Active (run code fuel entry)
   pub explains : Allows src (λ _ _. false) (terminal_status running [])
 
@@ -84,6 +87,7 @@ mod _ (src : Source) (code : Image) (entry : Wasm) (initial : State) (starts : S
   pub prove : Diverges src code entry
   prove = record {
     simulation = sim;
+    productive = productive;
     forever = forever;
     explains =
         fair_batches src (Point inv) (initial, entry, first) (λ a. a.0)

@@ -233,7 +233,7 @@ For any table satisfying `Aligned`, induction proves that every function lookup 
 
 ### Extending the MIR function table
 
-Ordinary return certificates include `linkable`, a theorem about larger MIR programs. [Extension.antt](src/Extension.antt) requires the same declarations, the same statics in the same order and the same function at every ID defined by the projection. Additional functions may occupy other IDs. The larger program may supply platform and foreign definitions. The entry invocation and runtime configuration are fixed.
+Every execution replay certificate includes `linkable`, a theorem about larger MIR programs. [Extension.antt](src/Extension.antt) requires the same declarations, the same statics in the same order and the same function at every ID defined by the projection. Additional functions may occupy other IDs. The larger program may supply platform and foreign definitions. The entry invocation and runtime configuration are fixed.
 
 1. `path` recovers a finite simulation path from the successful exit and its simulation invariant. A delay past the exit is harmless because stopped states are absorbing.
 2. A call to an absent function in the closed projection can only reserve a frame and fault, or fail the reservation. Neither outcome leads to a successful return. Induction backwards from the exit rules out both and transfers every MIR move, including calls, to the larger program.
@@ -241,7 +241,15 @@ Ordinary return certificates include `linkable`, a theorem about larger MIR prog
 
 To apply the theorem, `Covers` and `includes` reduce the function lookup condition to one equality per projected row. The [integration test](../../../../tests/wasm/machine.py) adds a definition at a fresh ID to the [indirect-call example](../../../../tests/wasm/replay_indirect.rt) and checks the observation against the compiler's interpretation of the larger table. Giving the extra definition the entry ID shadows `main` and fails the row check even though the original certificate and Wasm bytes are unchanged. The [static example](../../../../tests/wasm/replay_static.rt) also accepts an extra function and rejects removal of its static declarations.
 
-The report sets `function_extensions_checked` for ordinary exits, including recursive summaries and commands with statics. The separate growth-budget, overflow and divergence proofs retain their original scope. The CLI proves the conditional theorem. Applying it to a particular source build still requires matching that build to the projected definitions, declarations, statics and entry. The report keeps `source_contracts_checked` false.
+The same transfer covers the other replay outcomes.
+
+- **Stack refusal.** A missing definition can be the last call before overflow. [Transport.antt](src/Transport.antt) proves that a replacement starts with the same frame reservation. The continuation may differ. If the reservation had been granted, the old continuation would have faulted, so only a refusal can follow on this path. The proof keeps the guard, live memory, time of the trap and exclusion of every successful exit. [ExtensionCheck.antt](src/ExtensionCheck.antt) links a returning definition into an empty function table when the first frame is refused.
+- **Silent divergence.** A missing definition can make at most two further scheduled turns after entry. The productive invariant supplies three consecutive nonempty batches at every point. This rules out such a call even for a nonperiodic simulation. The transferred batches preserve missed writes, so the fair execution argument still applies.
+- **Growth and map refusal.** [Timeline.Plan](src/Timeline.antt) retains the scheduled batches, pauses, credit bounds and final trace. `Extension.metered` transfers this derivation and the memory path independently. `Metered` preserves the selected exact or whole-page allowance for every sampling. Switching the allowance after linking fails the observation check.
+
+The general theorems `returning`, `refused`, `infinite` and `metered` also accept programs with external definitions via `Compatible`. Every existing system call must keep its implementation. Where a function lacks a MIR definition and has a foreign implementation, the larger program must keep that foreign implementation and leave the MIR ID vacant. An ID with the standard faulting fallback can be filled freely. The CLI starts from a closed projection, so these conditions follow directly from `Contains`.
+
+The report sets `function_extensions_checked` for all replay certificates, including recursive summaries and commands with statics. The CLI proves the conditional theorem. Applying it to a particular source build still requires matching that build to the projected definitions, declarations, statics and entry. The report keeps `source_contracts_checked` false.
 
 ### Resolving generic calls and raw pointers
 
@@ -952,7 +960,8 @@ All checks assume a single thread with no foreign code or input. Replay supports
 - [x] **Relate emitted bytes to the model for each accepted module.** [Module.antt](src/Module.antt) encodes a closed instruction sequence and all sections, including type and function indices, globals, exports and names. [Execution.antt](src/Execution.antt) launches the shared machine at `_start`. The kernel checks equality of the complete file with this encoding and computes the result. A trap or exhausted evaluator cannot establish the required exit status.
 - [x] **Exhibit a matching MIR run.** [Mir.antt](src/Mir.antt) uses Rattle's denotation of the reified entry, calls it from the initial state, reserves its frame, returns and halts. [`Refines`](src/Lib.antt) includes the encoding equality, successful execution and a fair MIR run explaining the terminal observation under `RattleBehavior.Allows`. The observable trace is empty and the status is the returned byte.
 - [x] **Check the claim in CI.** [proofs.py](../../../../tests/wasm/proofs.py) checks the library and a false exit claim. [certificates.py](../../../../tests/wasm/certificates.py) builds and rechecks real modules for 0, 3 and 255, then changes the constant, guard, calls, import, trailing bytes and report. [finish.py](../../../../tests/wasm/finish.py) separately exercises the 0 and 16 byte stack boundaries in WasmEdge interpreter, JIT and AOT modes.
-- [x] [Preserve successful execution under function-table extension](#extending-the-mir-function-table), including static initialization and the full sequence of observations.
+- [x] [Preserve all replay outcomes under function-table extension](#extending-the-mir-function-table), including static initialization and the full sequence of observations.
+- [x] Preserve existing external definitions with [`Compatible`](src/Transport.antt) while adding functions and platform rows.
 - [ ] **Link source contracts and whole-program proofs.** Match a specific verified source program to the entry projection, account for additional declarations and statics, and connect its contracts to all supported outcomes. The driver does not yet verify arbitrary source contracts or consume a native verdict.
 
 ## Trust boundary

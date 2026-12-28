@@ -170,3 +170,30 @@ mod _ {src : Source} {body : Behavior} where
           → Schedule src a k body
       skip (one t) rest = single t rest
       skip (cons t tail) rest = single t (skip tail rest)
+
+-- Retain the derivation as well as the resulting schedule. Linking can
+-- then replay each nonempty batch with the same prior credit, pauses
+-- and measurements, without reconstructing the audit from Wasm.
+pub data Plan (src : Source) (end : Outcome) (events : List Event)
+    : State → ℕ → Behavior → Type 0 where
+  finish : {prior : ℕ} {body : Behavior}
+      → Covers src (halted end events) prior (body 0)
+      → ((n : ℕ) → body n ≡ body 0)
+      → Plan src end events (halted end events) prior body
+  delay : {m : State} {prior : ℕ} {body : Behavior}
+      → Covers src m prior (body 0)
+      → Plan src end events m prior (λ n. body (suc n))
+      → Plan src end events m prior body
+  spend : {m b : State} {prior k : ℕ} {body : Behavior}
+      → BatchFor recorded src.program m b
+      → k ≤ next src m prior
+      → Plan src end events b k body
+      → Plan src end events m prior body
+
+pub schedule :
+    {src : Source} {end : Outcome} {events : List Event} {m : State} {prior : ℕ} {body : Behavior}
+    → Plan src end events m prior body
+    → Schedule src m prior body
+schedule (finish ok fixed) = stop ok fixed
+schedule (delay ok rest) = pause ok (schedule rest)
+schedule (spend ticks bound rest) = batch ticks bound (schedule rest)
