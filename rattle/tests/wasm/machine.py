@@ -885,9 +885,9 @@ fn main() -> u8 {
         verify_summaries(theory, module, table, 4112, "overflow", 9171, exact=(9171, 23))
 
 
-def recursive_claim(module, table, expected, *, stack=64, children=1, result=41):
+def recursive_claim(module, table, expected, *, stack=64, kind="single", result=41):
     main, descend, *_ = table
-    kind = "Descend.twice" if children == 2 else "Descend.single"
+    kind = f"Descend.{kind}"
     return "use RattleWasm.Descend\n" + replay_claim(module, table, stack, expected) + f"""
 recursive : Descend.BoundsFor {kind} (compiler_source entries {main} {stack}).program program {descend} 3 {result}
 recursive = subst (λ src. Descend.BoundsFor {kind} src.program program {descend} 3 {result})
@@ -903,7 +903,7 @@ def check_branches(theory):
         module, table = build(folder, text, 80, name="branches", functions=2)
         verify_replay(theory, module, table, 80, 42, budget=464, exact=464)
         verify_summaries(theory, module, table, 80, 42, 464, exact=(464, 39))
-        proof = recursive_claim(module, table, 42, stack=80, children=2, result=42)
+        proof = recursive_claim(module, table, 42, stack=80, kind="twice", result=42)
         check_claim(theory, module, 80, proof, {"RattleWasm.Recursion", "RattleWasm.Descend"},
                     {"recursive"}, None)
 
@@ -926,13 +926,53 @@ def check_branches(theory):
                                64, name="changed", functions=2)
         check_modes(other, 42, trap=False)
         for binary, projection in [(module, changed), (other, table)]:
-            proof = recursive_claim(binary, projection, 42, children=2, result=42)
+            proof = recursive_claim(binary, projection, 42, kind="twice", result=42)
             (theory / "Lib.antt").write_text(proof)
             reference.expect_failure(theory, "recursive")
         print("AnTT charged both subtrees and rejected an altered, unexecuted second self-call.")
 
 
+def check_split(theory):
+    with tempfile.TemporaryDirectory() as work:
+        folder = Path(work)
+        text = Path(__file__).with_name("replay_split.rt").read_text()
+        module, table = build(folder, text, 96, name="split", functions=2)
+        verify_replay(theory, module, table, 96, 42, budget=440, exact=440)
+        verify_summaries(theory, module, table, 96, 42, 440, exact=(440, 39))
+
+        # The second child has a smaller argument. It reuses the space
+        # of the first child, while both contribute to the step count.
+        a, b = 26, 63
+        depth = 22
+        for _ in range(depth):
+            a, b = b, 40 + a + b
+        total = a + 39
+        deep = text.replace("visit(4)", f"visit({depth})")
+        stack = 16 * (depth + 2)
+        module, table = build(folder, deep, stack, name="nested", functions=2)
+        verify_summaries(theory, module, table, stack, 42, total, exact=(total, 39))
+        (theory / "Lib.antt").write_text(summary_claim(module, table, stack, 42, budget=total - 1)[0])
+        reference.expect_failure(theory, "bounded", "stable", diagnostic="TacticRefused")
+        module, table = build(folder, deep, stack - 16, name="short", functions=2)
+        refused = 13 + 21 * depth + 8
+        verify_summaries(theory, module, table, stack - 16, "overflow", refused, exact=(refused, 13))
+
+        # At one, only the first call runs. Both definitions must still
+        # compute the correct second argument for every larger input.
+        one = text.replace("visit(4)", "visit(1)")
+        module, table = build(folder, one, 64, name="one", functions=2)
+        other, changed = build(folder, one.replace("visit(next - 1)", "visit(next - 0)"),
+                               64, name="changed", functions=2)
+        check_modes(other, 42, trap=False)
+        for binary, projection in [(module, changed), (other, table)]:
+            proof = recursive_claim(binary, projection, 42, kind="split", result=42)
+            (theory / "Lib.antt").write_text(proof)
+            reference.expect_failure(theory, "recursive")
+        print("AnTT checked unequal child ranks and rejected a different second decrement.")
+
+
 def check_recursion(theory):
+    check_split(theory)
     check_branches(theory)
     check_summaries(theory)
     with tempfile.TemporaryDirectory() as work:

@@ -779,14 +779,17 @@ sample = Reference.verify (Reference.{outcome} certificate)
             continue
         constants = [int(op.split()[1]) for prev, op in zip(body, body[1:])
                      if prev == "if_then" and op.startswith("const ")]
-        if len(constants) != 1 or not 0 <= constants[0] < 256:
+        kind = {(1, 1): "single", (2, 1): "twice", (2, 2): "split"}.get((children, len(constants)))
+        if not kind or not 0 <= constants[0] < 256:
             continue
         value = constants[0]
         helper = {"index": index, "result": value}
         if children == 2:
             helper["children"] = 2
+        if kind == "split":
+            helper["decrements"] = [1, 2]
         helpers.append(helper)
-        kind = "Descend.twice" if children == 2 else "Descend.single"
+        kind = f"Descend.{kind}"
         items = "items" if statics else "[]"
         args = f"{ident} {index} {value}"
         proof = f"Descend.prove_for {kind} {items} entries {main} {stack} program {args} refl refl omega"

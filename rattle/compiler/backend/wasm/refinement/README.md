@@ -768,7 +768,7 @@ These checks do not cover function or table pointer initializers, dynamic linkin
 
 ### Proving bounds for recursive calls
 
-[Recursion.antt](src/Recursion.antt) composes a pure call at rank zero with a pair of instruction sequences around each recursive call. The rank decreases by one. The target, argument list, result, frame size and instruction counts can vary with rank. The rule checks both the MIR scheduling steps and Wasm execution before and after the first child. Once the child's stack requirement is met, the continuation may reuse the induction hypothesis for further calls of the same lower rank. Induction restores the caller's world, linear memory, globals and stack on return. A second induction joins any number of successful entries to a refused frame reservation. The trap retains the previously reserved frames.
+[Recursion.antt](src/Recursion.antt) composes a pure call at rank zero with a pair of instruction sequences around each recursive call. The first child decreases the rank by one. The target, argument list, result, frame size and instruction counts can vary with rank. The rule checks both the MIR scheduling steps and Wasm execution before and after the first child. The induction hypothesis covers every rank below the parent. When the first child returns, `space_le` proves that its stack interval can accommodate any of these ranks. Induction restores the caller's world, linear memory, globals and stack on return. A second induction joins any number of successful entries to a refused frame reservation. The trap retains the previously reserved frames.
 
 [Descend.antt](src/Descend.antt) applies this rule to the zero test and self-call in [replay_tree.rt](../../../../tests/wasm/replay_tree.rt). For every `u32` input `n` and an initially valid stack pointer, the bounds start at the caller's `call` instruction.
 
@@ -779,7 +779,9 @@ These checks do not cover function or table pointer initializers, dynamic linkin
 
 The [two-child example](../../../../tests/wasm/replay_branches.rt) calls `visit(n - 1)` twice, discards the first byte and returns the second. Both children use the same stack interval in sequence. The proof checks the distinct MIR continuations and the saved Wasm frame at each call. The time for a successful helper call satisfies `T(0) = 26` and `T(n + 1) = 31 + 2 × T(n)`. The 31 instructions consist of 21 before the first child, two between the children and eight after the second. The stack and overflow bounds above still apply because a short stack fails on the first descent.
 
-The [integration test](../../../../tests/wasm/machine.py) checks the projected function body and the compiled Wasm definition, transports the bounds to the compiler's MIR semantics and verifies the entire encoded file. Changing the decrement or the second call argument on either side invalidates the bounds even when the command takes the other branch. The current instances require the same lower rank for each child and restore the incoming world and memory. Mutations of shared state need an additional rule.
+The [unequal-rank example](../../../../tests/wasm/replay_split.rt) calls `visit(n - 1)` for every positive `n`. If that argument is zero the parent returns the base byte. Otherwise it calls `visit(n - 2)`. AnTT checks both strict subtractions, the nested labels and the saved caller's locals. Here `T(0) = 26`, `T(1) = 63` and `T(n + 2) = 40 + T(n + 1) + T(n)`. The 40 instructions include ten between the children and nine after the second. The checker carries two successive costs so it can calculate the total without visiting every node.
+
+The [integration test](../../../../tests/wasm/machine.py) checks the projected function body and the compiled Wasm definition, transports the bounds to the compiler's MIR semantics and verifies the entire encoded file. Changing the decrement or the second call argument on either side invalidates the bounds even when the command takes the other branch. The current instances restore the incoming world and memory. Mutations of shared state need an additional rule.
 
 ### Composing replay with call proofs
 
@@ -791,11 +793,12 @@ Use `--summarize` with `--expect` or `--overflow` to apply the descending-call t
 python3 -B tests/wasm/replay.py tests/wasm/replay_tree.rt --expect 42 --summarize
 python3 -B tests/wasm/replay.py tests/wasm/replay_tree.rt --stack-size 48 --overflow --summarize
 python3 -B tests/wasm/replay.py tests/wasm/replay_branches.rt --stack-size 80 --expect 42 --summarize --fuel 464
+./wasm.sh verify-mir tests/wasm/replay_split.rt build/split.wasm --stack-size 96 --expect 42 --summarize --fuel 440
 ```
 
 [Summary.antt](src/Summary.antt) combines any number of replayed instruction sequences with independently proved segments. Each segment supplies at least one actual MIR move and a positive number of Wasm steps. It must start with matching live memory and leave disjoint MIR blocks. Replay cannot stop halfway through a split transfer. The proof composes the time spent in the segment with the following silent instructions and derives the same `ExecutionOf` and sampled behavior as ordinary replay.
 
-The driver proposes helpers from self-calls with a constant base case. AnTT checks each selected definition against the full packed body and instruction sequence. [SummaryCall.antt](src/SummaryCall.antt) reads the argument and continuation from the running Wasm machine. At each proposed call it checks the actual MIR target, typed argument, Wasm index, stack capacity, caller depths and live bytes. A mismatch fails verification. The report lists the proposed helpers in `recursive_helpers` and records `"children": 2` for a two-child helper.
+The driver proposes helpers from self-calls with a constant base case. AnTT checks each selected definition against the full packed body and instruction sequence. [SummaryCall.antt](src/SummaryCall.antt) reads the argument and continuation from the running Wasm machine. At each proposed call it checks the actual MIR target, typed argument, Wasm index, stack capacity, caller depths and live bytes. A mismatch fails verification. The report lists the proposed helpers in `recursive_helpers` and records `"children": 2` for a two-child helper. It adds `"decrements": [1, 2]` when the second child skips a rank.
 
 With enough space, both callers resume with the proved result. Otherwise [SummaryGuard.antt](src/SummaryGuard.antt) composes the preceding calls with the final descent up to the failing guard. The proof checks that exactly `k` more frames fit and that the input requires at least `k + 1`. It locates the guard before its first instruction and connects it to the pending MIR reservation. The [same seven-instruction rule](#refusing-a-frame-reservation) proves the trap and excludes a successful exit at any fuel.
 
@@ -808,6 +811,9 @@ With enough space, both callers resume with the proved result. Otherwise [Summar
 | 128, 0, 256 | 4,112 | 9,171 | 23 | Return twice, then overflow |
 | 16, two children per non-leaf | 288 | 3,735,560 | 39 | Exit 42 after 131,071 helper calls |
 | 16, two children per non-leaf | 272 | 357 | 13 | Refuse the first leaf |
+| 4, unequal ranks | 96 | 440 | 39 | Exit 42, also checked by full replay |
+| 22, unequal ranks | 384 | 2,546,668 | 39 | Exit 42 |
+| 22, unequal ranks | 368 | 483 | 13 | Refuse the first leaf |
 
 The interpreter, JIT and AOT agree on these outcomes. AnTT rejects a budget of 118,872 for the first case. It also rejects changing only the second MIR argument of the returning three-call command from 0 to 1, which preserves the final byte.
 
@@ -1105,7 +1111,8 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] [Compose proved calls with replay](#composing-replay-with-call-proofs) across live memory and multiple call sites in a returning command.
 - [x] [Compose a stack refusal with returning calls](#composing-replay-with-call-proofs) and derive the overflow behavior of the complete command.
 - [x] Reuse the recursive hypothesis for [multiple children of the same rank](#proving-bounds-for-recursive-calls), including a compiled two-child helper and its stack refusal.
-- [ ] Generalize recursive call proofs to stateful recursion and children with different ranks.
+- [x] Prove recursive calls with [children of different ranks](#proving-bounds-for-recursive-calls), including the exact cost and stack refusal on the deepest branch.
+- [ ] Generalize recursive call proofs to stateful recursion.
 - [x] [Check thread-local lookups](#looking-up-thread-local-storage) on one thread, including first use and reuse across calls.
 - [x] [Load static declarations and active data segments](#loading-statics-and-active-data-segments) for ordinary compiled commands and match the initialized memory before replay.
 - [x] [Resolve references between statics](#following-pointers-between-statics), including nested initializers, repeated pointers and cycles.

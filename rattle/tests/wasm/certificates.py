@@ -108,6 +108,10 @@ def exercise_replay(folder):
         ("tests/wasm/replay_branches.rt", ["--stack-size", "80"], "exited",
          ["--expect", "42", "--summarize", "--fuel", "464"],
          {"exit_status": 42, "recursive_helpers": [{"index": 3, "result": 42, "children": 2}]}),
+        ("tests/wasm/replay_split.rt", ["--stack-size", "96"], "exited",
+         ["--expect", "42", "--summarize", "--fuel", "440"],
+         {"exit_status": 42, "recursive_helpers": [
+             {"index": 3, "result": 42, "children": 2, "decrements": [1, 2]}]}),
         ("tests/wasm/replay_static.rt", ["--stack-size", "64512"], "exited", ["--check-unit", "--expect", "42"],
          {"exit_status": 42, "stack": 64512, "projected_statics": 3}),
         ("tests/wasm/replay_static_tree.rt", ["--stack-size", "32"], "stack_overflow", ["--overflow"],

@@ -224,6 +224,7 @@ def main():
                   "until (spec kind) n ticks k ≡ 21 * k + 7", "prefix_cost", diagnostic="TacticRefused")
     reject_change("machine", "Descend", "31 + 2 * tree n", "31 + tree n", "cost",
                   diagnostic="TacticRefused")
+    reject_change("machine", "Descend", "40 + b + a", "40 + b + b", "cost", diagnostic="TacticRefused")
     reject_change("machine", "Summary", "n + (suc rule.delay + ticks rest)",
                   "n + (rule.delay + ticks rest)", "follow")
     reject_change("machine", "SummaryCall", "leb (c.bottom + 16 * (n + 1)) c.top",
