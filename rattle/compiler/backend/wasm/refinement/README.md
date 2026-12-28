@@ -249,7 +249,19 @@ The same transfer covers the other replay outcomes.
 
 The general theorems `returning`, `refused`, `infinite` and `metered` also accept programs with external definitions via `Compatible`. Every existing system call must keep its implementation. Where a function lacks a MIR definition and has a foreign implementation, the larger program must keep that foreign implementation and leave the MIR ID vacant. An ID with the standard faulting fallback can be filled freely. The CLI starts from a closed projection, so these conditions follow directly from `Contains`.
 
-The report sets `function_extensions_checked` for all replay certificates, including recursive summaries and commands with statics. The CLI proves the conditional theorem. Applying it to a particular source build still requires matching that build to the projected definitions, declarations, statics and entry. The report keeps `source_contracts_checked` false.
+The report sets `function_extensions_checked` for all replay certificates, including recursive summaries and commands with statics.
+
+### Inheriting a verified MIR contract
+
+Each execution replay certificate also includes `inherits` and sets `conditional_contract_transfer_checked`. [Contract.antt](src/Contract.antt) fixes the entry ID, the absence of loader inputs and the observed Wasm behavior. Given a larger MIR program satisfying `Contains` and a proof of [`IsCorrect`](../../../../logic/guarantees/src/Guarantee.antt) for its `main`, every nondecreasing, unbounded sampling keeps these properties.
+
+- No sample shows a crash. Every sample satisfies `always` on its visible system calls.
+- Every exit satisfies `ensures` for its status and visible calls. MIR returns supply a byte directly. An explicit platform exit hides the final request and uses its argument modulo 256. A stack refusal has no return postcondition. A panic requires `may_panic`.
+- A claim of totality rules out a run whose samples are all running or deadlocked. [Silence.antt](src/Silence.antt) proves that a running sample with no visible calls cannot hide a completed call in earlier MIR steps. Unbounded sampling covers every MIR step, so the fair run meets the claim's assumptions on completed calls. This applies to silent divergence as well as terminating commands.
+
+Exact and whole-page budgets have identical statuses and call traces. Map refusals remain visible in the resource ledger. The theorem covers the current silent observations. It does not derive an operation limit for a general WASI runtime.
+
+`Contract.verified` takes the native [`IsVerified`](../../../../logic/guarantees/src/Verified.antt) theorem for crates linked with a bare loader. The projected declarations use the native linker's `any_trait_id`. Applying this to a particular source build still requires matching its definitions, declarations, ordered statics and entry. The CLI does not consume an arbitrary source verdict and keeps `source_contracts_checked` false.
 
 ### Resolving generic calls and raw pointers
 
@@ -948,6 +960,8 @@ wasmedge build/total.wasm  # exits with status 3
 
 This case accepts an exact MIR entry returning any constant `u8`. It needs enough engine resources for the three functions and at least 16 bytes of guest stack after rounding.
 
+[Constant.antt](src/Constant.antt) constructs a one-function crate from that projected entry, checks its MIR types and headers, and proves `IsVerified` for a fixed contract. The program makes no system calls, cannot panic and returns the projected byte on success. Its four scheduled turns enter the function, reserve the frame, return and halt. Each turn reduces a rank, including an early refusal at the reservation. Pauses preserve the rank, so a fair run must end. The `kept` theorem transfers this contract through `Contract.verified` to the exact module's sampled behavior. The report sets `projected_contract_checked`. The [projection](../src/lib.rt) and the identification of the original entry remain trusted.
+
 ## Build and recheck
 
 Each command pair accepts a source file or a target, with an optional `--stack-size BYTES`. The first writes the checked bytes and an adjacent `.proof.json` only after a fresh AnTT verdict. The second rebuilds the MIR, checks the bytes **on disk** against a newly generated theorem, then compares the module and report with the rebuild. Use the same options. The checker never executes a proof from the report. Treat a missing or mismatched report as a failed recheck. The SHA-256 values identify the inputs and module for auditing.
@@ -962,7 +976,9 @@ All checks assume a single thread with no foreign code or input. Replay supports
 - [x] **Check the claim in CI.** [proofs.py](../../../../tests/wasm/proofs.py) checks the library and a false exit claim. [certificates.py](../../../../tests/wasm/certificates.py) builds and rechecks real modules for 0, 3 and 255, then changes the constant, guard, calls, import, trailing bytes and report. [finish.py](../../../../tests/wasm/finish.py) separately exercises the 0 and 16 byte stack boundaries in WasmEdge interpreter, JIT and AOT modes.
 - [x] [Preserve all replay outcomes under function-table extension](#extending-the-mir-function-table), including static initialization and the full sequence of observations.
 - [x] Preserve existing external definitions with [`Compatible`](src/Transport.antt) while adding functions and platform rows.
-- [ ] **Link source contracts and whole-program proofs.** Match a specific verified source program to the entry projection, account for additional declarations and statics, and connect its contracts to all supported outcomes. The driver does not yet verify arbitrary source contracts or consume a native verdict.
+- [x] [Transfer a linked MIR contract](#inheriting-a-verified-mir-contract) to every sampling of a silent replay, given native correctness for the same entry.
+- [x] [Prove the projected constant entry's contract](#check-a-constant-return) with the native MIR type checker and all-schedules semantics.
+- [ ] **Link source contracts and whole-program proofs.** Match a specific verified source build to the entry projection, account for additional declarations and statics, and consume its native verdict.
 
 ## Trust boundary
 

@@ -103,7 +103,10 @@ def reject_change(theory, module, before, after, lemma, *, diagnostic="TypeMisma
         wasm.write_text(body.replace(before, after))
         result = subprocess.run([ANTT, "check", "--no-cache", source], capture_output=True, text=True)
         log = result.stdout + result.stderr
-        if result.returncode != 1 or f"{diagnostic}: in `{lemma}`" not in log:
+        matched = any(f"{diagnostic}:" in line and
+                      (f"{diagnostic}: in `{lemma}`" in line or line.endswith(f"(in `{lemma}`)"))
+                      for line in log.splitlines())
+        if result.returncode != 1 or not matched:
             sys.exit(f"expected a failed proof of {lemma}\n{log}")
         print(f"AnTT rejected the changed {theory} model at {lemma}.")
 
@@ -128,10 +131,15 @@ def main():
                                       "RattleWasm.Timeline", "RattleWasm.ReplayRange", "RattleWasm.Protected",
                                       "RattleWasm.Dirty", "RattleWasm.Delta", "RattleWasm.Incremental",
                                       "RattleWasm.PageBudget", "RattleWasm.Product", "RattleWasm.Link",
-                                      "RattleWasm.Extension", "RattleWasm.ExtensionCheck", "RattleWasm.Transport"}
+                                      "RattleWasm.Extension", "RattleWasm.ExtensionCheck", "RattleWasm.Transport",
+                                      "RattleWasm.Contract", "RattleWasm.Silence", "RattleWasm.Constant",
+                                      "RattleGuarantees.Guarantee", "RattleGuarantees.Verified"}
     report = check(THEORY / "src", required, ROOT / "build/wasm/proofs/refinement.json")
     print(f"AnTT accepted {report['sums']['admitted']} declarations without holes or axioms.")
     check_reference()
+    reject_change("machine", "Constant", "(status ≡ n) ×", "(status ≡ suc n) ×", "valid")
+    reject_change("machine", "Constant", "functions = [ (0, entry n) ]",
+                  "functions = [ (1, entry n) ]", "included")
     reject_change("machine", "ExtensionCheck", "zero ↦ no_foreign_code 0",
                   "zero ↦ foreign.foreign 0", "kept")
     reject_change("machine", "ExtensionCheck", "functions = (complete 42 0).program.functions",

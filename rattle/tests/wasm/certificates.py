@@ -42,6 +42,8 @@ def exercise(folder):
                 or report["exit_status"] != code or report["antt"] != "accepted"
                 or report["stack"] != (16 if options else 8388608)
                 or report["source_contracts_checked"] or "proof : Refines" not in report["certificate"]
+                or report.get("projected_contract_checked") is not True
+                or f"kept : Constant.Keeps {code} {report['stack']}" not in report["certificate"]
                 or not any(item["file"] == "wasi.mir" for item in report["mir"])):
             raise SystemExit(f"bad proof report for {source}")
         result = subprocess.run([os.environ.get("WASMEDGE", "wasmedge"), module],
@@ -267,6 +269,8 @@ def exercise_replay(folder):
         if (report["scope"] != "execution-replay-v1" or report["outcome"] != outcome
                 or not report["mir_execution_checked"] or report["source_contracts_checked"]
                 or report.get("function_extensions_checked") is not True
+                or report.get("conditional_contract_transfer_checked") is not True
+                or "inherits {κ μ} : Contract.Inherits " not in report["certificate"]
                 or f"linkable : Extension.{extension} " not in report["certificate"]
                 or report["wasm_sha256"] != hashlib.sha256(body).hexdigest()
                 or report["antt"] != "accepted" or f"sample : {theorem}" not in report["certificate"]

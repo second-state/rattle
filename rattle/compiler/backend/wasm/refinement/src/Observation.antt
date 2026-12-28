@@ -64,15 +64,18 @@ Refines src code entry =
     → Samples (behavior code entry) observed
     → Allows src (λ _ _. false) observed
 
-pub every_step : {src : Source} {code : Image} {entry : Wasm}
-    → Refines src code entry
-    → Allows src (λ _ _. false) (behavior code entry)
-every_step refines = refines _ (record {
+pub identity : (body : Behavior) → Samples body body
+identity _ = record {
   clock = λ n. n;
   ordered = λ _. omega;
   unbounded = λ n. (n, omega);
   reads = λ _. refl;
-})
+}
+
+pub every_step : {src : Source} {code : Image} {entry : Wasm}
+    → Refines src code entry
+    → Allows src (λ _ _. false) (behavior code entry)
+every_step refines = refines _ (identity _)
 
 mod _ (f : ℕ → ℕ) (monotone : (n : ℕ) → f n ≤ f (suc n)) where
   later : (n k : ℕ) → n ≤ k → f n ≤ f k

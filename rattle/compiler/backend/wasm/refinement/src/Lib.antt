@@ -85,6 +85,9 @@ pub mod Observation
 pub mod Transport
 pub mod Extension
 pub mod ExtensionCheck
+pub mod Silence
+pub mod Contract
+pub mod Constant
 pub mod Refusal
 pub mod Timeline
 pub mod PageBudget
@@ -95,12 +98,16 @@ from RattleIntegers.Integer use pos
 from RattleLanguage.Syntax use u8
 from RattleLanguage.Value use int, to_bits
 from RattleMachine.Machine use halted, returned
+from RattleWasm.Command use ExecutionFrom
+use RattleWasm.Constant
 from RattleWasm.Execution use Gives, execute, exit_of, image, initial
 pub from RattleWasm.Execution use End, normal, proc_exit, sub32, trap
+use RattleWasm.Extension
 from RattleWasm.Machine use run
 from RattleWasm.Mir use Returns, simulate, source
 from RattleWasm.Module use Bytes, binary
 from RattleWasm.Simulation use Exits, Simulation as Simulates, allowed
+use RattleWasm.Status
 from RattleWasm.Termination use terminal
 from native.Bool use eqb, ltb
 from std.Bool use cond, false, true
@@ -181,6 +188,7 @@ pub record Refines (bytes crate : Bytes) (stack code : ℕ) : Type 1 where
   pub all_exits : (fuel n : ℕ)
       → Exits (run (image code) fuel (initial (1024 + stack) code)) n
       → Allows (source code stack) (λ _ _. false) (terminal n [])
+  pub linkable : Extension.Linkable (source code stack) (image code) (initial (1024 + stack) code)
   pub explains : Allows (source code stack) (λ _ _. false) (terminal code [])
 
 abbrev pub expected : (stack code : ℕ) → End
@@ -190,11 +198,13 @@ gives : (stack code : ℕ)
     → code < 256
     → 16 ≤ stack
     → 1024 + stack ≤ 1073741824
-    → Gives (some (expected stack code)) code × (observe (expected stack code) ≡ exited code)
+    → Gives (some (expected stack code)) code
+      × (observe (expected stack code) ≡ exited code)
+      × (expected stack code ≡ Status.expected (1024 + stack) code)
 gives stack zero byte room fits =
-    rw (restores_on_success (1024 + stack) 1024 omega omega) (refl, refl)
+    rw (restores_on_success (1024 + stack) 1024 omega omega) (refl, refl, refl)
 gives stack (suc n) byte room fits =
-    rw (exits_on_failure (1024 + stack) 1024 (suc n) omega omega omega byte) (refl, refl)
+    rw (exits_on_failure (1024 + stack) 1024 (suc n) omega omega omega byte) (refl, refl, refl)
 
 pub certify : (bytes crate : Bytes) (stack code : ℕ)
     → code < 256
@@ -209,6 +219,17 @@ certify bytes crate stack code byte room fits emitted mir reaches =
     let final = run (image code) 40 (initial (1024 + stack) code) in
     let exit = exit_of final code (rw reaches status.0) in
     let sim = simulate code stack mir (1024 + stack) omega byte exit in
+    let command : ExecutionFrom (source code stack) stack (image code) (initial (1024 + stack) code)
+        40 =
+      record {
+        code = code;
+        byte_code = byte;
+        reaches = exit;
+        observed = rw⁻¹ status.2 reaches;
+        simulation = sim;
+        all_exits = allowed sim;
+        explains = allowed sim 40 code exit;
+      } in
     record {
       byte = byte;
       room = room;
@@ -218,7 +239,15 @@ certify bytes crate stack code byte room fits emitted mir reaches =
       outcome = expected stack code;
       reaches = reaches;
       status = status.1;
-      simulation = sim;
-      all_exits = allowed sim;
-      explains = allowed sim 40 code exit;
+      simulation = command.simulation;
+      linkable = Extension.linkable command refl λ _. refl;
+      all_exits = command.all_exits;
+      explains = command.explains;
     }
+
+pub keeps : {bytes crate : Bytes} {stack code : ℕ}
+    → Refines bytes crate stack code
+    → Constant.Typed code
+    → Constant.Keeps code stack
+keeps {stack = stack} {code = code} proof ok =
+    Constant.keeps code stack ok proof.byte proof.mir proof.linkable

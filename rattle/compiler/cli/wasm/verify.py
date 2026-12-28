@@ -18,7 +18,8 @@ def numbers(data):
 def certificate(module, crate, stack, code):
     # Only decimal numerals enter the trusted template. Recreate it from
     # fresh MIR even when rechecking an existing module and report.
-    return f"""from RattleWasm use Refines, certify
+    return f"""from RattleWasm use Refines, certify, keeps
+use RattleWasm.Constant
 from RattleWasm.Module use Bytes
 from RattleTrees.Proofs.Tree use pure-bind
 from std.List use [], ◌∷◌
@@ -32,6 +33,9 @@ crate = {numbers(crate.encode())}
 
 proof : Refines bytes crate {stack} {code}
 proof = certify bytes crate {stack} {code} omega omega omega refl (simp pure-bind) refl
+
+kept : Constant.Keeps {code} {stack}
+kept = keeps proof refl
 """
 
 
@@ -104,8 +108,13 @@ def specialized(mode, crate, work, module, requested, stack):
         host = "WASI fd_write returns an error or a count within the request, normal _start return"
     else:
         text = certificate(module, crate, stack, code)
-        verdict = check(project(work, text), REFINEMENT | {"WasmCertificate"})
-        details = {}
+        modules = {"WasmCertificate", "RattleWasm.Constant", "RattleWasm.Contract",
+                   "RattleGuarantees.Verified", "RattleGuarantees.Typed"}
+        verdict = check(project(work, text), REFINEMENT | modules, declared=True)
+        if not {"proof", "kept"}.issubset(verdict["declared"]["WasmCertificate"]):
+            raise ValueError("missing constant execution or projected contract proof")
+        details = {"projected_contract_checked": True,
+                   "projected_contract": f"total, no system calls, no panic, returns {code} on success"}
         host = "WASI proc_exit and normal _start return"
     if not whole:
         details["exit_status"] = code

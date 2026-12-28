@@ -6,6 +6,7 @@ antt_library(
     name = "refinement",
     deps = [
         "//compiler/backend/refinement/behavior",
+        "//logic/guarantees",
         "//logic/linux/inputs",
         "//logic/semantics/denotation",
         "//logic/semantics/ieee",

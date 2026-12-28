@@ -1,0 +1,112 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Samples can skip MIR steps. A quiet sample rules out an earlier call
+-- even when refusals have been removed from the observed trace.
+from Prim.Native.Nat use zero, suc, ℕ, ◌≤◌
+from Prim.Native.String use String
+from RattleBehavior.Behavior use Shows, Status, has_exited
+from RattleBehavior.Proofs.Behavior use IsRunning
+from RattleDenotation.Operations use Request, plain
+from RattleDenotation.Platform use Event, SystemCall, calls_in
+from RattleDenotation.Program use Program
+from RattleGuarantees.Calls use calls_of
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp, map_pages
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use Value
+from RattleMachine.Fairness use Run
+from RattleMachine.Machine use
+    State, Step, calls_platform, performs, schedules, spawn_fails, trace_of
+from RattleMachine.World use RequestChoice, World, perform, refusals, start_call
+from RattleMemory.Memory use ThreadId
+from RattleMemory.Proofs.Memory use IfDone
+from RattleMemory.Result use Result, done
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none
+from std.Path use refl, subst, ◌≡◌
+
+abbrev Silent : List Event → Type 0
+Silent events = calls_in events ≡ []
+
+earlier : (xs more : List Event) → Silent (xs ++ more) → Silent xs
+earlier [] _ _ = refl
+earlier (Event.requested _ _ ∷ _) _ bad = absurd grind_qf
+earlier (Event.replied _ _ ∷ _) _ bad = absurd grind_qf
+earlier (_ ∷ rest) more ok = earlier rest more ok
+
+empty : (xs : List Event) → Silent xs → calls_of xs ≡ []
+empty [] _ = refl
+empty (Event.replied _ _ ∷ _) bad = absurd grind_qf
+empty (Event.requested _ _ ∷ _) bad = absurd grind_qf
+empty (_ ∷ rest) ok = empty rest ok
+
+refused : (o : MemoryOp) (answer : MemoryAnswer o) (xs : List Event)
+    → Silent (refusals o answer xs)
+    → Silent xs
+refused (map_pages size) none xs ok = earlier xs [ Event.map_refused size ] ok
+refused _ _ _ it = it
+
+mod _ (target : Target) (me : ThreadId) (w : World) where
+  abbrev Kept : (A : Type 0) → A × World → Type 0
+  Kept _ result = Silent result.1.trace → Silent w.trace
+
+  world : (r : Request) (choice : RequestChoice r) → IfDone (perform target me r choice w) (Kept _)
+  world (plain o) _ = grind λ (answer : MemoryAnswer o). refused o answer w.trace
+  world _ _ = grind (earlier w.trace)
+
+  platform : (row : Option SystemCall) (name : String) (values : List Value) (junk : ℕ → ℕ)
+      → IfDone (start_call target me row name values junk w) (Kept _)
+  platform _ _ _ _ = grind (earlier w.trace)
+
+keep : {A : Type 0} (xs : List Event) {r : Result (A × World)} {a : A} {w : World}
+    → r ≡ done (a, w)
+    → IfDone r (λ pair. Silent pair.1.trace → Silent xs)
+    → Silent w.trace
+    → Silent xs
+keep xs same = subst (λ result. IfDone result λ pair. Silent pair.1.trace → Silent xs) same
+
+either : (b : Bool) (x y : State) (trace : List Event)
+    → trace_of x ≡ trace
+    → trace_of y ≡ trace
+    → Silent (trace_of (cond b x y))
+    → Silent trace
+either true _ _ _ a _ = subst Silent a
+either false _ _ _ _ b = subst Silent b
+
+back : {p : Program} {a b : State} → Step p a b → Silent (trace_of b) → Silent (trace_of a)
+back {p} (schedules _ w me _ _ _ (performs r _ _ c _ _ same)) ok =
+    keep w.trace same (world p.declarations.target me w r c) ok
+back {p} (schedules _ w me _ _ _ (calls_platform name args _ _ junk it after same)) ok =
+    keep w.trace same (platform p.declarations.target me w (p.system_calls name) name args junk)
+      (either it.row.exits _ _ after.trace refl refl ok)
+back (schedules _ w _ _ _ _ (spawn_fails _ _ _)) ok = earlier w.trace _ ok
+back _ ok = ok
+
+mod _ {p : Program} (run : Run p) where
+  quiet_before :
+      (i j : ℕ) → i ≤ j → Silent (trace_of (run.state j)) → Silent (trace_of (run.state i))
+  quiet_before i zero bound ok = let same : i ≡ 0 = omega in rw same ok
+  quiet_before i (suc j) bound ok =
+      let cases : (i ≡ suc j) ⊎ (i ≤ j) = omega in
+      elim cases [
+        | inl same ↦ rw same ok
+        | inr earlier ↦ quiet_before i j earlier (back (run.step j) ok)
+      ]
+
+  as_shown : {m : State} {status : Status} {seen : List Event}
+      → IsRunning m
+      → Shows m status seen
+      → seen ≡ []
+      → Silent (trace_of m)
+  as_shown bad (has_exited _ _ _ _) _ = absurd bad
+  as_shown _ _ quiet = quiet
+
+  pub no_calls : (i j : ℕ) {status : Status} {seen : List Event}
+      → i ≤ j
+      → IsRunning (run.state j)
+      → Shows (run.state j) status seen
+      → seen ≡ []
+      → calls_of (trace_of (run.state i)) ≡ []
+  no_calls i j bound live shown quiet =
+      empty (trace_of (run.state i)) (quiet_before i j bound (as_shown live shown quiet))

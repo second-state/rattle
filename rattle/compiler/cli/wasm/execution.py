@@ -1007,14 +1007,22 @@ def parse_outcome(parser, argv=None):
 
 
 def extension_claim(claim, main, stack, declarations, outcome="exited", growth_budget=None):
-    """Preserve the selected observation and ledger when linking additional MIR functions."""
+    """Preserve observations and inherit a linked main's contract if given its correctness."""
     theorem = {"exited": "linkable", "stack_overflow": "overflow", "diverges": "diverging"}[outcome]
     target = "Extension.Linkable"
     machine = "program launch"
+    inherit = "linked"
+    behavior = "Observation.behavior"
+    mode = ""
     if growth_budget is not None:
         theorem = "growth"
         target = f"Extension.Metered {page_basis(growth_budget)}"
         machine = "program page_mapper launch"
+        inherit = "metered"
+        behavior = "Refusal.behavior"
+        mode = f"{page_basis(growth_budget)} "
+    elif "use RattleWasm.Observation\n" not in claim:
+        claim = "use RattleWasm.Observation\n" + claim
     source = f"(compiler_source entries {main} {stack})"
     if declarations or growth_budget is not None:
         source = f"(Statics.attach items {source})"
@@ -1023,9 +1031,12 @@ def extension_claim(claim, main, stack, declarations, outcome="exited", growth_b
     (Extension.{theorem} certificate refl (λ _. refl))"""
     else:
         proof = f"Extension.{theorem} certificate.refines refl (λ _. refl)"
-    return "use RattleWasm.Extension\n" + claim + f"""
+    return "use RattleWasm.Extension\nuse RattleWasm.Contract\n" + claim + f"""
 linkable : {target} {source} {machine}
 linkable = {proof}
+
+inherits {{κ μ}} : Contract.Inherits {{κ, μ}} {source} {main} ({behavior} {machine})
+inherits = Contract.{inherit} {main} refl refl {mode}{machine} linkable
 """
 
 
@@ -1100,9 +1111,11 @@ def certify(candidate, module, stack, options):
         if args.growth_bytes is not None:
             summary += f", {args.growth_bytes} growth bytes ({args.growth_budget} budget)"
     claim = extension_claim(claim, next(iter(table)), stack, declarations, details["outcome"], args.growth_budget)
-    modules.update({"RattleWasm.Extension", "RattleWasm.Transport"})
-    required.add("linkable")
+    modules.update({"RattleWasm.Extension", "RattleWasm.Transport", "RattleWasm.Contract",
+                    "RattleWasm.Silence", "RattleGuarantees.Guarantee", "RattleGuarantees.Verified"})
+    required.update({"linkable", "inherits"})
     details["function_extensions_checked"] = True
+    details["conditional_contract_transfer_checked"] = True
     theory = reference.prepare(work / "execution")
     verdict = validate_claim(theory, candidate, claim, modules, required)
     return verdict, claim, details, summary

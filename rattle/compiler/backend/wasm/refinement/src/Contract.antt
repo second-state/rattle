@@ -1,0 +1,242 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Conditional inheritance of main's contract by an entire silent run.
+-- A map refusal affects the ledger, not the list of system calls.
+from Prim.Native.Nat use ℕ, ◌%◌
+from Prim.Native.String use String
+from RattleBehavior.Behavior use
+    Allows, Behavior, Explanation, Shows, Source, Status, as_loaded, has_aborted, has_exited,
+    has_returned
+from RattleBehavior.Proofs.Behavior use
+    IsUnfinished, keeps_termination, never_crashes, never_halts, steps_to
+from RattleBehavior.Proofs.Statics use same_run, same_steps, still_fair
+from RattleDenotation.Operations use await_reply, on_world
+from RattleDenotation.Platform use Event, SystemCall, calls_in
+from RattleDenotation.Program use Program
+from RattleGuarantees.Crates use CrateCode, link
+from RattleGuarantees.Guarantee use Assumptions, Claim, IsCorrect, MayEndAs, main_call, may_block
+from RattleGuarantees.Proofs.Termination use fair_with_more, on_fair_runs
+from RattleGuarantees.Verified use IsVerified, Loader
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Syntax use FunctionId, Static, user_abort
+from RattleLanguage.Target use Target
+from RattleMachine.Fairness use in_calls
+from RattleMachine.Machine use State, halted, no_steps, start, trace_of
+from RattleMachine.Thread use Thread, at_node
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use Result, impossible
+from RattleTrees.Node use op
+from RattleWasm.Divergence use Active
+from RattleWasm.Extension use Contains, Linkable, Metered
+from RattleWasm.Machine use Image, State as Wasm, active, run
+from RattleWasm.Observation use Samples, behavior, identity, status
+from RattleWasm.PageBudget use Basis, Permits, assess, exact, host_pages
+use RattleWasm.Refusal
+from RattleWasm.Silence use no_calls
+from std.Bool use Bool, false, true
+from std.HLevel use ⊥_prop
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use Lift, inl, ∥∥₁_elim, ∥∥₁_map, ∥∥₁_prop
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Silent : Behavior → Type 0
+Silent body = (n : ℕ) → (body n).trace ≡ []
+
+pub record Keeps {κ μ} (claim : Claim {κ, μ}) (body : Behavior) : Type (κ ⊔ μ) where
+  pub safe : (n : ℕ) → ¬ ((body n).status ≡ Status.crashed)
+  pub always : (n : ℕ) → ∥ claim.always (body n).trace ∥₁
+  pub ensures :
+      (n code : ℕ) → (body n).status ≡ Status.exited code → ∥ claim.ensures code (body n).trace ∥₁
+  pub panic : (n : ℕ) → (body n).status ≡ Status.panicked → ∥ claim.may_panic ≡ true ∥₁
+  pub total :
+      (it : Assumptions) → claim.total ≡ some it → ¬ ((n : ℕ) → IsUnfinished (body n).status)
+
+-- In the platform-exit case the last request is hidden from the
+-- contract and its sole argument is truncated to one byte.
+parts : (a b : List Event) (x y : Event) → a ++ [ x ] ≡ b ++ [ y ] → (a ≡ b) × (x ≡ y)
+parts [] [] _ _ same = (refl, grind_qf)
+parts [] [ _ ] _ _ bad = absurd grind_qf
+parts [] (_ ∷ _) _ _ bad = absurd grind_qf
+parts [ _ ] [] _ _ bad = absurd grind_qf
+parts (_ ∷ _) [] _ _ bad = absurd grind_qf
+parts (_ ∷ a) (_ ∷ b) x y same = let rest = parts a b x y grind_qf in (grind_qf rest.0, rest.1)
+
+mod _ {κ μ} (claim : Claim {κ, μ}) where
+  abbrev End : State → Type μ
+  End (halted outcome trace) = MayEndAs claim outcome trace
+  End _ = Unit
+
+  abbrev Post : Status → List Event → Type μ
+  Post (Status.exited code) shown = claim.ensures code shown
+  Post Status.panicked _ = Lift {0, μ} (claim.may_panic ≡ true)
+  Post _ _ = Unit
+
+  post : {m : State} {st : Status} {shown : List Event} → Shows m st shown → End m → Post st shown
+  post (has_returned {code} {trace}) it =
+      let same : it.0 ≡ code = grind_qf only it.2 in
+      subst (λ n. claim.ensures n (calls_in trace)) same it.3
+  post (has_exited {code} trace id last args) it =
+      let (earlier, final) = parts it.0 trace it.1 (Event.requested id last) it.3 in
+      let same : it.2 % 256 ≡ code % 256 =
+        grind_qf only (it.4.is_it ∙ final, args, it.4.arguments) in
+      subst (claim.ensures (code % 256)) (ap calls_in earlier)
+        (subst (λ n. claim.ensures n (calls_in it.0)) same it.5)
+  post (has_aborted {kind = user_abort}) it = it
+  post _ _ = tt
+
+initial : (main : FunctionId) (mem : Result Memory) (m : State)
+    → start (main_call main) mem ≡ some m
+    → trace_of m ≡ []
+initial _ impossible m bad = absurd (none-ne-some m bad)
+initial _ _ _ same = ap trace_of (sym (some-injective _ _ same))
+
+excused : (it : Assumptions) (t : Thread) → in_calls (λ _ _. false) t ≡ true → may_block it t ≡ true
+excused _ (at_node (op (inl (on_world (await_reply _))) _) _) bad = absurd grind_qf
+excused _ _ bad = bad
+
+mod _ {κ μ} (src : Source) (main : FunctionId) (entry : src.main ≡ main_call main)
+    (claim : Claim {κ, μ}) (correct : IsCorrect (as_loaded src.config src.program) main claim)
+    (body : Behavior) (quiet : Silent body) where
+  abbrev loaded : Program
+  loaded = as_loaded src.config src.program
+
+  always : (time : ℕ) → ∥ claim.always (body time).trace ∥₁
+  always time =
+      let (m, (places, first)) = correct.starts in
+      rw (quiet time)
+        (correct.always [] (m, m, (places, first), no_steps m, initial main _ m first))
+
+  mod _ (why : Explanation src (λ _ _. false) body) where
+    began : RattleMachine.Machine.Starts loaded (main_call main) (why.run.state 0)
+    began = rw⁻¹ entry why.starts
+
+    ending :
+        (m : State) → RattleMachine.Machine.Steps src.program (why.run.state 0) m → ∥ End claim m ∥₁
+    ending (halted outcome trace) path =
+        correct.ends_well outcome trace (_, began, same_steps src.program loaded.statics path)
+    ending _ _ = ∣ tt ∣₁
+
+    after : (n : ℕ) → ∥ Post claim (body n).status (body n).trace ∥₁
+    after n = ∥∥₁_map (ending _ (steps_to why.run (why.clock n))) (post claim (why.explains n).0)
+
+    ends : (it : Assumptions) → claim.total ≡ some it → ¬ ((n : ℕ) → IsUnfinished (body n).status)
+    ends it promised endless =
+        let live = keeps_termination why endless in
+        let absent = λ (i : ℕ).
+          let (j, bound) = why.never_stops i in
+          no_calls why.run i (why.clock j) bound (live (why.clock j)) (why.explains j).0
+            (quiet j) in
+        on_fair_runs correct it promised (same_run src.program loaded.statics why.run) began
+          (still_fair src.program loaded.statics _ why.run (
+            fair_with_more (in_calls λ _ _. false) (may_block it) (excused it) why.run why.is_fair))
+          0 (λ n _. rw (absent n, absent 0) refl) (never_halts why.run live)
+
+  pub inherit : Allows src (λ _ _. false) body → Keeps claim body
+  inherit allowed =
+      let seen = λ (n : ℕ). ∥∥₁_elim allowed ∥∥₁_prop λ why. after why n in
+      record {
+        safe = λ n bad. ∥∥₁_elim allowed ⊥_prop λ why. never_crashes why n bad;
+        always = always;
+        ensures = λ n code same. ∥∥₁_map (seen n) (subst (λ s. Post claim s (body n).trace) same);
+        panic = λ n same.
+            ∥∥₁_map (seen n) λ it. (subst (λ s. Post claim s (body n).trace) same it).lower;
+        total = λ it promised endless. ∥∥₁_elim allowed ⊥_prop λ why. ends why it promised endless;
+      }
+
+-- Both budgets explain the same statuses and calls. Only the bound on
+-- mapped bytes can change when taking a whole host page into account.
+mod _ {κ μ} (src : Source) (main : FunctionId) (entry : src.main ≡ main_call main)
+    (claim : Claim {κ, μ}) (correct : IsCorrect (as_loaded src.config src.program) main claim)
+    (body : Behavior) (quiet : Silent body) where
+  charged : (mode : Basis) → Permits mode src body → Keeps claim body
+  charged exact allowed = inherit src main entry claim correct body quiet allowed
+  charged host_pages allowed =
+      let it =
+        inherit src main entry claim correct (λ n. assess host_pages (body n)) quiet
+          (∥∥₁_map allowed λ why. why.witness) in
+      record {
+        safe = it.safe;
+        always = it.always;
+        ensures = it.ensures;
+        panic = it.panic;
+        total = it.total;
+      }
+
+abbrev pub Every {κ μ} : Claim {κ, μ} → Behavior → Type (κ ⊔ μ)
+Every claim whole = (body : Behavior) → Samples whole body → Keeps claim body
+
+-- In particular, a replayed infinite loop rules out every choice
+-- of termination assumptions for a correct linked program.
+running : (s : Wasm) (flag : Bool) → Active s → IsUnfinished (status s flag)
+running (active _ _ _) _ _ = tt
+running _ _ bad = absurd bad
+
+pub not_total {κ μ} : (code : Image) (s : Wasm) (claim : Claim {κ, μ})
+    → Every claim (behavior code s)
+    → ((fuel : ℕ) → Active (run code fuel s))
+    → claim.total ≡ none
+not_total code s claim every endless = check claim.total refl
+  where
+    check : (value : Option Assumptions) → claim.total ≡ value → claim.total ≡ none
+    check none same = same
+    check (some it) same =
+        absurd ((every _ (identity _)).total it same λ n. running (run code n s) _ (endless n))
+
+-- The certificate supplies the inclusion theorem. The caller supplies
+-- the correctness of the linked program for that very entry.
+pub record Inherits {κ μ} (src : Source) (main : FunctionId) (whole : Behavior)
+    : Type ((κ ⊔ μ) + 1) where
+  pub entry : src.main ≡ main_call main
+  pub bare : src.config.inputs ≡ none
+  pub given : (q : Program)
+      → Contains src.program q
+      → (claim : Claim {κ, μ}) → IsCorrect q main claim
+      → Every claim whole
+
+mod _ {src : Source} (main : FunctionId) (entry : src.main ≡ main_call main)
+    (bare : src.config.inputs ≡ none) where
+  unchanged : (q : Program) → as_loaded src.config q ≡ q
+  unchanged q = rw bare refl
+
+  pub linked {κ μ} :
+      (code : Image) (s : Wasm) → Linkable src code s → Inherits {κ, μ} src main (behavior code s)
+  linked _ _ linkable = record {
+    entry = entry;
+    bare = bare;
+    given = λ q inside claim correct body view.
+        inherit (record src { program = q }) main entry claim (rw (unchanged q) correct) body
+          (λ n. ap (λ x. x.trace) (sym (view.reads n))) (linkable q inside body view);
+  }
+
+  pub metered {κ μ} : (mode : Basis) (code : Image) (index : Refusal.Hooks) (s : Wasm)
+      → Metered mode src code index s
+      → Inherits {κ, μ} src main (Refusal.behavior code index s)
+  metered mode _ _ _ linkable = record {
+    entry = entry;
+    bare = bare;
+    given = λ q inside claim correct body view.
+        charged (record src { program = q }) main entry claim (rw (unchanged q) correct) body
+          (λ n. ap (λ x. x.trace) (sym (view.reads n))) mode (linkable q inside body view);
+  }
+
+abbrev pub bare_loader : Loader (Unit {0})
+bare_loader = record { may_give = λ _. true; statics = λ _. []; exports = [] }
+
+no_extra : (xs : List Static) → xs ++ [] ≡ xs
+no_extra [] = refl
+no_extra (x ∷ xs) = rw (no_extra xs) refl
+
+pub verified {κ μ} : {src : Source} {main : FunctionId} {whole : Behavior}
+    → Inherits {κ, μ} src main whole
+    → (target : Target) (limits : CompilationConfig) (table : String → Option SystemCall)
+      (crates : List CrateCode)
+    → Contains src.program (link target limits table crates)
+    → (claim : Claim {κ, μ}) → IsVerified target limits table bare_loader crates main (λ _. claim)
+    → Every claim whole
+verified {main = main} proof target limits table crates inside claim checked =
+    let q = link target limits table crates in
+    let (input, starts) = checked.correct.starts in
+    proof.given q inside claim (
+      subst (λ xs. IsCorrect (record q { statics = xs }) main claim) (no_extra q.statics)
+        (checked.correct.given input starts))

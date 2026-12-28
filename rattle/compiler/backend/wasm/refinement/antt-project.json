@@ -3,6 +3,7 @@
   "mounts": {
     "RattleBehavior": "../../refinement/behavior",
     "RattleDenotation": "../../../../logic/semantics/denotation",
+    "RattleGuarantees": "../../../../logic/guarantees",
     "RattleIeee": "../../../../logic/semantics/ieee",
     "RattleIntegers": "../../../../logic/semantics/integers",
     "RattleLanguage": "../../../../logic/semantics/language",

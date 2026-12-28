@@ -3,14 +3,16 @@
 -- The closed slice of the MIR program reachable from a constant entry.
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
 from RattleBehavior.Behavior use Source
-from RattleDenotation.Operations use Call, Invocation, Op, call, for_frame, reserve
+from RattleDenotation.Operations use Call, Invocation, Op, for_frame, reserve
 from RattleDenotation.Program use enter, no_foreign_code
+from RattleGuarantees.Crates use any_trait_id
+from RattleGuarantees.Guarantee use main_call
 from RattleIntegers.Integer use pos
 from RattleLanguage.Syntax use
     Function, Ty, assign, constant, copy, non_null, operand, raw_pointer, return, skip, u32, u8,
     unit, usize, ◌⨾◌
 from RattleLanguage.Target use x86_64
-from RattleLanguage.Types use Declarations, scalar
+from RattleLanguage.Types use Declarations
 from RattleLanguage.Value use Value, int
 from RattleMachine.History use empty_history
 from RattleMachine.Machine use Starts, State, halted, halts, moves, returned, running
@@ -43,7 +45,7 @@ entry code = record {
 }
 
 abbrev pub entry_call : ℕ → Invocation
-entry_call id = call (record { id = id; generic_args = [] }) [] (scalar (Ty.int u8))
+entry_call = main_call
 
 abbrev pub declarations : Declarations
 declarations = record {
@@ -52,7 +54,7 @@ declarations = record {
   types = λ _. none;
   impls = λ _. none;
   thread_locals = λ _. none;
-  any_trait = 0;
+  any_trait = any_trait_id;
 }
 
 abbrev pub command : (ℕ → Option Function) → (id stack : ℕ) → Source

@@ -1676,8 +1676,6 @@ def check_extension(theory, module, table, stack, statics=None, *, claim=None, o
                  else replay_claim(module, table, stack, 42))
     if statics or growth_budget:
         extended = f"Statics.attach items ({extended})"
-    else:
-        claim = "use RattleWasm.Observation\n" + claim
     observation = "Observation.Refines whole program launch"
     if growth_budget == "wasm":
         observation = "Refusal.Refines PageBudget.host_pages whole program page_mapper launch"
@@ -1701,7 +1699,20 @@ whole_observation = linkable whole.program (record {{
     functions = Extension.includes Reference.reference entries whole.program covered;
 }})
 """
-    validate_claim(theory, module, claim, {"RattleWasm.Extension"}, {"linkable", "covered", "whole_observation"})
+    required = {"linkable", "inherits", "covered", "whole_observation"}
+    if outcome == "diverges":
+        claim = "from RattleGuarantees.Guarantee use Claim, IsCorrect\n" + claim + f"""
+no_total {{κ μ}} : (contract : Claim {{κ, μ}}) → IsCorrect whole.program {main} contract
+    → contract.total ≡ none
+no_total contract correct = Contract.not_total program launch contract
+    ((inherits {{κ, μ}}).given whole.program (record {{
+        declarations = refl;
+        statics = refl;
+        functions = Extension.includes Reference.reference entries whole.program covered;
+    }}) contract correct) certificate.refines.forever
+"""
+        required.add("no_total")
+    validate_claim(theory, module, claim, {"RattleWasm.Extension", "RattleWasm.Contract"}, required)
     if growth_budget == "wasm":
         changed = claim.replace(observation, observation.replace("host_pages", "exact"))
         (theory / "Lib.antt").write_text(changed)
