@@ -25,10 +25,14 @@ from std.Option use IsSome, none
 from std.Path use refl, ◌≡◌
 """
     with tempfile.TemporaryDirectory() as work:
-        theory = reference.prepare(Path(work))
+        # Exercise the native link imports on a clean runner, before a compiler
+        # bootstrap or an unrelated test can populate build/x86-model.
+        theory = reference.prepare(Path(work), linked=True)
         proof = theory / "Lib.antt"
-        proof.write_text(imports + reference.alignment({1: valid, 2: valid}))
-        report = check(theory, reference.REFERENCE | {"WasmCertificate"},
+        proof.write_text("use RattleWasmReference.Native\n" + imports + reference.alignment({1: valid, 2: valid}))
+        linked = {"WasmCertificate", "RattleWasmReference.Native", "Rattle-codegen-specs.Program",
+                  "Rattle-link-specs.Loading", "X86.Base.Bits", "X86User.Abi.Elf"}
+        report = check(theory, reference.REFERENCE | linked,
                        ROOT / "build/wasm/proofs/reference.json", declared=True)
         if "aligned" not in report["declared"]["WasmCertificate"]:
             sys.exit("missing packed MIR correspondence check")

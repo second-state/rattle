@@ -8,7 +8,7 @@ import json
 import re
 import subprocess
 
-from checker import SIMULATION, check, ensure_table
+from checker import SIMULATION, check
 import mir_reference as reference
 
 
@@ -1247,8 +1247,6 @@ def certify(candidate, module, stack, options, crate, inputs):
         required.update({"read_application", "matches", "application_observation"})
         details["application_functions_checked"] = True
         if args.link_units:
-            # The compiler's code_of lives in Program alongside the native backend theorem.
-            ensure_table()
             declarations = unit.ordered(declarations)
             modules.update({"RattleWasmReference.Native", "Rattle-codegen-specs.Program", "RattleGuarantees.Typed"})
             required.update({"read_dependencies", "included", "native_observation", "native_inherits"})
@@ -1326,6 +1324,6 @@ def certify(candidate, module, stack, options, crate, inputs):
     required.update({"linkable", "inherits"})
     details["function_extensions_checked"] = True
     details["conditional_contract_transfer_checked"] = True
-    theory = reference.prepare(work / "execution")
+    theory = reference.prepare(work / "execution", linked=args.link_units)
     verdict = validate_claim(theory, candidate, claim, modules, required)
     return verdict, claim, details, summary

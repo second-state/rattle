@@ -92,6 +92,18 @@ model_body() {
   tail -n +$(($(model_header "$1" | wc -l) + 1)) "${X86_MODEL:-../x86-model}/$1"
 }
 
+# The lock's sums leave out the license headers, so those are kept where antt doesn't read them, in HEADERS.
+write_model() {
+  local sum file to
+  while read -r sum file; do
+    to=$1/${file%%/*}/${file#*/*/*/}
+    mkdir -p "${to%/*}"
+    { echo "${to#"$1"/}:"; model_header "$file"; echo; } >> "$1/HEADERS"
+    model_body "$file" > "$to"
+    echo "$sum  $to"
+  done < compiler/backend/refinement/model/source/model.lock | sha256sum --check --strict --quiet
+}
+
 # write_call_table FOLDER. It has to write the same modules as logic/linux/table/call_table.bzl,
 # so it keeps their license headers beside that folder, in HEADERS.
 write_call_table() {

@@ -18,18 +18,6 @@ replace() {
 
 # ---- The model of x86, and its table of system calls
 
-# The lock's sums leave out the license headers, so those are kept where antt doesn't read them, in HEADERS.
-write_model() {
-  local sum file to
-  while read -r sum file; do
-    to=$1/${file%%/*}/${file#*/*/*/}
-    mkdir -p "${to%/*}"
-    { echo "${to#"$1"/}:"; model_header "$file"; echo; } >> "$1/HEADERS"
-    model_body "$file" > "$to"
-    echo "$sum  $to"
-  done < compiler/backend/refinement/model/source/model.lock | sha256sum --check --strict --quiet
-}
-
 mkdir -p build
 rm -rf build/{x86-model,call-table,mounts}.new
 write_model build/x86-model.new

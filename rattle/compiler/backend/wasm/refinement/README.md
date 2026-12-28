@@ -274,6 +274,8 @@ Imported functions still use their projected definitions. The unit parser reads 
 
 [Native.antt](reference/src/Native.antt) parses the checksummed units and links the compiler’s [`code_of`](../../codegen/specs/Program.antt) results. The driver proposes all local declarations in that order. AnTT checks them against both the packed declaration format and the linked program. The native lookup supplies types, impls and thread locals. The native ordering of statics fixes their MIR block IDs. Wasm addresses still come from placement hints keyed by ID. The loader, disjointness and initial byte checks use the resulting memory from the beginning of replay. `linked_declarations` includes declarations outside the projection.
 
+The native linker specification imports the x86 and Linux models. On a clean checkout, `--link-units` and `--prove-total` generate `build/x86-model` and `build/call-table` from `../x86-model` (or `X86_MODEL`) with the bootstrap's lock checks. The verifier checks the model against [model.lock](../../refinement/model/source/model.lock) before reuse.
+
 `native_observation` checks the same execution against this link for exit, stack refusal, silent divergence and metered growth. `native_inherits` accepts a native `IsVerified` proof for those exact crates and entry under the bare loader. This step is conditional. The [tests](../../../../tests/wasm/machine.py) cover multiple statics in a different discovery order, an extra impl outside the projection, a loop reading a static, an overflowing recursive call and a page mapping.
 
 ### Inheriting a verified MIR contract

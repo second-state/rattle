@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Run the AnTT kernel on a project from source and require an unconditional verdict."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -63,21 +64,41 @@ def check(source, required, output=None, *, declared=False):
     return report
 
 
+def _install(name, writer, subdir="."):
+    """Publish a complete, lock-checked bootstrap input atomically on first use."""
+    target = ROOT / "build" / name
+    if target.is_dir():
+        return target
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as work:
+        generated = Path(work) / name
+        subprocess.run(["bash", "-eo", "pipefail", "-c", 'source bootstrap/steps.sh; "$1" "$2"',
+                        "bootstrap-input", writer, generated / subdir], cwd=ROOT, check=True)
+        try:
+            generated.rename(target)
+        except OSError:
+            # Another checker may have installed the same input concurrently.
+            if not target.is_dir():
+                raise
+    return target
+
+
 def ensure_table():
-    """A clean proof runner needs only the pinned syscall table from the bootstrap."""
-    table = ROOT / "build/call-table"
-    if not table.exists():
-        table.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=table.parent) as work:
-            generated = Path(work) / "call-table"
-            subprocess.run(["bash", "-ec", 'source bootstrap/steps.sh; write_call_table "$1/src"',
-                            "write-table", generated], cwd=ROOT, check=True)
-            try:
-                generated.rename(table)
-            except OSError:
-                # Another checker may have installed the table concurrently.
-                if not (table / "src").is_dir():
-                    raise
+    _install("call-table", "write_call_table", "src")
+
+
+def ensure_native():
+    """The native code_of specification also imports the x86 and Linux models."""
+    ensure_table()
+    model = _install("x86-model", "write_model")
+    # A previous bootstrap may have left an older model in the shared build tree.
+    lock = ROOT / "compiler/backend/refinement/model/source/model.lock"
+    for row in lock.read_text().splitlines():
+        digest, source = row.split()
+        library, _, _, module = source.split("/", 3)
+        path = model / library / module
+        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            raise ValueError(f"{path} differs from {lock}, run bootstrap/mounts/generate.sh")
 
 
 def rebased(theory):

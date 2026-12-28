@@ -7,7 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 
-from checker import ROOT, THEORY, rebased
+from checker import ROOT, THEORY, ensure_native, rebased
 
 
 REFERENCE = {"RattleWasmReference", "RattleWasm.Observation", "Rattle-encoding-specs.File",
@@ -16,8 +16,10 @@ REFERENCE = {"RattleWasmReference", "RattleWasm.Observation", "Rattle-encoding-s
              "Rattle-mir-specs.Bodies", "Rattle-mir-specs.Meaning"}
 
 
-def prepare(folder):
+def prepare(folder, *, linked=False):
     """Stage the same specs and type declarations as the native rechecker once per run."""
+    if linked:
+        ensure_native()
     subprocess.run(["bash", "bootstrap/recheck/claim.sh", "verified", folder], cwd=ROOT, check=True)
     crates = rebased(folder / "Claim")["mounts"]
     config = rebased(THEORY)
