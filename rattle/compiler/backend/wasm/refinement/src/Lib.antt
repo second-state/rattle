@@ -96,6 +96,7 @@ pub mod Pure
 pub mod PureRun
 pub mod PureLoader
 pub mod PureLinux
+pub mod PureTrace
 pub mod Constant
 pub mod Refusal
 pub mod Timeline

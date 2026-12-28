@@ -259,14 +259,13 @@ def image_input(module, table, *, binary=None, watch_maps=False):
     entry, functions, symbols, names, bodies, wat = disassemble(module)
     mapper = ""
     if watch_maps:
-        matches = re.findall(r"func\[(\d+)\] .*?<wasi::pages::map>$", names, re.MULTILINE)
-        if len(matches) != 1:
-            raise ValueError("expected one wasi::pages::map function")
-        resize = re.findall(r"func\[(\d+)\] .*?<wasi::pages::remap>$", names, re.MULTILINE)
-        if len(resize) > 1:
-            raise ValueError("ambiguous wasi::pages::remap")
-        optional = f"some {int(resize[0])}" if resize else "none"
-        mapper = f"abbrev page_mapper : Refusal.Hooks\npage_mapper = ({int(matches[0])}, {optional})\n"
+        def hook(name):
+            matches = re.findall(rf"func\[(\d+)\] .*?<wasi::pages::{name}>$", names, re.MULTILINE)
+            if len(matches) > 1:
+                raise ValueError(f"ambiguous wasi::pages::{name}")
+            return f"some {int(matches[0])}" if matches else "none"
+
+        mapper = f"abbrev page_mapper : Refusal.Hooks\npage_mapper = ({hook('map')}, {hook('remap')})\n"
 
     main = next(iter(table))
     return entry, main, bodies, wat, REPLAY_IMPORTS + reference.alignment(table) + f"""
@@ -1069,17 +1068,17 @@ inherits = Contract.{inherit} {main} refl refl {mode}{machine} linkable
 """
     if unit is None:
         return claim
-    return application_claim(claim, main, source, observation, behavior, machine, declarations or growth_budget, unit)
+    return application_claim(claim, main, source, observation, behavior, machine, declarations, growth_budget, unit)
 
 
 def equalities(count):
     return "(refl, " * count + "tt" + ")" * count
 
 
-def application_claim(claim, main, source, observation, behavior, machine, has_items, unit):
+def application_claim(claim, main, source, observation, behavior, machine, declarations, growth_budget, unit):
     """Prove the same observation with the application's full function table in scope."""
     imports = "use RattleWasmReference.Application\nuse Rattle.encoding.specs.Checksum\n"
-    if not has_items:
+    if not declarations and growth_budget is None:
         imports += "use Rattle.mir.specs.Constants\n"
     rules = f"""{reference.UNFOLDING}{DECLARATION_RULES}
     Primitives.compact Primitives.short_byte_string Primitives.text Primitives.list_of Primitives.repeat
@@ -1131,7 +1130,11 @@ native_inherits = Native.inherit application dependencies inherits included
 """
     if unit.total is None:
         return claim
-    return """use RattleWasm.Pure
+    basis = page_basis(growth_budget)
+    if growth_budget is None:
+        claim = "use RattleWasm.PageBudget\n" + claim
+    return """from RattleBehavior.Behavior use Source
+use RattleWasm.Pure
 use RattleWasm.PureLinux
 from RattleLinuxInputs.Inputs use Inputs, are_possible
 """ + claim + f"""
@@ -1149,8 +1152,19 @@ verified = Native.verify application dependencies {main} {unit.total} {unit.fuel
 kept : Contract.Every (Pure.promise {unit.total}) ({behavior} {machine})
 kept = native_inherits (Pure.promise {unit.total}) verified.verdict
 
+abbrev linux_source : Inputs → Source
+linux_source = Native.launched application dependencies {main} {source}.config
+
+linux_observation : (input : Inputs)
+    → are_possible input ≡ true
+    → {observation} (linux_source input) {machine}
+linux_observation input ok body view =
+    Native.observe application dependencies verified {source}.config {basis} refl input ok body
+        (linkable _ (Native.in_linux application dependencies included) body view)
+
 linux_inherits {{κ μ}} : Native.LinuxInherits {{κ, μ}} application dependencies {main} ({behavior} {machine})
-linux_inherits = Native.inherit_linux application dependencies verified kept
+linux_inherits = Native.inherit_linux application dependencies verified {source}.config
+    {basis} ({behavior} {machine}) (λ _. refl) linux_observation
 
 linux_kept : (input : Inputs)
     → are_possible input ≡ true
@@ -1260,13 +1274,14 @@ def certify(candidate, module, stack, options, crate, inputs):
         if args.growth_bytes is not None:
             summary += f", {args.growth_bytes} growth bytes ({args.growth_budget} budget)"
     if args.prove_total is not None:
-        modules.update({"RattleWasm.Pure", "RattleWasm.PureRun", "RattleWasm.PureLoader", "RattleTypeCheck.Items",
+        modules.update({"RattleWasm.Pure", "RattleWasm.PureRun", "RattleWasm.PureTrace", "RattleTypeCheck.Items",
                         "RattleWasm.StaticStart", "RattleWasm.PureLinux", "RattleWasm.InputArray",
                         "RattleWasm.InputImage", "RattleWasm.InputLoad", "RattleWasm.InputPlace",
                         "RattleLinuxInputs.Inputs", "RattleLinux.SystemCalls"})
-        required.update({"types", "verified", "kept", "linux_inherits", "linux_kept"})
+        required.update({"types", "verified", "kept", "linux_observation", "linux_inherits", "linux_kept"})
         details["application_contract_checked"] = True
         details["conditional_linux_contract_transfer_checked"] = True
+        details["linux_mir_execution_checked"] = True
         details["linux_mir_contract_checked"] = True
         details["total_return"] = args.prove_total
         summary += f", total MIR contract (return {args.prove_total})"

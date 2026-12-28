@@ -165,6 +165,8 @@ Supply one `--refused-map` for each refusal in execution order, using the origin
 | 1,173 | Second oversized request returns zero | 65,536 | 2 |
 | 1,215 | Exit 42 | 65,536 | 2 |
 
+AnTT checks the complete list of indices named `wasi::pages::map` and `wasi::pages::remap` against the encoded file. Each name may be absent or identify one function with the expected signature. A module with neither helper can prove `--growth-bytes 0` under either budget. Any `memory.grow` outside a tracked request still fails the check.
+
 The report records `memory_grow_bytes`, the sum of the actual page operands times 65,536. A growth request counts when the instruction runs, even if it fails. The meter rejects growth outside a pending in-range allocator call. It observes no host unmaps or new threads. The proof still assumes sufficient host resources up to the memory32 limit.
 
 [The remap example](../../../../tests/wasm/replay_extend.rt) extends a 65,536-byte allocation by one byte, releases the new mapping and exits with 42 after 2,126 steps. The first page is requested at step 345. A second page is requested inside `wasi::pages::remap` at step 1,191. Use `--stack-size 512 --expect 42 --growth-bytes 131072 --fuel 2126` to check both requests. The checker verifies the names and signatures of both allocator functions against the encoded file. When a remap calls map internally to relocate a block, growth still counts against the outer operation. A null remap leaves the prior block live and adds no map refusal.
@@ -286,7 +288,7 @@ Exact and whole-page budgets have identical statuses and call traces. Map refusa
 
 `Contract.verified` takes the native [`IsVerified`](../../../../logic/guarantees/src/Verified.antt) theorem for crates linked with a bare loader. The projected declarations use the native linker's `any_trait_id`. Applying this to a particular source build still requires matching its definitions, declarations, ordered statics and entry. The CLI does not consume an arbitrary source verdict and keeps `source_contracts_checked` false.
 
-The native Linux loader adds argument and environment statics and installs a syscall table. For a pure route, [PureLoader.antt](src/PureLoader.antt) constructs a successful MIR run from the verified input's initial state. Each call uses the same function definition. The route makes no memory or host requests, so it works for any initial memory. The native verdict on this run supplies the input's invariant and postcondition. The Wasm proof supplies safety, progress, absence of panic and agreement on the returned byte and empty trace.
+The native Linux loader adds argument and environment statics and installs a syscall table. For a pure route, [PureLoader.antt](src/PureLoader.antt) also supports arbitrary loaders. It constructs a successful MIR run from the verified input's initial state. Each call uses the same function definition. The route makes no memory or host requests, so it works for any initial memory. The native verdict on this run supplies the input's invariant and postcondition. The Wasm proof supplies safety, progress, absence of panic and agreement on the returned byte and empty trace.
 
 ### Proving a total contract for linked MIR
 
@@ -312,7 +314,11 @@ The same `--prove-total` certificate proves `IsVerified` with the native compile
 3. [InputLoad.antt](src/InputLoad.antt) checks **all** placements. An impossible placement cannot start the program. A successful first pass supplies bounds for the second pass, ruling out undefined behavior during initialization. [StaticStart.antt](src/StaticStart.antt) proves that none of the loaded blocks can trigger thread-local cleanup on return.
 4. [PureLinux.antt](src/PureLinux.antt) applies the scheduling proof to every allowed input. `Pure.Holds` supports input-dependent invariants and postconditions when they hold on the empty trace and the computed return value, with no builtin limit. The CLI proves `NoIo`, no panic, totality and the specified return byte. This has the form of the [total entry's claim](../../../../tests/prover/claims/total/proofs/Lib.antt).
 
-`linux_kept` applies this verdict to every sampling of the Wasm behavior for every valid Linux input. The report sets `linux_mir_contract_checked`. The more general `linux_inherits` accepts a separate Linux `IsVerified` verdict for these crates and entry and transfers its claim. The report sets `conditional_linux_contract_transfer_checked` for that theorem.
+[PureTrace.antt](src/PureTrace.antt) lifts a fair MIR run to the same entry with the Linux input arrays. The proof first links the replay with the native syscall table. It then replaces the running world's memory, preserving the active thread, continuation, pauses, reservation failures, trace and observation clock. The route has no memory effects or outstanding writes. Each step preserves the resource charges and each snapshot keeps the bounds on new requests and refusals. For whole-page metering the same witness supplies the ceiling on actual host requests.
+
+`linux_observation` therefore gives `Observation.Refines` or the selected `Refusal.Refines` for every input satisfying `are_possible`. The report sets `linux_mir_execution_checked`. This is a relation between one Wasm execution and the possible MIR launches of a program that never reads its input. It makes no claim about how WASI marshals arguments.
+
+`linux_kept` applies the native verdict and the Linux observation to every sampling of the Wasm behavior for every valid Linux input. The report sets `linux_mir_contract_checked`. The more general `linux_inherits` accepts a separate Linux `IsVerified` verdict for these crates and entry and transfers its claim. The report sets `conditional_linux_contract_transfer_checked` for that theorem.
 
 The report sets `application_contract_checked` and records `total_return`. The checker derives both contracts from MIR. It does not read the source prover's verdict, so `source_contracts_checked` stays false.
 
@@ -1021,7 +1027,7 @@ This case accepts an exact MIR entry returning any constant `u8`. It needs enoug
 
 Each command pair accepts a source file or a target, with an optional `--stack-size BYTES`. The first writes the checked bytes and an adjacent `.proof.json` only after a fresh AnTT verdict. The second rebuilds the MIR, checks the bytes **on disk** against a newly generated theorem, then compares the module and report with the rebuild. Use the same options. The checker never executes a proof from the report. Treat a missing or mismatched report as a failed recheck. The SHA-256 values identify the inputs and module for auditing.
 
-All checks assume a single thread with no foreign code or input. Replay supports [successful page mappings](#replaying-a-compiled-page-mapping). Crate names are limited to 128 UTF-8 bytes. The constant and specialized write checks require a nonzero stack and modules of at most 512 bytes. Replay accepts a zero stack for a guard refusal and bounds the saved file by the size of the fresh candidate. Ordinary `./wasm.sh INPUT OUTPUT` and the prebuilt SDK still skip verification.
+All checks assume a single thread without foreign code. The pure Linux theorem permits arbitrary valid inputs that the program never reads. Replay supports [successful page mappings](#replaying-a-compiled-page-mapping). Crate names are limited to 128 UTF-8 bytes. The constant and specialized write checks require a nonzero stack and modules of at most 512 bytes. Replay accepts a zero stack for a guard refusal and bounds the saved file by the size of the fresh candidate. Ordinary `./wasm.sh INPUT OUTPUT` and the prebuilt SDK still skip verification.
 
 ## First milestone
 
@@ -1038,6 +1044,7 @@ All checks assume a single thread with no foreign code or input. Replay supports
 - [x] [Prove total contracts for pure linked MIR](#proving-a-total-contract-for-linked-mir), including calls between crates, finite loops and recursion.
 - [x] [Transfer input-specific Linux loader guarantees](#inheriting-a-verified-mir-contract) given a native verdict and a loadable input for a pure route.
 - [x] [Prove the Linux loader contract](#proving-the-linux-loader-contract) for every valid input to a pure program with no statics of its own.
+- [x] [Preserve the full execution for every valid Linux input](#proving-the-linux-loader-contract), including fair scheduling, the observation clock and both page budgets, on pure routes without program statics.
 - [ ] **Link source contracts and whole-program proofs.** Match a specific verified source build to the entry projection, account for additional declarations and statics, and consume its native verdict.
 
 ## Trust boundary

@@ -1,0 +1,206 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Lift a fair MIR run to the same entry with the Linux input arrays.
+-- Preserve every pause, scheduled turn and observation clock tick.
+from Prim.Native.Nat use ℕ, zero, suc
+from RattleBehavior.Behavior use
+    Allows, Behavior, Explains, MayAsk, Shows, Snapshot, Source, StartsIn, Status, is_deadlocked,
+    is_running
+from RattleBehavior.Budget use Resource, RuntimeConfig, Usage, asks, usage, usage_after
+from RattleDenotation.Platform use Event
+from RattleDenotation.Program use Program
+from RattleGuarantees.Guarantee use main_call
+from RattleIntegers.Integer use pos
+from RattleLanguage.Syntax use u8
+from RattleLanguage.Value use int
+from RattleLinuxInputs.Inputs use Inputs, input_statics
+from RattleMachine.Fairness use IsFair, Run, in_calls, is_runnable, missed_writes, mover
+from RattleMachine.Machine use
+    Starts, State, Step, StepBy, cleans_up, exhausts, halted, halts, is_asleep, moves, pauses,
+    running, schedules, start, trace_of, wakes_up
+from RattleMachine.Statics use Placement, initial_memory
+from RattleMachine.Thread use Thread
+from RattleMachine.World use World
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use done as initialized, undefined
+from RattleWasm.PageBudget use Basis, Permits, exact, host_pages, restore
+use RattleWasm.Pure
+from RattleWasm.Pure use Phase, Returns, Route, active, again, ask, enter_call, finish, give
+from RattleWasm.StaticStart use Clean
+from native.List use get_elem?
+from std.Bool use false, false≢true
+from std.List use List, []
+from std.Logic use ∥∥₁_map
+from std.Option use none, none-ne-some, some, some-injective
+from std.Path use ap, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ (mem : Memory) where
+  abbrev attach : State → State
+  attach (running ts w) = running ts (record w { memory = mem })
+  attach (halted end trace) = halted end trace
+
+  shown :
+      {s : State} {st : Status} {trace : List Event} → Shows s st trace → Shows (attach s) st trace
+  shown {s = running _ _} is_running = is_running
+  shown {s = running _ _} (is_deadlocked dead) = is_deadlocked dead
+  shown {s = halted _ _} h = h
+
+  same_trace : (s : State) → trace_of (attach s) ≡ trace_of s
+  same_trace (running _ _) = refl
+  same_trace (halted _ _) = refl
+
+  ready : (s : State) (id : ℕ)
+      → is_runnable (in_calls λ _ _. false) (attach s) id ≡ is_runnable (in_calls λ _ _. false) s id
+  ready (running _ _) _ = refl
+  ready (halted _ _) _ = refl
+
+mod _ (p : Program) (main : ℕ) where
+  abbrev pub source : RuntimeConfig → Source
+  source cfg = record { program = p; main = main_call main; config = cfg }
+
+  abbrev pub launch : RuntimeConfig → Inputs → Source
+  launch cfg i = source (record cfg { inputs = some i })
+
+mod _ (p : Program) (main n : ℕ) where
+  abbrev OnRoute : Thread → Type 0
+  OnRoute = Route p (int u8 (pos n))
+
+  abbrev Here : State → Type 0
+  Here = Phase p main n
+
+  focus : {ts : List Thread} {w : World}
+      → Here (running ts w)
+      → (id : ℕ) (t : Thread) → get_elem? ts id ≡ some t
+      → (id ≡ 0) × Clean w.memory × OnRoute t
+  focus (active clean at) zero _ found = (refl, clean, rw⁻¹ (some-injective _ _ found) at)
+  focus (active _ _) (suc _) _ bad = absurd (none-ne-some _ bad)
+
+  zero_ask : (cfg : RuntimeConfig) {t : Thread} → OnRoute t → (r : Resource) → asks cfg t r ≡ 0
+  zero_ask _ (enter_call _) _ = refl
+  zero_ask _ (ask _) _ = refl
+  zero_ask _ (give _) _ = refl
+  zero_ask _ (again _) _ = refl
+  zero_ask _ finish _ = refl
+
+  mod _ (mem : Memory) where
+    action : {ts : List Thread} {w : World} {id : ℕ} {t : Thread} {after : State}
+        → (id ≡ 0) × Clean w.memory × OnRoute t
+        → get_elem? ts id ≡ some t
+        → is_asleep w id ≡ false
+        → StepBy p ts w id t after
+        → (step : Step p (attach mem (running ts w)) (attach mem after)) × (mover step
+            ≡ some (id, t))
+          × (missed_writes step ≡ [])
+    action _ found awake (moves next) = (schedules _ _ _ _ found awake (moves next), refl, refl)
+    action _ found awake (halts t end eq) =
+        (schedules _ _ _ _ found awake (halts t end eq), refl, refl)
+    action _ found awake (exhausts t eq) =
+        (schedules _ _ _ _ found awake (exhausts t eq), refl, refl)
+    action (zero_id, clean, _) _ _ (cleans_up _ id _ bad) =
+        absurd (none-ne-some _ (sym (clean id id) ∙ (rw zero_id at bad)))
+    action (_, _, at) _ _ (StepBy.performs _ _ _ _ _ _ _) = elim at [ ]
+    action (_, _, at) _ _ (StepBy.violates _ _ _ _ _) = elim at [ ]
+    action (_, _, at) _ _ (StepBy.calls_platform _ _ _ _ _ _ _ _) = elim at [ ]
+    action (_, _, at) _ _ (StepBy.misuses_platform _ _ _ _ _ _) = elim at [ ]
+    action (_, _, at) _ _ (StepBy.spawns _ _ _) = elim at [ ]
+    action (_, _, at) _ _ (StepBy.spawn_fails _ _ _) = elim at [ ]
+
+    move : {s t : State}
+        → Here s
+        → (x : Step p s t)
+        → (step : Step p (attach mem s) (attach mem t)) × (mover step ≡ mover x)
+          × (missed_writes step ≡ [])
+    move here (schedules ts w id t found awake act) = action (focus here id t found) found awake act
+    move _ (pauses _) = (pauses _, refl, refl)
+    move (active _ _) (wakes_up _ _ _ bad) = absurd (false≢true bad)
+
+  allowed : (cfg : RuntimeConfig) {s t : State}
+      → Here s
+      → (x : Step p s t) (u : Usage) → usage_after cfg (mover x) u ≡ u
+  allowed cfg here (schedules _ _ id t found _ _) u =
+      fun_ext λ r. rw (zero_ask cfg (focus here id t found).2 r) omega
+  allowed _ _ (pauses _) _ = refl
+  allowed _ _ (wakes_up _ _ _ _) _ = refl
+
+  ask_again : (mem : Memory) (c d : RuntimeConfig) {s : State}
+      → Here s
+      → (u v : Usage) → MayAsk c s u v
+      → MayAsk d (attach mem s) u v
+  ask_again mem c d (active _ path) u v old =
+      λ r. rw (zero_ask d path r) (rw (zero_ask c path r) at (old r))
+  ask_again _ _ _ Pure.done _ _ _ = tt
+  ask_again _ _ _ Pure.refused _ _ _ = tt
+  ask_again _ _ _ Pure.tables _ _ _ = tt
+
+  mod _ (mem : Memory) (r : Run p) (phase : (k : ℕ) → Here (r.state k)) where
+    abbrev loaded : Run p
+    loaded = record {
+      state = λ k. attach mem (r.state k);
+      step = λ k. (move mem (phase k) (r.step k)).0;
+    }
+
+    fair : IsFair (in_calls λ _ _. false) r → IsFair (in_calls λ _ _. false) loaded
+    fair was = record {
+      to_threads = λ id now.
+          let (j, later, turn) = was.to_threads id now in
+          (j, later,
+            λ live.
+              let (t, moved) = turn (rw⁻¹ (ready mem (r.state j) id) live) in
+              (t, (move mem (phase j) (r.step j)).1 ∙ moved));
+      to_writes = λ now. (0, λ k _. rw (move mem (phase k) (r.step k)).2 refl);
+    }
+
+    spent : (c d : RuntimeConfig) (k : ℕ) → usage d loaded k ≡ usage c r k
+    spent _ _ zero = refl
+    spent c d (suc k) =
+        let act = r.step k in
+        let here = phase k in
+        rw ((move mem here act).1, allowed d here act (usage d loaded k),
+            allowed c here act (usage c r k))
+          (spent c d k)
+
+    explain : (cfg : RuntimeConfig) (i : Inputs) (k : ℕ) (seen : Snapshot)
+        → Explains (source p main cfg) r k seen
+        → Explains (launch p main cfg i) loaded k seen
+    explain cfg i k seen old =
+        let d = (launch p main cfg i).config in
+        (shown mem old.0, rw (spent cfg d k) (ask_again mem cfg d (phase k) _ _ old.1),
+          rw (same_trace mem (r.state k)) old.2, rw (same_trace mem (r.state k)) old.3)
+
+  mod _ (route : Returns p main n) (empty : p.statics ≡ []) (cfg : RuntimeConfig)
+      (bare : cfg.inputs ≡ none) (i : Inputs) (a : Placement p.declarations.target) (mem : Memory)
+      (ok : initial_memory (record p { statics = input_statics i }) a ≡ initialized mem) where
+    defined : (b : Placement p.declarations.target) → ¬ (initial_memory p b ≡ undefined)
+    defined b bad = cc only (rw empty at bad)
+
+    begins : {s : State} → StartsIn (source p main cfg) s → Starts p (main_call main) s
+    begins first = rw bare at first
+
+    starts :
+        {s : State} → Starts p (main_call main) s → StartsIn (launch p main cfg i) (attach mem s)
+    starts (b, first) =
+        let eq = some-injective _ _ (rw empty at first) in
+        (a, rw (empty, sym eq) (ap (start (main_call main)) ok))
+
+    pub lift : (body : Behavior)
+        → Allows (source p main cfg) (λ _ _. false) body
+        → Allows (launch p main cfg i) (λ _ _. false) body
+    lift body old = ∥∥₁_map old λ why.
+        let first = begins why.starts in
+        let phase = Pure.phase_at p main n route defined why.run first in
+        record {
+          run = loaded mem why.run phase;
+          starts = starts first;
+          is_fair = fair mem why.run phase why.is_fair;
+          clock = why.clock;
+          never_goes_back = why.never_goes_back;
+          never_stops = why.never_stops;
+          explains = λ k. explain mem why.run phase cfg i (why.clock k) (body k) (why.explains k);
+        }
+
+    pub metered : (mode : Basis) (body : Behavior)
+        → Permits mode (source p main cfg) body
+        → Permits mode (launch p main cfg i) body
+    metered exact body old = lift body old
+    metered host_pages body old =
+        restore host_pages (launch p main cfg i) body (lift _ (∥∥₁_map old λ why. why.witness))

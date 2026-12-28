@@ -29,7 +29,7 @@ signatures ((params, result) ∷ rest) =
     ++ map local_byte result
     ++ signatures rest
 
-abbrev same_entries : List ℕ → List ℕ → Bool
+abbrev pub same_entries : List ℕ → List ℕ → Bool
 same_entries [] [] = true
 same_entries (i ∷ rest) (j ∷ more) = eqb i j && same_entries rest more
 same_entries _ _ = false

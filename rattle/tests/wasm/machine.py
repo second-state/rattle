@@ -1818,15 +1818,20 @@ def check_linux_inputs(theory, module, certificate):
 abbrev given : Inputs
 given = record { arguments = [ [ 97 ], [], [ 255 ] ]; environment = [ [ 88, 61, 49 ] ] }
 
-with_input : Contract.Every (PureLinux.total 42 given) (Observation.behavior program launch)
-with_input = linux_kept given refl
+given_ok : are_possible given ≡ true
+given_ok = refl
+
+with_input :
+    Observation.Refines (linux_source given) program launch
+    × Contract.Every (PureLinux.total 42 given) (Observation.behavior program launch)
+with_input = (linux_observation given given_ok, linux_kept given given_ok)
 """
     proof = theory / "Lib.antt"
     proof.write_text(certificate + example)
-    check(theory, {"WasmCertificate", "RattleWasm.InputPlace", "RattleWasm.PureLinux"})
+    check(theory, {"WasmCertificate", "RattleWasm.InputPlace", "RattleWasm.PureLinux", "RattleWasm.PureTrace"})
     # A NUL inside an argument violates the Linux loader's input predicate.
     proof.write_text(certificate + example.replace("[ 255 ]", "[ 0 ]"))
-    reference.expect_failure(theory, "with_input")
+    reference.expect_failure(theory, "given_ok", "with_input")
     for mode, command in mode_commands(module):
         run = subprocess.run([*command[:-1], "--env", "X=1", command[-1], "a", "", "bc"],
                              capture_output=True, timeout=60)
@@ -1864,6 +1869,7 @@ fn main() -> u8 {
         report = json.loads(evidence.read_bytes())
         if (report.get("linked_mir_units") != ["leaf.mir", "caller.mir"]
                 or report.get("application_contract_checked") is not True
+                or report.get("linux_mir_execution_checked") is not True
                 or report.get("linux_mir_contract_checked") is not True
                 or report.get("total_return") != 42 or report["source_contracts_checked"]):
             raise SystemExit("missing native MIR contract for the two linked units")
@@ -1876,8 +1882,19 @@ fn main() -> u8 {
         lines = [next(row for row in item["certificate"].splitlines() if row.startswith("dependencies = "))
                  for item in (report, json.loads(evidence.read_bytes()))]
         (theory / "Lib.antt").write_text(report["certificate"].replace(*lines))
-        reference.expect_failure(theory, "included", "native_inherits", "kept", "linux_inherits", "linux_kept",
-                                 branches={"native_observation": "included"})
+        reference.expect_failure(theory, "included", "linux_observation", "linux_inherits", "linux_kept",
+                                 branches={"native_observation": "included", "native_inherits": "included",
+                                           "kept": "native_inherits"})
+
+        # A pure module with no allocator can be charged under either page budget.
+        for basis in ("mir", "wasm"):
+            verify_module("verify-mir", source, module, *options, "--growth-bytes", "0", "--growth-budget", basis)
+            charged = json.loads(evidence.read_bytes())
+            if (charged.get("linux_mir_execution_checked") is not True
+                    or charged.get("growth_budget") != basis or charged.get("memory_grow_bytes") != 0
+                    or "page_mapper = (none, none)" not in charged["certificate"]):
+                raise SystemExit(f"missing Linux execution with the {basis} budget")
+            check_modes(module, 42, trap=False)
 
         # A guard refusal satisfies the resource part of the contract. The
         # MIR proof still has to compute the right return byte independently.

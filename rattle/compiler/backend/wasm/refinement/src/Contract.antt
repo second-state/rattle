@@ -149,7 +149,7 @@ mod _ {κ μ} (src : Source) (main : FunctionId) (entry : src.main ≡ main_call
 mod _ {κ μ} (src : Source) (main : FunctionId) (entry : src.main ≡ main_call main)
     (claim : Claim {κ, μ}) (correct : IsCorrect (as_loaded src.config src.program) main claim)
     (body : Behavior) (quiet : Silent body) where
-  charged : (mode : Basis) → Permits mode src body → Keeps claim body
+  pub charged : (mode : Basis) → Permits mode src body → Keeps claim body
   charged exact allowed = inherit src main entry claim correct body quiet allowed
   charged host_pages allowed =
       let it =

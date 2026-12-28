@@ -134,6 +134,7 @@ def main():
                                       "RattleWasm.Extension", "RattleWasm.ExtensionCheck", "RattleWasm.Transport",
                                       "RattleWasm.Contract", "RattleWasm.Silence", "RattleWasm.Constant",
                                       "RattleWasm.Pure", "RattleWasm.PureRun", "RattleWasm.PureLoader",
+                                      "RattleWasm.PureTrace",
                                       "RattleWasm.StaticStart", "RattleWasm.InputArray", "RattleWasm.InputImage",
                                       "RattleWasm.InputLoad", "RattleWasm.InputPlace", "RattleWasm.PureLinux",
                                       "RattleGuarantees.Guarantee", "RattleGuarantees.Verified"}
@@ -143,6 +144,7 @@ def main():
     reject_change("machine", "Pure", "(status ≡ n) ×", "(status ≡ suc n) ×", "verified_empty")
     reject_change("machine", "InputPlace", "input_bytes_id) 4096", "input_bytes_id) 0",
                   "pass", diagnostic="RewriteNoOccurrence")
+    reject_change("machine", "PureTrace", "clock = why.clock", "clock = λ _. 0", "lift")
     reject_change("machine", "PureLinux", "status ≡ n", "status ≡ 0", "kept")
     reject_change("machine", "InputImage", "point input_pointers_id 0 input_bytes_id 0",
                   "point input_pointers_id 0 input_bytes_id 1", "raw")

@@ -95,7 +95,7 @@ unchanged s = ap (λ asked. record s { ledger = record s.ledger { asked = asked 
     same unmappings = refl
     same new_threads = refl
 
-restore : (mode : Basis) (src : Source) (observed : Behavior)
+pub restore : (mode : Basis) (src : Source) (observed : Behavior)
     → Allows src (λ _ _. false) (λ t. assess mode (observed t))
     → Permits mode src observed
 restore exact src observed ok =

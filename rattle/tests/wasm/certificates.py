@@ -271,6 +271,8 @@ def exercise_replay(folder):
         if (report.get("application_contract_checked", False) is not total
                 or report.get("conditional_linux_contract_transfer_checked", False) is not total
                 or report.get("linux_mir_contract_checked", False) is not total
+                or report.get("linux_mir_execution_checked", False) is not total
+                or ("linux_observation : (input : Inputs)" in report["certificate"]) != total
                 or ("linux_inherits {κ μ} : Native.LinuxInherits " in report["certificate"]) != total
                 or ("linux_kept : (input : Inputs)" in report["certificate"]) != total
                 or ("verified : Native.Verified " in report["certificate"]) != total

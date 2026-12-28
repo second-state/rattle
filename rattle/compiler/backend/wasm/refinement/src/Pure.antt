@@ -108,7 +108,7 @@ mod _ (program : Program) (main n : ℕ) where
   abbrev live : Memory → Thread → State
   live mem t = running [ t ] (record world { memory = mem })
 
-  data Phase : State → Type 0 where
+  pub data Phase : State → Type 0 where
     active : {mem : Memory} {t : Thread} → Clean mem → Route program value t → Phase (live mem t)
     done : Phase (halted (returned value) [])
     refused : Phase (halted (aborted stack_overflow) [])
@@ -196,6 +196,9 @@ mod _ (program : Program) (main n : ℕ) where
       abbrev at : (i : ℕ) → Phase (run.state i)
       at zero = began first
       at (suc i) = (advance (at i) (run.step i)).0
+
+      pub phase_at : (i : ℕ) → Phase (run.state i)
+      phase_at = at
 
       abbrev rank : ℕ → ℕ
       rank i = remaining (at i)

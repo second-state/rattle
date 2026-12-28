@@ -5,6 +5,7 @@
 from Prim.Native.Nat use ℕ, ◌<◌
 from Rattle.codegen.specs.Program use code_of, program_of
 from RattleBehavior.Behavior use Behavior, Source
+from RattleBehavior.Budget use RuntimeConfig
 from RattleDenotation.Program use Program
 from RattleGuarantees.Crates use CrateCode, all_code
 from RattleGuarantees.Guarantee use Claim
@@ -21,19 +22,22 @@ from RattleLinuxInputs.Inputs use Inputs, are_possible, linux_loader
 from RattleTypeCheck.Headers use a_type
 use RattleWasm.Contract
 from RattleWasm.Extension use Contains, Covers, includes
+use RattleWasm.InputPlace
 from RattleWasm.Mir use declarations
 from RattleWasm.Module use Bytes
+from RattleWasm.Observation use Samples
 from RattleWasm.Packed use Table
+from RattleWasm.PageBudget use Basis, Permits
 use RattleWasm.Pure
 use RattleWasm.PureLinux
-use RattleWasm.PureLoader
 use RattleWasm.PureRun
+use RattleWasm.PureTrace
 from RattleWasmReference use reference
 from RattleWasmReference.Application use Checked, Read, decode
 from std.Bool use true
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Option use none, some
-from std.Path use ◌≡◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 -- Propose one signature per function in codegen order. Both the
 -- signatures and the bodies must pass the native MIR type checker.
@@ -90,6 +94,7 @@ mod _ (raw : Bytes) (deps : List Bytes) where
   linux = program_of declarations.limits crates
 
   pub record Verified (main n : ℕ) : Type 0 where
+    pub empty : program.statics ≡ []
     pub route : Pure.Returns program main n
     pub verdict :
         IsVerified x86_64 declarations.limits
@@ -111,6 +116,7 @@ mod _ (raw : Bytes) (deps : List Bytes) where
   verify main n fuel typed agrees empty byte result =
       let route = PureRun.returns program main fuel n result in
       record {
+        empty = empty;
         route = route;
         verdict = Pure.verified crates main n empty route byte typed;
         accepts = PureLinux.accepts crates linux.system_calls main empty;
@@ -162,10 +168,36 @@ mod _ (raw : Bytes) (deps : List Bytes) where
       → (input : Inputs) → are_possible input ≡ true
       → Contract.Every (claim input) whole
 
-  pub inherit_linux {κ μ} : {main n : ℕ} {whole : Behavior}
-      → Verified main n
-      → Contract.Every (Pure.promise n) whole
-      → LinuxInherits {κ, μ} main whole
-  inherit_linux {main} {n} {whole} proof kept claim checked input ok =
-      PureLoader.inherits crates main n whole proof.route kept linux_loader linux.system_calls claim
-        checked input (proof.accepts input ok)
+  pub in_linux : {p : Program} → Contains p program → Contains p linux
+  in_linux inside = record {
+    declarations = inside.declarations;
+    statics = inside.statics;
+    functions = inside.functions;
+  }
+
+  abbrev pub launched : ℕ → RuntimeConfig → Inputs → Source
+  launched main = PureTrace.launch linux main
+
+  mod _ {main n : ℕ} (proof : Verified main n) (cfg : RuntimeConfig) (mode : Basis) where
+    pub observe :
+        cfg.inputs ≡ none
+        → (input : Inputs) → are_possible input ≡ true
+        → (body : Behavior) → Permits mode (PureTrace.source linux main cfg) body
+        → Permits mode (launched main cfg input) body
+    observe bare input ok =
+        let installed = InputPlace.loads input crates linux.system_calls ok in
+        PureTrace.metered linux main n (Pure.rebase program linux (λ _. refl) proof.route)
+          proof.empty cfg bare input InputPlace.place installed.0 installed.1 mode
+
+    pub inherit_linux {κ μ} : (whole : Behavior)
+        → Contract.Silent whole
+        → ((input : Inputs)
+            → are_possible input ≡ true
+            → (body : Behavior) → Samples whole body
+            → Permits mode (launched main cfg input) body)
+        → LinuxInherits {κ, μ} main whole
+    inherit_linux whole silent observes claim checked input ok body view =
+        Contract.charged (launched main cfg input) main refl (claim input)
+          (checked.correct.given input (proof.accepts input ok)) body
+          (λ k. ap (λ x. x.trace) (sym (view.reads k)) ∙ silent (view.clock k)) mode
+          (observes input ok body view)

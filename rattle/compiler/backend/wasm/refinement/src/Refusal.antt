@@ -21,10 +21,12 @@ from RattleMemory.Result use done as loaded_memory
 from RattleTrees.Node use ret
 from RattleWasm.Data use disjoint, separate
 from RattleWasm.Execution use exit_of, outcome
+from RattleWasm.File use same_entries
 from RattleWasm.Invariant use MemoryRelation
 from RattleWasm.Machine use Frame, Image, State as Wasm, Store, active, frame, run, steady, step
 from RattleWasm.Memory use empty
-from RattleWasm.Module use Bytes, Segments, call, i64_local, memory_grow, return, signature
+from RattleWasm.Module use
+    Bytes, LocalType, Segments, call, i64_local, local_byte, memory_grow, return, signature
 from RattleWasm.Observation use Samples, status
 from RattleWasm.Packed use Item, Table
 from RattleWasm.PageBudget use Basis, Permits, assess, charge, sample
@@ -53,31 +55,36 @@ abbrev remapper : Bytes
 remapper = [ 119, 97, 115, 105, 58, 58, 112, 97, 103, 101, 115, 58, 58, 114, 101, 109, 97, 112 ]
 
 abbrev pub Hooks : Type 0
-Hooks = ℕ × Option ℕ
+Hooks = Option ℕ × Option ℕ
+
+-- Check every occurrence, including the absence of a hook. A module
+-- with no allocator can still be metered for zero growth.
+abbrev indices : Bytes → List Bytes → ℕ → List ℕ
+indices _ [] _ = []
+indices name (label ∷ rest) i =
+    let more = indices name rest (suc i) in cond (same_entries name label) (i ∷ more) more
+
+abbrev selected : Option ℕ → List ℕ
+selected none = []
+selected (some i) = [ i ]
 
 abbrev pub Named : List Bytes → Hooks → Type 0
 Named labels index =
-    (get_elem? labels index.0 ≡ some allocator)
-    × (bind index.1 (get_elem? labels) ≡ bind index.1 λ _. some remapper)
+    (indices allocator labels 0 ≡ selected index.0) × (indices remapper labels 0 ≡ selected index.1)
 
-abbrev resize_type : Image → Option ℕ → Bool
-resize_type code none = true
-resize_type code (some i) = elim (get_elem? code i) [
+abbrev matches : Image → List LocalType → Option ℕ → Bool
+matches _ _ none = true
+matches code params (some i) = elim (get_elem? code i) [
   | some fn ↦ elim (signature fn) [
-    | some ([ i64_local, i64_local, i64_local ], [ i64_local ]) ↦ true
+    | some (args, [ i64_local ]) ↦ same_entries (map local_byte args) (map local_byte params)
     | _ ↦ false
   ]
   | none ↦ false
 ]
 
 abbrev pub typed : Image → Hooks → Bool
-typed code index = elim (get_elem? code index.0) [
-  | some fn ↦ elim (signature fn) [
-    | some ([ i64_local ], [ i64_local ]) ↦ resize_type code index.1
-    | _ ↦ false
-  ]
-  | none ↦ false
-]
+typed code index =
+    matches code [ i64_local ] index.0 && matches code [ i64_local, i64_local, i64_local ] index.1
 
 pub data Kind : Type 0 where
   map_call resize_call : Kind
@@ -112,9 +119,9 @@ growth (some (_, size, _)) (delta ∷ _) m = record m {
 }
 growth _ _ m = record m { clean = false }
 
-abbrev resizing : Option ℕ → ℕ → Bool
-resizing (some target) i = eqb i target
-resizing none _ = false
+abbrev is_hook : Option ℕ → ℕ → Bool
+is_hook (some target) i = eqb i target
+is_hook none _ = false
 
 -- A relocating remap can use map internally. Only the outer request
 -- has a MIR counterpart. Count growth in every descendant of the call.
@@ -144,8 +151,8 @@ observe index (active st f back) m =
       (elim f.code [
         | memory_grow ∷ _ ↦ growth m.pending f.stack m
         | call i ∷ _ ↦
-            cond (eqb i index.0) (begin map_call m.pending f.stack depth m)
-              (cond (resizing index.1 i) (begin resize_call m.pending f.stack depth m) m)
+            cond (is_hook index.0 i) (begin map_call m.pending f.stack depth m)
+              (cond (is_hook index.1 i) (begin resize_call m.pending f.stack depth m) m)
         | return ∷ _ ↦ elim m.pending [
           | some (at, size, k) ↦ cond (eqb at depth) (finish k size f.stack m) m
           | none ↦ m
@@ -172,16 +179,16 @@ waiting depth size = record {
   clean = true;
 }
 
-capacity : observe (3, none) result (waiting 1 4294901761) ≡ settled [ 4294901761 ]
+capacity : observe (some 3, none) result (waiting 1 4294901761) ≡ settled [ 4294901761 ]
 capacity = refl
 
-within_capacity : (observe (3, none) result (waiting 1 4294901760)).clean ≡ false
+within_capacity : (observe (some 3, none) result (waiting 1 4294901760)).clean ≡ false
 within_capacity = refl
 
-nested : observe (3, none) result (waiting 0 4294901761) ≡ waiting 0 4294901761
+nested : observe (some 3, none) result (waiting 0 4294901761) ≡ waiting 0 4294901761
 nested = refl
 
-lost_return : (observe (3, none) result (waiting 2 4294901761)).clean ≡ false
+lost_return : (observe (some 3, none) result (waiting 2 4294901761)).clean ≡ false
 lost_return = refl
 
 abbrev grow : Wasm
@@ -189,13 +196,19 @@ grow =
     active (record { globals = []; memory = empty 1 })
       (record (frame [ memory_grow ] [] true) { stack = [ 2 ] }) [ caller ]
 
-unrelated_growth : (observe (3, none) grow (settled [])).clean ≡ false
+unrelated_growth : (observe (some 3, none) grow (settled [])).clean ≡ false
 unrelated_growth = refl
 
-host_growth : (observe (3, none) grow (waiting 1 131072)).charged ≡ 131072
+no_hooks : Named [ [] ] (none, none)
+no_hooks = (refl, refl)
+
+unwatched : (observe (none, none) grow (settled [])).clean ≡ false
+unwatched = refl
+
+host_growth : (observe (some 3, none) grow (waiting 1 131072)).charged ≡ 131072
 host_growth = refl
 
-oversized_growth : (observe (3, none) grow (waiting 1 4294901761)).clean ≡ false
+oversized_growth : (observe (some 3, none) grow (waiting 1 4294901761)).clean ≡ false
 oversized_growth = refl
 
 abbrev expanding : Meter
@@ -206,10 +219,10 @@ expanding = record (settled []) { pending = some (1, 65537, resize_call) }
 nested_map : begin map_call expanding.pending [ 69632 ] 1 expanding ≡ expanding
 nested_map = refl
 
-resize_growth : (observe (3, some 4) grow expanding).charged ≡ 131072
+resize_growth : (observe (some 3, some 4) grow expanding).charged ≡ 131072
 resize_growth = refl
 
-resize_failure : observe (3, some 4) result expanding ≡ settled []
+resize_failure : observe (some 3, some 4) result expanding ≡ settled []
 resize_failure = refl
 
 abbrev pub events : List ℕ → List Event
