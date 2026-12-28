@@ -144,6 +144,8 @@ Use `--expect BYTE --growth-bytes BYTES` to [check cumulative host growth](refin
 
 The [recursive call proof](refinement/README.md#proving-bounds-for-recursive-calls) relates a base case and one or two descending calls on both machines. It gives return and overflow bounds for every `u32` argument of the compiled `descend`, [`visit`](../../../tests/wasm/replay_branches.rt) and [unequal-rank](../../../tests/wasm/replay_split.rt) helpers. Add [`--summarize`](refinement/README.md#composing-replay-with-call-proofs) to `--expect BYTE` or `--overflow` to apply this proof at calls during replay. The full instruction count still has to fit within `--fuel`.
 
+The [mutable-borrow example](../../../tests/wasm/replay_recursive_store.rt) passes a caller's byte down the recursion. The proof checks the MIR pointer and Wasm address, carries the leaf's write through every return and checks the caller's read. A short stack refuses the call before the write.
+
 The [nested call test](refinement/README.md#keeping-a-caller-pointer-across-a-nested-call) keeps a mutable reference in `main` while `inner` allocates, overwrites and releases its own byte. The [general chain proof](refinement/README.md#preserving-live-blocks-across-a-chain-of-calls) handles any finite number of these direct calls. Each caller recovers its byte after the child returns. The command needs 16 bytes per frame and a representable stack top. A separate proof covers short-stack traps. These stack proofs run in the integration test.
 
 ## What is missing

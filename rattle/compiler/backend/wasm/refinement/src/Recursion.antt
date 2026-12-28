@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- A pure recursive call. The rank may describe different targets and
+-- A recursive call. The rank may describe different targets and
 -- argument lists at each level. The child sees the parent's saved frame
 -- and MIR continuation, and returns both before the parent resumes.
 from Prim.Native.Nat use zero, suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
@@ -60,24 +60,35 @@ mod _ (site : Site) where
   finish n top bottom globals memory f back =
       active (store top bottom globals memory) (record f { stack = site.values n ++ f.stack }) back
 
-abbrev pub Returns : Program → Image → Site → ℕ → Type 0
-Returns p image site n =
+-- A call may change both the MIR world (including the access history)
+-- and the Wasm memory. The child sees the incoming state. Its caller
+-- resumes in the child's post-state, even when it performs more writes.
+pub record Effect : Type 1 where
+  pub ready : World → Memory → Type 0
+  pub world : ℕ → World → World
+  pub memory : ℕ → Memory → Memory
+
+abbrev pub pure : Effect
+pure = record { ready = λ _ _. Unit; world = λ _ w. w; memory = λ _ mem. mem }
+
+abbrev pub Returns : Effect → Program → Image → Site → ℕ → Type 0
+Returns effect p image site n =
     (w : World)
     → is_asleep w 0 ≡ false
     → (k : Caller) (ks : List Caller) (top bottom : ℕ) → bottom + space site n ≤ top
     → top < 4294967296
-    → (globals : Stack) (memory : Memory) (f : Frame) (back : List Frame)
-    → Move p (request site n w k ks) (reply site n w k ks)
+    → (globals : Stack) (memory : Memory) (f : Frame) (back : List Frame) → effect.ready w memory
+    → Move p (request site n w k ks) (reply site n (effect.world n w) k ks)
       × (run image (steps site n) (start site n top bottom globals memory f back)
-          ≡ finish site n top bottom globals memory f back)
+          ≡ finish site n top bottom globals (effect.memory n memory) f back)
 
 -- Check just the base case and the code on each side of one recursive
 -- edge. The continuation may use the induction hypothesis again for
 -- further children of any smaller rank in the same stack space.
 -- The downward prefix stays independent of that space and result.
-pub record Rule (p : Program) (image : Image) (site : Site) : Type 0 where
+pub record Rule (effect : Effect) (p : Program) (image : Image) (site : Site) : Type 0 where
   pub positive : (n : ℕ) → 0 < site.before n
-  pub base : 0 < site.limit → Returns p image site 0
+  pub base : 0 < site.limit → Returns effect p image site 0
   pub edge : (n : ℕ)
       → suc n < site.limit
       → (w : World) → is_asleep w 0 ≡ false
@@ -90,13 +101,16 @@ pub record Rule (p : Program) (image : Image) (site : Site) : Type 0 where
           (request site n w inner (k ∷ ks))
         × (run image (site.before n) (start site (suc n) top bottom globals memory f back)
             ≡ start site n base bottom globals memory saved (f ∷ back))
-        × (((m : ℕ) → m ≤ n → Returns p image site m)
+        × (((m : ℕ) → m ≤ n → Returns effect p image site m)
             → bottom + space site n ≤ base
-            → Move p (reply site n w inner (k ∷ ks)) (reply site (suc n) w k ks)
+            → effect.ready w memory
+            → Move p
+                (reply site n (effect.world n w) inner (k ∷ ks))
+                (reply site (suc n) (effect.world (suc n) w) k ks)
               × (run image
                     (site.after n)
-                    (finish site n base bottom globals memory saved (f ∷ back))
-                  ≡ finish site (suc n) top bottom globals memory f back))
+                    (finish site n base bottom globals (effect.memory n memory) saved (f ∷ back))
+                  ≡ finish site (suc n) top bottom globals (effect.memory (suc n) memory) f back))
 
 -- The first child follows the deepest path. Each subsequent child
 -- starts with the restored stack and needs at most that much space.
@@ -107,18 +121,19 @@ space_le site (suc n) m le = elim (ℕ_discrete m (suc n)) [
   | no apart ↦ omega (space_le site n m omega)
 ]
 
-mod _ (p : Program) (image : Image) (site : Site) (rule : Rule p image site) where
+mod _ (effect : Effect) (p : Program) (image : Image) (site : Site)
+    (rule : Rule effect p image site) where
   abbrev Through : ℕ → Type 0
-  Through n = (m : ℕ) → m ≤ n → Returns p image site m
+  Through n = (m : ℕ) → m ≤ n → Returns effect p image site m
 
-  higher : (n : ℕ) → suc n < site.limit → Through n → Returns p image site (suc n)
-  higher n small lower = λ w awake k ks top bottom room fits globals memory f back.
+  higher : (n : ℕ) → suc n < site.limit → Through n → Returns effect p image site (suc n)
+  higher n small lower = λ w awake k ks top bottom room fits globals memory f back ready.
       let base = top - site.bytes (suc n) in
       let link = rule.edge n small w awake k ks top bottom omega fits globals memory f back in
       let child =
         lower n omega w awake link.0 (k ∷ ks) base bottom omega omega globals memory link.1
-          (f ∷ back) in
-      let resume = link.4 lower omega in
+          (f ∷ back) ready in
+      let resume = link.4 lower omega ready in
       let first = start site (suc n) top bottom globals memory f back in
       let mid = start site n base bottom globals memory link.1 (f ∷ back) in
       (compose link.2 (compose child.0 resume.0),
@@ -134,7 +149,7 @@ mod _ (p : Program) (image : Image) (site : Site) (rule : Rule p image site) whe
         | no apart ↦ lower m omega
       ]
 
-  pub descend : (n : ℕ) → n < site.limit → Returns p image site n
+  pub descend : (n : ℕ) → n < site.limit → Returns effect p image site n
   descend n small = through n small n omega
 
 -- With rank n left at the refusal, k successful edges have run.
@@ -165,8 +180,8 @@ Short p image site n k ticks =
           → AtGuard p image (request site (n + k) w k0 ks)
               (start site (n + k) top bottom globals memory f back) (until site n (ticks - 7) k))
 
-pub refused : (p : Program) (image : Image) (site : Site)
-    → Rule p image site
+pub refused : {effect : Effect} (p : Program) (image : Image) (site : Site)
+    → Rule effect p image site
     → (n ticks : ℕ) → Short p image site n 0 ticks
     → (k : ℕ) → n + k < site.limit
     → Short p image site n k ticks

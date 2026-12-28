@@ -819,6 +819,8 @@ def verify_summaries(theory, module, table, stack, expected, budget, *, source=N
     claim, helpers = summary_claim(module, table, stack, expected, budget=budget, statics=statics)
     overflow = expected == "overflow"
     modules = SUMMARY_MODULES | ({"RattleWasm.SummaryGuard", "RattleWasm.Trap"} if overflow else set())
+    if any("stored_byte" in helper for helper in helpers):
+        modules.update({"RattleWasm.RecursiveStore", "RattleWasm.SummaryStore"})
     required = {"summarized"}
     if statics:
         modules.update(STATIC_MODULES)
@@ -971,7 +973,68 @@ def check_split(theory):
         print("AnTT checked unequal child ranks and rejected a different second decrement.")
 
 
+def check_recursive_store(theory):
+    with tempfile.TemporaryDirectory() as work:
+        folder = Path(work)
+        text = Path(__file__).with_name("replay_recursive_store.rt").read_text()
+        module, table = build(folder, text, 80, name="write", functions=2)
+        verify_replay(theory, module, table, 80, 42, budget=181, exact=181)
+        verify_summaries(theory, module, table, 80, 42, 181, exact=(181, 52))
+        module, table = build(folder, text, 64, name="denied", functions=2)
+        verify_replay(theory, module, table, 64, "overflow", budget=101, exact=101)
+        verify_summaries(theory, module, table, 64, "overflow", 101, exact=(101, 18))
+
+        # Carry the changed caller byte through all 2,048 returns.
+        deep = text.replace("visit(3,", "visit(2048,")
+        stack = 16 * (2048 + 2)
+        total = 33 * 2048 + 30 + 52
+        module, table = build(folder, deep, stack, name="deep_store", functions=2)
+        verify_summaries(theory, module, table, stack, 42, total, exact=(total, 52))
+
+        # Both invocations update the same live block and its access history.
+        twice = text.replace("let v = visit(3,", "let _ = visit(2, &mut tag);\n    let v = visit(3,")
+        module, table = build(folder, twice, 80, name="repeat_store", functions=2)
+        verify_summaries(theory, module, table, 80, 42, 281, exact=(281, 56))
+
+        # A later pure call may return or overflow after the write.
+        mixed = folder / "mixed.rt"
+        mixed.write_text(text.replace("fn main()", """static DEPTH: u32 = 3;
+
+fn scalar(n: u32) -> u8 {
+    if n == 0 { 0 } else { scalar(n - 1) }
+}
+
+fn main()""").replace("visit(3,", "visit(DEPTH,").replace("tag + v", "tag + v + scalar(128)"))
+        for stack, expected, cost, replayed in [(2080, 42, 3929, 62), (2064, "overflow", 2855, 30)]:
+            module = mixed.with_suffix(".wasm")
+            table, statics = compile_tables(mixed, module, stack)
+            verify_summaries(theory, module, table, stack, expected, cost, statics=statics,
+                             exact=(cost, replayed))
+
+        # Both destinations start at zero. A write to the other live
+        # byte preserves the sum, but disagrees with the MIR pointer.
+        alternate = text[:text.index("fn main()")] + """fn main() -> u8 {
+    let mut a = 0u8;
+    let mut b = 0u8;
+    let x = &mut a;
+    let y = &mut b;
+    let v = visit(3, x);
+    *x + *y + v
+}
+"""
+        module, table = build(folder, alternate, 96, name="left_store", functions=2)
+        other, changed = build(folder, alternate.replace("visit(3, x)", "visit(3, y)"),
+                               96, name="right_store", functions=2)
+        verify_summaries(theory, module, table, 96, 42, 512)
+        verify_summaries(theory, other, changed, 96, 42, 512)
+        (theory / "Lib.antt").write_text(summary_claim(other, table, 96, 42)[0])
+        reference.expect_failure(theory, "checked", "certificate", "sample", diagnostic="NoProofFound",
+                                 branches={"observed": "checked", "stable": "certificate"})
+        print("AnTT rejected a recursive write to a different live byte despite the same exit.")
+
+
 def check_recursion(theory):
+    check_recursive_store(theory)
     check_split(theory)
     check_branches(theory)
     check_summaries(theory)
@@ -1819,6 +1882,7 @@ def check_linked_units():
         ("static_record", 512, 3, ["--expect", "42"]),
         ("static_loop", 32, 1, ["--cycle", "9", "2"]),
         ("tree", 48, 0, ["--overflow", "--summarize", "--fuel", "78"]),
+        ("recursive_store", 80, 0, ["--expect", "42", "--summarize", "--fuel", "181"]),
         ("pages", 512, 0, ["--expect", "42", "--growth-bytes", "65536", "--growth-budget", "wasm",
                            "--fuel", "964"]),
     ]

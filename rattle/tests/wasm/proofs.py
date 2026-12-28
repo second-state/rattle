@@ -126,6 +126,7 @@ def main():
                                       "RattleWasm.Compute", "RattleWasm.Replay", "RattleWasm.Trap",
                                       "RattleWasm.Placement", "RattleWasm.Serial", "RattleWasm.Divergence",
                                       "RattleWasm.Recursion", "RattleWasm.Descend",
+                                      "RattleWasm.RecursiveStore", "RattleWasm.SummaryStore",
                                       "RattleWasm.Summary", "RattleWasm.SummaryCall", "RattleWasm.SummaryGuard",
                                       "RattleWasm.Cycle", "RattleWasm.Observation", "RattleWasm.Refusal",
                                       "RattleWasm.Timeline", "RattleWasm.ReplayRange", "RattleWasm.Protected",
@@ -225,6 +226,12 @@ def main():
     reject_change("machine", "Descend", "31 + 2 * tree n", "31 + tree n", "cost",
                   diagnostic="TacticRefused")
     reject_change("machine", "Descend", "40 + b + a", "40 + b + b", "cost", diagnostic="TacticRefused")
+    reject_change("machine", "RecursiveStore", "memory = λ _ mem. put mem pointer.address tag",
+                  "memory = λ _ mem. mem", "rule")
+    reject_change("machine", "SummaryStore", "33 * n + 29", "33 * n + 28",
+                  "applied", diagnostic="TacticRefused")
+    reject_change("machine", "SummaryStore", "&& sync (returned x c after).0 (put c.memory x.address tag)",
+                  "&& true", "applied", diagnostic="NoProofFound")
     reject_change("machine", "Summary", "n + (suc rule.delay + ticks rest)",
                   "n + (rule.delay + ticks rest)", "follow")
     reject_change("machine", "SummaryCall", "leb (c.bottom + 16 * (n + 1)) c.top",

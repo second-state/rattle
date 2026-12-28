@@ -37,7 +37,13 @@ pub data Advances (p : Program) (code : Image) (delay : ℕ) : State → Wasm �
       → Move p m after
       → Separated after
       → run code (suc delay) (active st f back) ≡ end
+      → MemoryRelation after end
       → Advances p code delay m (active st f back) (after, end)
+
+pub restored : {p : Program} {code : Image} {delay : ℕ} {m : State} {s : Wasm} {next : Pair}
+    → Advances p code delay m s next
+    → MemoryRelation next.0 next.1
+restored (advance _ _ _ _ mem) = mem
 
 pub record Summary (p : Program) (code : Image) : Type 0 where
   pub delay : ℕ
@@ -90,7 +96,7 @@ mod _ {p : Program} {code : Image} (target : Target p code) where
       → Advances p code d m s next
       → (Separated next.0 → (run code b next.1 ≡ end) × Pending continuation true next.0 next.1)
       → (run code (suc d + b) s ≡ end) × target.holds m s
-  prepend {s = s} d b end (advance mem steps apart reaches) tail =
+  prepend {s = s} d b end (advance mem steps apart reaches _) tail =
       let pair = tail apart in
       let extra = pair.1.0 in
       let same = run_after code d extra (step code s) ∙ ap (run code extra) reaches in

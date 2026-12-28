@@ -28,6 +28,7 @@ pub mod Loop
 pub mod Countdown
 pub mod Recursion
 pub mod Descend
+pub mod RecursiveStore
 pub mod Count
 pub mod Unary
 pub mod Stages
@@ -75,6 +76,7 @@ pub mod Incremental
 pub mod Protected
 pub mod Summary
 pub mod SummaryCall
+pub mod SummaryStore
 pub mod SummaryGuard
 pub mod Placement
 pub mod Trap

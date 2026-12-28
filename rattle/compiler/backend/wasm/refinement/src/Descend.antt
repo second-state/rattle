@@ -28,6 +28,7 @@ from RattleWasm.Module use
     Code, add, allocate, call, const, end_block, eq as equal, global_set, if_then, local_get,
     local_set, local_tee, otherwise, return as leave, sub as minus, unreachable
 from RattleWasm.Packed use Item, Table, lookup
+use RattleWasm.Recursion
 from RattleWasm.Recursion use
     Returns, Rule, Short, Site, descend, finish, refused, reply, request, space, space_le, start,
     steps, until, used
@@ -174,7 +175,7 @@ after (op (inr _) k) = k
 after _ = λ _. node fault
 
 -- All MIR continuations use the same zero test and strict subtraction.
-predecessor : (n : ℕ)
+pub predecessor : (n : ℕ)
     → suc n < 4294967296
     → (fits u32 (pos (suc n)) ≡ true)
       × (fits u32 (pos n) ≡ true)
@@ -431,23 +432,24 @@ mod _ (id index result : ℕ) where
         (ks : List Caller) where
       resume : (kind : Children) (n : ℕ)
           → suc n < 4294967296
-          → ((m : ℕ) → m ≤ n → Returns p image (spec kind) m)
+          → ((m : ℕ) → m ≤ n → Returns Recursion.pure p image (spec kind) m)
           → bottom + space (spec kind) n ≤ top - 16
+          → Unit {0}
           → let s = spec kind in
             Move p (reply s n w (next kind n) (k ∷ ks)) (reply s (suc n) w k ks)
             × (run image
                   (tail kind n)
                   (finish s n (top - 16) bottom globals memory (saved kind n (top - 16)) (f ∷ back))
                 ≡ finish s (suc n) top bottom globals memory f back)
-      resume single n valid _ _ =
+      resume single n valid _ _ _ =
           (rw (up n valid bound) (schedule awake (moves (returns (int u8 (pos result)) k ks))),
             rw restore refl)
-      resume twice n valid smaller enough_room =
+      resume twice n valid smaller enough_room _ =
           let s = plan twice id index result in
           let saved_next = sibling n (top - 16) in
           let child =
             smaller n omega w awake (second n) (k ∷ ks) (top - 16) bottom enough_room omega globals
-              memory saved_next (f ∷ back) in
+              memory saved_next (f ∷ back) tt in
           let before =
             finish s n (top - 16) bottom globals memory (saved twice n (top - 16)) (f ∷ back) in
           let mid = start s n (top - 16) bottom globals memory saved_next (f ∷ back) in
@@ -456,15 +458,15 @@ mod _ (id index result : ℕ) where
                 (schedule awake (moves (returns (int u8 (pos result)) k ks)))),
             chain image 2 (tree n + 8) before refl
               (chain image (tree n) 8 mid (rw (cost twice n) at child.1) (rw restore refl)))
-      resume split zero valid _ _ =
+      resume split zero valid _ _ _ =
           (rw (one_left bound) (schedule awake (moves (returns (int u8 (pos result)) k ks))),
             rw (bits, restore) refl)
-      resume split (suc n) valid smaller enough_room =
+      resume split (suc n) valid smaller enough_room _ =
           let s = spec split in
           let saved_next = inner n (top - 16) in
           let child =
             smaller n omega w awake (last_call n) (k ∷ ks) (top - 16) bottom
-              (omega (space_le s (suc n) n omega)) omega globals memory saved_next (f ∷ back) in
+              (omega (space_le s (suc n) n omega)) omega globals memory saved_next (f ∷ back) tt in
           let before =
             finish s (suc n) (top - 16) bottom globals memory (saved split (suc n) (top - 16))
               (f ∷ back) in
@@ -484,10 +486,10 @@ mod _ (id index result : ℕ) where
         → (image : Image)
         → get_elem? image index ≡ some (defined 1 (slot kind) true (code kind index result))
         → result < 256
-        → Rule (Statics.src entries main stack items).program image (spec kind)
+        → Rule Recursion.pure (Statics.src entries main stack items).program image (spec kind)
     rule kind found image compiled bound = record {
       positive = λ _. omega;
-      base = λ _ w awake k ks top bottom room fits_top globals memory f back.
+      base = λ _ w awake k ks top bottom room fits_top globals memory f back _.
           let moves_in = begin kind entries main stack items found 0 w awake k ks in
           (compose (rw (done kind bound) at moves_in)
               (schedule awake (moves (returns (int u8 (pos result)) k ks))),
@@ -559,8 +561,8 @@ prove_for kind items entries main stack image id index result found compiled bou
     record {
       returns = λ n valid w awake k ks top bottom room fits_top globals memory f back.
           let pair =
-            descend prog image s proof n valid w awake k ks top bottom
-              (omega (size id index result kind n)) fits_top globals memory f back in
+            descend Recursion.pure prog image s proof n valid w awake k ks top bottom
+              (omega (size id index result kind n)) fits_top globals memory f back tt in
           (pair.0, rw (cost id index result kind n) at pair.1);
       overflow = λ n k valid w awake caller ks top bottom room lacks fits_top globals memory f back.
           let leaf = short id index result kind entries main stack items found image compiled n in

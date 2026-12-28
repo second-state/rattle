@@ -772,10 +772,25 @@ sample = Reference.verify (Reference.{outcome} certificate)
     # including every call site even when the argument is zero.
     helpers = []
     picker = "(λ _. none)"
+    items = "items" if statics else "[]"
     for index, ident in enumerate(list(table)[1:], 3):
         body = bodies.get(index, [])
         children = body.count(f"call {index}")
         if children not in (1, 2):
+            continue
+        # A recursive mutable borrow can write a byte before the base
+        # return. Both constants and the complete function are rechecked.
+        stores = [(int(a.split()[1]), int(b.split()[1]))
+                  for a, op, b in zip(body, body[1:], body[2:])
+                  if op == "store8 0" and a.startswith("const ") and b.startswith("const ")]
+        if children == 1 and len(stores) == 1:
+            tag, value = stores[0]
+            if not (0 <= tag < 256 and 0 <= value < 256):
+                continue
+            args = f"{ident} {index} {tag} {value}"
+            proof = f"RecursiveStore.prove {items} entries {main} {stack} program {args} refl refl omega omega"
+            picker = f"(Summary.prefer (SummaryStore.select {args} ({proof})) {picker})"
+            helpers.append({"index": index, "result": value, "stored_byte": tag})
             continue
         constants = [int(op.split()[1]) for prev, op in zip(body, body[1:])
                      if prev == "if_then" and op.startswith("const ")]
@@ -790,12 +805,13 @@ sample = Reference.verify (Reference.{outcome} certificate)
             helper["decrements"] = [1, 2]
         helpers.append(helper)
         kind = f"Descend.{kind}"
-        items = "items" if statics else "[]"
         args = f"{ident} {index} {value}"
         proof = f"Descend.prove_for {kind} {items} entries {main} {stack} program {args} refl refl omega"
         picker = f"(Summary.prefer (SummaryCall.select {kind} {args} ({proof})) {picker})"
     if not helpers:
         raise ValueError("no candidate for a descending recursive call")
+    if any("stored_byte" in helper for helper in helpers):
+        header = "use RattleWasm.RecursiveStore\nuse RattleWasm.SummaryStore\n" + header
     header = """use RattleWasm.Descend
 use RattleWasm.Summary
 use RattleWasm.SummaryCall
@@ -1244,6 +1260,8 @@ def certify(candidate, module, stack, options, crate, inputs):
         claim, helpers = summary_claim(candidate, table, stack, expected, statics=declarations,
                                        budget=args.fuel, binary=module)
         modules.update(SUMMARY_MODULES)
+        if any("stored_byte" in helper for helper in helpers):
+            modules.update({"RattleWasm.RecursiveStore", "RattleWasm.SummaryStore"})
         required.add("summarized")
         details["recursive_helpers"] = helpers
     elif declarations:

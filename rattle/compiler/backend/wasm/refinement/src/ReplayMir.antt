@@ -74,7 +74,7 @@ resume _ _ _ = none
 mod _ (p : Program) (w : World) (o : MemoryOp) (c : MemoryChoice o) where
   -- Extract the memory update from the successful world operation. The
   -- history check in perform is required even for a single thread.
-  preserves :
+  pub preserves :
       Disjoint w.memory
       → IfDone (perform_plain p.declarations.target 0 o c w) λ pair. Disjoint pair.1.memory
   preserves prior =

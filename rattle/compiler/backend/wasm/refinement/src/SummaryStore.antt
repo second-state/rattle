@@ -1,0 +1,219 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Recover the pointer (including provenance) from MIR and compare its
+-- address with the actual i64 argument. The host cannot supply a new
+-- world. Only a successful machine store may produce that world.
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+from RattleDenotation.Operations use call as invoke
+from RattleDenotation.Program use Program
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use Ty, u32, u8
+from RattleLanguage.Target use address_space, x86_64
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Pointer, int, ptr
+from RattleMachine.Machine use State, is_asleep, running
+from RattleMachine.Thread use Caller, at_node
+from RattleMachine.World use World
+from RattleMemory.Result use Result, done
+from RattleTrees.Node use op
+from RattleWasm.Machine use Frame, Image, Stack, State as Wasm, active, run
+from RattleWasm.Memory use Memory, fits, put
+from RattleWasm.Module use Code, call
+from RattleWasm.Recursion use Site, finish, reply, request, start
+from RattleWasm.RecursiveStore use Bounds, perform_store, separate, site
+from RattleWasm.Replay use image_at, sync
+from RattleWasm.ReplayMir use Separated
+from RattleWasm.SlotMir use Valid
+from RattleWasm.Summary use Advances, Barrier, Pair, Picker, Summary, advance, refuse, resume
+from RattleWasm.SummaryCall use Context, context, ready
+use RattleWasm.Trap
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inr
+from std.Option use Option, none, none-ne-some, some
+from std.Path use refl, subst, ◌≡◌
+
+abbrev guard : {A : Type 0} (b : Bool) → (b ≡ true → A) → Option A
+guard true f = some (f refl)
+guard false _ = none
+
+mod _ (id index tag result n : ℕ) where
+  abbrev spec : Pointer → Site
+  spec = site id index result
+
+  abbrev before : Pointer → Context → State
+  before x c = request (spec x) n c.world c.caller c.callers
+
+  abbrev first : Pointer → Context → Wasm
+  first x c = start (spec x) n c.top c.bottom c.globals c.memory c.frame c.back
+
+  abbrev returned : Pointer → Context → World → Pair
+  returned x c w = (reply (spec x) n w c.caller c.callers,
+      finish (spec x) n c.top c.bottom c.globals (put c.memory x.address tag) c.frame c.back)
+
+  abbrev Matched : State → Wasm → Type 0
+  Matched m s = (x : Pointer) × (c : Context) × Valid x.address × (m ≡ before x c) × (s ≡ first x c)
+
+  mod _ (x : Pointer) (w : World) (k : Caller) (ks : List Caller) (memory : Memory) (f : Frame)
+      (back : List Frame) where
+    abbrev pick : (globals : Stack) (code : Code) (stack : Stack)
+        → Option (
+            Matched (request (spec x) n w k ks) (
+              active
+                (record { globals = globals; memory = memory })
+                (record f { code = code; stack = stack })
+                back))
+    pick (top ∷ bottom ∷ globals) (call i ∷ body) (addr ∷ v ∷ rest) =
+        guard
+          (eqb i index
+            && eqb v n
+            && eqb addr x.address
+            && leb 1 x.address
+            && ltb x.address (address_space x86_64))
+          λ yes.
+            let name : i ≡ index = grind_qf only yes in
+            let arg : v ≡ n = grind_qf only yes in
+            let dest : addr ≡ x.address = grind_qf only yes in
+            (x, context w k ks memory f back top bottom globals body rest,
+              (grind_qf only yes, grind_qf only yes), refl, rw (name, arg, dest) refl)
+    pick _ _ _ = none
+
+  abbrev recover : (m : State) (s : Wasm) → Option (Matched m s)
+  recover
+        (running
+          [ at_node
+              (op (inr (invoke target [ int u32 (pos a), ptr x ] (scalar (Ty.int u8)))) k)
+              ks ]
+          w)
+        (active st f back) =
+      let matches =
+        eqb target.id id && eqb a n && elim target.generic_args [ [] ↦ true | _ ↦ false ] in
+      bind (guard matches λ yes. yes) λ yes.
+        let name : target.id ≡ id = grind_qf only yes in
+        let args : target.generic_args ≡ [] = grind_qf only yes in
+        let arg : a ≡ n = grind_qf only yes in
+        let same : target ≡ record { id = id; generic_args = [] } = grind_qf only (name, args) in
+        bind (pick x w k ks st.memory f back st.globals f.code f.stack)
+          λ hit. some (hit.0, hit.1, hit.2, rw (same, arg) hit.3, hit.4)
+  recover _ _ = none
+
+  abbrev check : Pointer → Context → World → Bool
+  check x c after =
+      ready c
+      && leb (c.bottom + 16 * (n + 1)) c.top
+      && fits c.memory x.address 1
+      && not (is_asleep after 0)
+      && sync (returned x c after).0 (put c.memory x.address tag)
+
+  abbrev success : Pointer → Context → Result (Unit {0} × World) → Option Pair
+  success x c (done (_, after)) = only_if (check x c after) (returned x c after)
+  success _ _ _ = none
+
+  abbrev short : ℕ → Context → Bool
+  short frames c =
+      let used = c.bottom + 16 * frames in
+      ready c
+      && eqb c.bottom 1024
+      && leb frames n
+      && leb used c.top
+      && ltb c.top (used + 16)
+      && elim c.world.trace [ [] ↦ true | _ ↦ false ]
+
+  mod _ {p : Program} {image : Image}
+      (proof : (x : Pointer) → Valid x.address → Bounds p image id index tag result x)
+      (valid : n < 4294967296) where
+    abbrev delay : ℕ
+    delay = 33 * n + 29
+
+    abbrev apply : State → Wasm → Option Pair
+    apply m s =
+        bind (recover m s) λ hit. success hit.0 hit.1 (perform_store p tag hit.0 hit.1.world)
+
+    applied : (x : Pointer) (c : Context)
+        → Valid x.address
+        → Separated (before x c)
+        → (r : Result (Unit {0} × World)) → perform_store p tag x c.world ≡ r
+        → (end : Pair) → success x c r ≡ some end
+        → Advances p image delay (before x c) (first x c) end
+    applied x c allowed apart (done (tt, after)) changed end ok =
+        let has = only_if_found (check x c after) (returned x c after) ok in
+        let pair =
+          (proof x allowed).returns n valid c.world (grind_qf only has.0) c.caller c.callers c.top
+            c.bottom (grind_qf only has.0) (grind_qf only has.0) c.globals c.memory c.frame c.back
+            after (changed, grind_qf only has.0, grind_qf only has.0) in
+        let mem = image_at (before x c) (first x c) apart (grind_qf only has.0) in
+        let disjoint = separate p tag x c.world after changed apart in
+        let next = returned x c after in
+        let post = image_at next.0 next.1 disjoint (grind_qf only has.0) in
+        let time : suc delay ≡ 33 * n + 30 = omega in
+        subst (Advances p image delay (before x c) (first x c)) has.1
+          (advance mem pair.0 disjoint (rw time pair.1) post)
+    applied _ _ _ _ _ _ end bad = absurd (none-ne-some end bad)
+
+    pub sound : (m : State) (s : Wasm) (end : Pair)
+        → Separated m
+        → apply m s ≡ some end
+        → Advances p image delay m s end
+    sound m s end apart ok =
+        let found =
+          bind_found (recover m s)
+            (λ hit. success hit.0 hit.1 (perform_store p tag hit.0 hit.1.world)) ok in
+        let (x, c, allowed, same, first_step) = found.0 in
+        rw (same, first_step) (applied x c allowed (subst Separated same apart) _ refl end found.2)
+
+    abbrev pub summary : Summary p image
+    summary = record { delay = delay; apply = apply; sound = sound }
+
+    abbrev test : ℕ → State → Wasm → Bool
+    test frames m s = elim (recover m s) [ none ↦ false | some hit ↦ short frames hit.1 ]
+
+    pub blocked : (frames : ℕ) (m : State) (s : Wasm)
+        → test frames m s ≡ true
+        → (Trap.guard (run image (25 * frames + 1) s) ≡ true)
+          × (Separated m → Trap.Path p image m s)
+    blocked frames m s ok = go (recover m s) ok
+      where
+        go : (r : Option (Matched m s))
+            → (elim r [ none ↦ false | some hit ↦ short frames hit.1 ]) ≡ true
+            → (Trap.guard (run image (25 * frames + 1) s) ≡ true)
+              × (Separated m → Trap.Path p image m s)
+        go none bad = absurd (false≢true bad)
+        go (some (x, c, allowed, same, first_step)) enough =
+            let limit : frames ≤ n = grind_qf only enough in
+            let rank : (n - frames) + frames ≡ n = omega in
+            let pair =
+              (proof x allowed).overflow (n - frames) frames omega c.world (grind_qf only enough)
+                c.caller c.callers c.top c.bottom (grind_qf only enough) (grind_qf only enough)
+                (grind_qf only enough) c.globals c.memory c.frame c.back in
+            let refusal = pair.2 (grind_qf only enough) (grind_qf only enough) in
+            let path = rw rank at refusal in
+            rw (same, first_step) (path.0,
+                λ apart. path.1 (image_at (before x c) (first x c) apart (grind_qf only enough)))
+
+    abbrev pub barrier : ℕ → Barrier p image
+    barrier frames = record { ticks = 25 * frames + 1; test = test frames; sound = blocked frames }
+
+abbrev pub select : {p : Program} {image : Image} (id index tag result : ℕ)
+    → ((x : Pointer) → Valid x.address → Bounds p image id index tag result x)
+    → Picker {p = p} {code = image}
+select id index tag result proof (active st f back) = elim f.code [
+  | call i ∷ body ↦ elim f.stack [
+    | addr ∷ v ∷ rest ↦ elim st.globals [
+      | top ∷ bottom ∷ _ ↦
+          let n = v % 4294967296 in
+          let frames = (top - bottom) / 16 in
+          let saved = record f { code = body; stack = result ∷ rest } in
+          let next = record st { memory = put st.memory addr tag } in
+          only_if (eqb i index) (
+            cond (leb frames n) (refuse (barrier id index tag result n proof omega frames))
+              (resume (summary id index tag result n proof omega) (active next saved back)))
+      | _ ↦ none
+    ]
+    | _ ↦ none
+  ]
+  | _ ↦ none
+]
+select _ _ _ _ _ _ = none
