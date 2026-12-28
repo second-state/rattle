@@ -263,8 +263,11 @@ def exercise_replay(folder):
                   error="above the runtime limit")
             build("recheck-mir", source, module, *stack, "--expect", "42", "--refused-map", "4294901761",
                   error="TypeMismatch: in `measured`")
+        extensions = outcome == "exited" and "growth_budget" not in fields
         if (report["scope"] != "execution-replay-v1" or report["outcome"] != outcome
                 or not report["mir_execution_checked"] or report["source_contracts_checked"]
+                or report.get("function_extensions_checked", False) is not extensions
+                or ("linkable : Extension.Linkable" in report["certificate"]) != extensions
                 or report["wasm_sha256"] != hashlib.sha256(body).hexdigest()
                 or report["antt"] != "accepted" or f"sample : {theorem}" not in report["certificate"]
                 or ("exit_status" in report) != (outcome == "exited")

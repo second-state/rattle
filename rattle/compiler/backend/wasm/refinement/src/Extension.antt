@@ -1,0 +1,280 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A closed projection can omit functions linked into the full program.
+-- A successful simulation cannot have entered any omitted definition.
+from Prim.Native.Nat use zero, suc, ℕ
+from Prim.Native.String use String
+from RattleBehavior.Behavior use Source, StartsIn, as_loaded
+from RattleDenotation.Context use Context
+from RattleDenotation.Operations use Invocation, call, for_frame, reserve
+from RattleDenotation.Platform use Event
+from RattleDenotation.Program use Program, enter, no_foreign_code
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use
+    AbortKind, Constant, Constants, Function, Static, aggregate_constant, next_constant,
+    repeat_constant
+from RattleLanguage.Value use uninit
+from RattleMachine.Machine use
+    State, StepBy, aborted, calls_platform, cleans_up, exhausts, faulted, halted, halts,
+    misuses_platform, moves, performs, running, spawn_fails, spawns, violates
+from RattleMachine.Statics use
+    Placement, add_statics, initial_memory, value_of_constant, values_of_constants
+from RattleMachine.Thread use
+    Caller, Computation, Thread, at_node, calls, chooses, reserves, returns
+from RattleMachine.World use World
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use done as completed, undefined, ◌>>=◌
+from RattleTrees.Node use fault, op
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use node, root
+from RattleWasm.Command use ExecutionFrom
+from RattleWasm.Machine use
+    Image, Outcome, State as Wasm, Store, active, exited, invalid, returned, run, steady, step,
+    stopped
+from RattleWasm.Module use Bytes as Payload
+from RattleWasm.Observation use Refines, returns_from
+from RattleWasm.Packed use Table, lookup_with
+from RattleWasm.Simulation use
+    Exits, Matches, Move, Path, Simulation, allowed, compose, finish, schedule, segment,
+    simulate_path
+from native.Bool use eqb
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, none-ne-some, some
+from std.Path use refl, subst, ◌≡◌
+
+-- Reconstruct a finite path even if the last delay runs past the exit.
+mod _ {src : Source} {code : Image} {entry : Wasm} (sim : Simulation src code entry) where
+  abbrev related : State → Wasm → Type 0
+  related = sim.states.invariant.relation
+
+  done : (st : Store) (how : Outcome) (d : ℕ) (m : State)
+      → related m (run code d (stopped st how))
+      → Path src.program code m (run code d (stopped st how))
+  done st how d m inv =
+      let end = stopped st how in
+      let same = steady code d end refl in
+      rw same (finish (sim.advance m end (subst (related m) same inv)))
+
+  follow : (fuel : ℕ) (s : Wasm) (d : ℕ) (m : State) (n : ℕ)
+      → Exits (run code fuel s) n
+      → related m (run code d s)
+      → Path src.program code m (run code d s)
+  follow zero (active _ _ _) _ _ _ bad _ = elim bad [ ]
+  follow zero (stopped st how) d m _ _ inv = done st how d m inv
+  follow zero invalid _ _ _ bad _ = elim bad [ ]
+  follow (suc fuel) s (suc d) m n end inv = follow fuel (step code s) d m n end inv
+  follow (suc fuel) (active st f back) zero m n end inv =
+      let s = active st f back in
+      let more = sim.advance m s inv in
+      segment (sim.states.memory m s inv) more.1 more.2
+        (follow fuel (step code s) more.2 more.0 n end more.3)
+  follow (suc _) (stopped st how) zero m _ _ inv = finish (sim.advance m (stopped st how) inv)
+  follow (suc _) invalid zero m _ _ inv = absurd (sim.advance m invalid inv)
+
+  pub path : (fuel n : ℕ)
+      → Exits (run code fuel entry) n
+      → Path src.program code sim.states.invariant.initial entry
+  path fuel n end = follow fuel entry 0 _ n end sim.states.invariant.at_start
+
+-- A missing definition in a standalone program reserves a frame and
+-- then faults. Even the alternative refusal cannot lead to a return.
+data Lost : State → Type 0 where
+  failed : {trace : List Event} → Lost (halted faulted trace)
+  refused : {kind : AbortKind} {trace : List Event} → Lost (halted (aborted kind) trace)
+  stuck : {ks : List Caller} {w : World} → Lost (running [ at_node fault ks ] w)
+  pending : {ks : List Caller} {w : World} {k : Unit {0} → Computation}
+      → root (k tt) ≡ fault
+      → Lost (running [ at_node (op (inl (reserve for_frame)) k) ks ] w)
+
+abbrev Viable : State → Type 0
+Viable m = Lost m → ⊥
+
+stays : {p : Program} {t : Thread} {w : World} {after : State}
+    → Lost (running [ t ] w)
+    → StepBy p [ t ] w 0 t after
+    → Lost after
+stays (pending bad) (moves (reserves _ k ks)) = rw bad stuck
+stays (pending _) (exhausts _ _) = refused
+stays stuck (exhausts _ bad) = absurd (none-ne-some _ bad)
+stays stuck (halts _ end proof) = let same : faulted ≡ end = grind_qf only proof in rw⁻¹ same failed
+stays (pending _) (halts _ _ bad) = absurd (none-ne-some _ bad)
+stays stuck (moves bad) = elim bad [ ]
+
+-- Match the declarations and every existing function, while permitting
+-- additional definitions at all other ids. The system call and foreign
+-- tables of the larger program are unrestricted.
+pub record Contains (p q : Program) : Type 0 where
+  pub declarations : p.declarations ≡ q.declarations
+  pub statics : p.statics ≡ q.statics
+  pub functions : (id : ℕ) (f : Function) → p.functions id ≡ some f → q.functions id ≡ some f
+
+mod _ {p q : Program} (ext : Contains p q) (closed : p.foreign ≡ no_foreign_code)
+    (pure : (name : String) → p.system_calls name ≡ none) where
+  called : (fn : Invocation) (k : Caller) (ks : List Caller) (w : World)
+      → Viable (running [ at_node (root (enter p fn)) (k ∷ ks) ] w)
+      → enter p fn ≡ enter q fn
+  called (call c args output) k ks w viable = check (p.functions c.id) refl
+    where
+      check : (found : Option Function)
+          → p.functions c.id ≡ found
+          → enter p (call c args output) ≡ enter q (call c args output)
+      check (some f) ok = rw (ok, ext.functions c.id f ok, ext.declarations) refl
+      check none missing =
+          let absent : root (enter p (call c args output))
+              ≡ op (inl (reserve for_frame)) (λ _. node fault) =
+            rw (missing, closed) (root-node _) in
+          absurd (viable (rw absent (pending (root-node _))))
+
+  transfer : {t : Thread} {w : World} {after : State}
+      → StepBy p [ t ] w 0 t after
+      → Viable after
+      → StepBy q [ t ] w 0 t after
+  transfer (moves (chooses a k ks x)) _ = moves (chooses a k ks x)
+  transfer (moves (reserves r k ks)) _ = moves (reserves r k ks)
+  transfer {w = w} (moves (calls fn k ks)) viable =
+      rw (called fn k ks w viable) (moves (calls fn k ks))
+  transfer (moves (returns v k ks)) _ = moves (returns v k ks)
+  transfer (halts t o ok) _ = halts t o ok
+  transfer (performs r k ks choice v after ok) _ =
+      performs r k ks choice v after (rw⁻¹ ext.declarations ok)
+  transfer (violates _ _ _ _ _) viable = absurd (viable failed)
+  transfer (calls_platform name _ _ _ _ _ _ ok) _ = absurd (impossible (rw (pure name) at ok))
+    where
+      impossible : {A : Type 0} {x : A} → undefined ≡ completed x → ⊥
+      impossible bad = grind_qf only bad
+  transfer (misuses_platform _ _ _ _ _ _) viable = absurd (viable failed)
+  transfer (exhausts _ _) viable = absurd (viable refused)
+  transfer (cleans_up v id o ok) _ = cleans_up v id o ok
+  transfer (spawns fn k ks) _ = spawns fn k ks
+  transfer (spawn_fails fn k ks) _ = spawn_fails fn k ks
+
+  lift : {a b : State} → Move p a b → Viable b → Viable a × Move q a b
+  lift (schedule awake turn) ok = (λ bad. ok (stays bad turn), schedule awake (transfer turn ok))
+  lift (compose one more) ok =
+      let tail = lift more ok in let head = lift one tail.0 in (head.0, compose head.1 tail.1)
+
+  viable_end : (m : State) (how : Outcome) → Matches m how → Viable m
+  viable_end m (returned []) same = rw same λ bad. elim bad [ ]
+  viable_end m (exited n) ok = rw ok.1 λ bad. elim bad [ ]
+  viable_end _ _ bad = absurd bad
+
+  extend_path : {code : Image} {m : State} {s : Wasm} → Path p code m s → Viable m × Path q code m s
+  extend_path {m = m} (finish {result = how} end) = (viable_end m how end, finish end)
+  extend_path (segment mem move delay rest) =
+      let tail = extend_path rest in
+      let head = lift move tail.0 in (head.0, segment mem head.1 delay tail.1)
+
+-- Linking can add function definitions, platform rows and foreign code.
+-- Keep the checked declarations and static image, including their order.
+abbrev pub link : Program → Program → Program
+link p q = record p { functions = q.functions; foreign = q.foreign; system_calls = q.system_calls }
+
+mod _ (p q : Program) (places : Placement p.declarations.target) where
+  mod _ (inside : ℕ) (ctx : Context) where
+    mutual
+      value : (x : Constant)
+          → value_of_constant p places inside ctx x
+            ≡ value_of_constant (link p q) places inside ctx x
+      value (aggregate_constant ty tag xs) = rw (values xs) refl
+      value (repeat_constant ty count x) = rw (value x) refl
+      value _ = refl
+
+      values : (xs : Constants)
+          → values_of_constants p places inside ctx xs
+            ≡ values_of_constants (link p q) places inside ctx xs
+      values (next_constant x xs) = rw (value x, values xs) refl
+      values _ = refl
+
+  install : (f g : Static → Context → Layout → Option Bytes)
+      → ((item : Static) (ctx : Context) (layout : Layout) → f item ctx layout ≡ g item ctx layout)
+      → (items : List Static) (mem : Memory)
+      → add_statics p places f items mem ≡ add_statics (link p q) places g items mem
+  install f g same [] mem = refl
+  install f g same (item ∷ more) mem = λ i.
+      RattleMachine.Statics.add_static p places (λ s c l. same s c l i) item mem >>= λ bigger.
+      install f g same more bigger i
+
+  pub linked_memory : initial_memory p places ≡ initial_memory (link p q) places
+  linked_memory =
+      let empty : Static → Context → Layout → Option Bytes = λ _ _ _. some λ _. uninit in
+      let init : Program → Static → Context → Layout → Option Bytes = λ pr item c l.
+        bind (value_of_constant (link p pr) places item.id c item.initial)
+          (l.encode (places.of_nans item.id)) in
+      λ i. install empty empty (λ _ _ _. refl) p.statics [] i >>= λ _.
+      install (init p) (init q) (λ item c l. rw (value item.id c item.initial) refl) p.statics [] i
+
+abbrev pub linked : Source → Program → Source
+linked src q = record src { program = link src.program q }
+
+pub linked_start :
+    (src : Source) (q : Program) (m : State) → StartsIn src m → StartsIn (linked src q) m
+linked_start src q m (places, ok) =
+    (places, rw⁻¹ (linked_memory (as_loaded src.config src.program) q places) ok)
+
+-- Recover a simulation, including its initial memory, for the supplied
+-- program. Retain the same entry invocation and runtime configuration.
+pub extend : {src : Source} {stack : ℕ} {code : Image} {entry : Wasm} {fuel : ℕ}
+    → ExecutionFrom src stack code entry fuel
+    → src.program.foreign ≡ no_foreign_code
+    → ((name : String) → src.program.system_calls name ≡ none)
+    → (q : Program) → Contains src.program q
+    → ExecutionFrom (record src { program = q }) stack code entry fuel
+extend {src} {code = code} {entry = entry} {fuel = fuel} it closed pure q contains =
+    let whole = record src { program = q } in
+    let same : linked src q ≡ whole = λ i. record src {
+      program = record q { declarations = contains.declarations i; statics = contains.statics i };
+    } in
+    let inv = it.simulation.states.invariant in
+    let starts =
+      subst (λ s. StartsIn s inv.initial) same (linked_start src q inv.initial inv.starts) in
+    let proof = path it.simulation fuel it.code it.reaches in
+    let sim =
+      simulate_path whole code entry inv.initial starts
+        (extend_path contains closed pure proof).1 in
+    record {
+      code = it.code;
+      byte_code = it.byte_code;
+      reaches = it.reaches;
+      observed = it.observed;
+      simulation = sim;
+      explains = allowed sim fuel it.code it.reaches;
+      all_exits = allowed sim;
+    }
+
+abbrev pub Linkable : Source → Image → Wasm → Type 0
+Linkable src code entry =
+    (q : Program) → Contains src.program q → Refines (record src { program = q }) code entry
+
+pub linkable : {src : Source} {stack : ℕ} {code : Image} {entry : Wasm} {fuel : ℕ}
+    → ExecutionFrom src stack code entry fuel
+    → src.program.foreign ≡ no_foreign_code
+    → ((name : String) → src.program.system_calls name ≡ none)
+    → Linkable src code entry
+linkable it closed pure q contains = returns_from (extend it closed pure q contains)
+
+-- A caller can discharge the universal function inclusion premise with
+-- one equality per packed row. Extra definitions need no reachability hint.
+abbrev pub Covers : (Payload → Option Function) → Table → Program → Type 0
+Covers _ [] _ = Unit
+Covers read ((id, bytes) ∷ rest) whole = (whole.functions id ≡ read bytes) × Covers read rest whole
+
+pub includes : (read : Payload → Option Function) (entries : Table) (q : Program)
+    → Covers read entries q
+    → (id : ℕ) (f : Function) → lookup_with read entries id ≡ some f
+    → q.functions id ≡ some f
+includes _ [] _ _ _ f bad = absurd (none-ne-some f bad)
+includes read ((key, bytes) ∷ more) q covers id f found =
+    check (eqb id key) refl (includes read more q covers.1 id f)
+  where
+    check : (b : Bool)
+        → eqb id key ≡ b
+        → (lookup_with read more id ≡ some f → q.functions id ≡ some f)
+        → q.functions id ≡ some f
+    check true match _ =
+        let same : id ≡ key = grind_qf only match in
+        let hit : read bytes ≡ some f = rw match at found in rw (same, covers.0) hit
+    check false miss next = next (rw miss at found)

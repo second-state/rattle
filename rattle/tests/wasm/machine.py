@@ -15,8 +15,8 @@ from finish import mode_commands, run_modes
 sys.path.insert(0, str(ROOT / "compiler/cli/wasm"))
 from checker import SCALAR, check
 from execution import (STATIC_CHECKS, STATIC_MODULES, SUMMARY_MODULES, command_input, cycle_claim, disassemble,
-                       overflow_claim, projected_tables, projection, refusal_claim, replay_claim, static_claim,
-                       summary_claim, validate_claim)
+                       extension_claim, overflow_claim, projected_tables, projection, refusal_claim, replay_claim,
+                       static_claim, summary_claim, validate_claim)
 import reference
 
 
@@ -1288,6 +1288,7 @@ def check_statics(theory):
             if len(statics) != 3:
                 raise ValueError("the two reads of BYTES should share a declaration")
             verify_statics(theory, module, table, statics, stack, 42, source=source)
+        check_extension(theory, module, table, 64, statics)
 
         # A wrong outer ID changes neither the packed initializer nor the run.
         bad = {key + 1: data for key, data in statics.items()}
@@ -1659,6 +1660,49 @@ def check_methods(theory):
             reject_replay(theory, static_claim(module, table, rows, 512, 42), change)
 
 
+def check_extension(theory, module, table, stack, statics=None):
+    main = next(iter(table))
+    fresh = next(i for i in range(len(table) + 1) if i not in table)
+    body = reference.literal(list(table.values())[-1])
+    extended = f"compiler_source extended {main} {stack}"
+    if statics:
+        claim = static_claim(module, table, statics, stack, 42)
+        extended = f"Statics.attach items ({extended})"
+    else:
+        claim = "use RattleWasm.Observation\n" + replay_claim(module, table, stack, 42)
+    # Give a copy of the last function a fresh ID. Check the original
+    # simulation against the larger compiler-interpreted function table.
+    claim = extension_claim(claim, main, stack, statics) + f"""
+abbrev extended : Table
+extended = ({fresh}, {body}) ∷ entries
+
+abbrev whole : RattleBehavior.Behavior.Source
+whole = {extended}
+
+covered : Extension.Covers Reference.reference entries whole.program
+{reference.UNFOLDING}
+covered = {"(refl, " * len(table) + "tt" + ")" * len(table)}
+
+whole_observation : Observation.Refines whole program launch
+whole_observation = linkable whole.program (record {{
+    declarations = refl;
+    statics = refl;
+    functions = Extension.includes Reference.reference entries whole.program covered;
+}})
+"""
+    validate_claim(theory, module, claim, {"RattleWasm.Extension"}, {"linkable", "covered", "whole_observation"})
+    if statics:
+        (theory / "Lib.antt").write_text(claim.replace("whole = Statics.attach items", "whole = Statics.attach []"))
+        reference.expect_failure(theory, "whole_observation")
+        print("AnTT accepted an extra definition and rejected removal of the statics.")
+        return
+    # Giving the same extra row the entry ID now shadows main. The
+    # projected program and the emitted bytes have not changed.
+    (theory / "Lib.antt").write_text(claim.replace(f"extended = ({fresh},", f"extended = ({main},"))
+    reference.expect_failure(theory, "covered", "whole_observation")
+    print("AnTT accepted an extra definition and rejected one that shadows main.")
+
+
 def check_indirect(theory):
     with tempfile.TemporaryDirectory() as work:
         module = Path(work) / "indirect.wasm"
@@ -1675,6 +1719,7 @@ def check_indirect(theory):
             if original.count(before) != 1:
                 raise SystemExit("missing call_indirect selector")
             if name == "indirect":
+                check_extension(theory, module, table, 512)
                 module.write_bytes(original.replace(before, bytes.fromhex("42 01") + before[2:]))
                 check_modes(module, 42, trap=False)
                 reject_replay(theory, replay_claim(module, table, 512, 42, budget=steps),

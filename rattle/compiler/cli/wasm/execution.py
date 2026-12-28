@@ -1002,6 +1002,22 @@ def parse_outcome(parser, argv=None):
     return args
 
 
+def extension_claim(claim, main, stack, declarations):
+    """Transport a returning certificate to a larger program with the same declarations and statics."""
+    source = f"(compiler_source entries {main} {stack})"
+    if declarations:
+        source = f"(Statics.attach items {source})"
+        proof = f"""subst (λ base. Extension.Linkable (Statics.attach items base) program launch)
+    (Reference.same_source entries {main} {stack} aligned)
+    (Extension.linkable certificate refl (λ _. refl))"""
+    else:
+        proof = "Extension.linkable certificate.refines refl (λ _. refl)"
+    return "use RattleWasm.Extension\n" + claim + f"""
+linkable : Extension.Linkable {source} program launch
+linkable = {proof}
+"""
+
+
 def certify(candidate, module, stack, options):
     """Use only the fresh build to propose the image. Check the exact supplied bytes."""
     parser = argparse.ArgumentParser(prog="wasm.sh verify-mir/recheck-mir",
@@ -1072,6 +1088,11 @@ def certify(candidate, module, stack, options):
         summary = f"exit {args.expect}"
         if args.growth_bytes is not None:
             summary += f", {args.growth_bytes} growth bytes ({args.growth_budget} budget)"
+        else:
+            claim = extension_claim(claim, next(iter(table)), stack, declarations)
+            modules.add("RattleWasm.Extension")
+            required.add("linkable")
+            details["function_extensions_checked"] = True
     theory = reference.prepare(work / "execution")
     verdict = validate_claim(theory, candidate, claim, modules, required)
     return verdict, claim, details, summary
