@@ -21,6 +21,7 @@ from RattleWasm.Replay use Continuation, Pending, conclude_from, gives, prefix, 
 from RattleWasm.ReplayMir use Policy, Separated, serial
 from RattleWasm.Serial use moves, silent_only
 from RattleWasm.Simulation use Exits, Move, Path, completed, host, last, segment, success
+from RattleWasm.Snapshot use Checked, Snapshot, state
 from RattleWasm.Status use expected
 use RattleWasm.Trap
 from std.Bool use Bool, false, false≢true, true
@@ -30,6 +31,9 @@ from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 abbrev pub Pair : Type 0
 Pair = State × Wasm
+
+abbrev pub project : Snapshot × Wasm → Pair
+project pair = (state pair.0, pair.1)
 
 pub data Advances (p : Program) (code : Image) (delay : ℕ) : State → Wasm → Pair → Type 0 where
   advance : {m after : State} {st : Store} {f : Frame} {back : List Frame} {end : Wasm}
@@ -48,6 +52,7 @@ restored (advance _ _ _ _ mem) = mem
 pub record Summary (p : Program) (code : Image) : Type 0 where
   pub delay : ℕ
   pub apply : State → Wasm → Option Pair
+  pub compute : (m : Snapshot) (s : Wasm) → Checked project (apply (state m) s)
   pub sound : (m : State) (s : Wasm) (end : Pair)
       → Separated m
       → apply m s ≡ some end

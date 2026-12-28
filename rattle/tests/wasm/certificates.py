@@ -114,6 +114,14 @@ def exercise_replay(folder):
         ("tests/wasm/replay_recursive_store.rt", ["--stack-size", "64"], "stack_overflow",
          ["--overflow", "--summarize", "--fuel", "101"],
          {"stack": 64, "recursive_helpers": [{"index": 3, "result": 1, "stored_byte": 41}]}),
+        ("tests/wasm/replay_descent_store.rt", ["--stack-size", "80"], "exited",
+         ["--expect", "42", "--summarize", "--fuel", "193"],
+         {"exit_status": 42, "recursive_helpers": [
+             {"index": 3, "result": 1, "stored_byte": 41, "descent_byte": 7}]}),
+        ("tests/wasm/replay_descent_store.rt", ["--stack-size", "64"], "stack_overflow",
+         ["--overflow", "--summarize", "--fuel", "113"],
+         {"stack": 64, "recursive_helpers": [
+             {"index": 3, "result": 1, "stored_byte": 41, "descent_byte": 7}]}),
         ("tests/wasm/replay_split.rt", ["--stack-size", "96"], "exited",
          ["--expect", "42", "--summarize", "--fuel", "440"],
          {"exit_status": 42, "recursive_helpers": [
@@ -303,6 +311,7 @@ def exercise_replay(folder):
                 or report.get("function_extensions_checked") is not True
                 or report.get("conditional_contract_transfer_checked") is not True
                 or "inherits {κ μ} : Contract.Inherits " not in report["certificate"]
+                or ("--summarize" in options and "SummaryRun.agrees " not in report["certificate"])
                 or f"linkable : Extension.{extension} " not in report["certificate"]
                 or report["wasm_sha256"] != hashlib.sha256(body).hexdigest()
                 or report["antt"] != "accepted" or f"sample : {theorem}" not in report["certificate"]

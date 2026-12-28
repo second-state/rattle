@@ -1,0 +1,177 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Compute exactly the MIR stores made before recursive calls. Success
+-- needs the whole descent. At overflow only frames that fit may write.
+from Prim.Native.Nat use zero, suc, ℕ, ◌%◌, ◌<◌
+from RattleDenotation.Operations use plain
+from RattleDenotation.Program use Program
+from RattleLanguage.MemoryOp use store as write
+from RattleLanguage.Value use Pointer
+from RattleMachine.Machine use is_asleep, running
+from RattleMachine.World use World, perform
+from RattleMemory.Proofs.Memory use Disjoint, IfDone
+from RattleMemory.Result use Result, done
+from RattleWasm.Memory use Memory, fits, put
+from RattleWasm.Recursion use Descent, Effect, Prefix, idle, more, stop, unchanged
+from RattleWasm.Replay use sync
+from RattleWasm.ReplayMir use preserves
+from RattleWasm.SlotMir use bytes
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use []
+from std.Path use refl, subst, ◌≡◌
+
+pub data Writes : Type 0 where
+  leaf : Writes
+  each : (v : ℕ) → v < 256 → Writes
+
+abbrev pub before : Writes → ℕ
+before leaf = 25
+before (each _ _) = 29
+
+-- A later write at the same address supersedes the earlier Wasm
+-- value. Both accesses remain in the MIR history.
+pub overwrite : (mem : Memory) (a b c : ℕ) → put (put mem a b) a c ≡ put mem a c
+overwrite mem a b c = λ i. record mem { contents = λ q. same (eqb a q) (mem.contents q) i }
+  where
+    same : (hit : Bool) (x : ℕ) → cond hit (c % 256) (cond hit (b % 256) x) ≡ cond hit (c % 256) x
+    same true _ = refl
+    same false _ = refl
+
+abbrev ok : Result (Unit {0} × World) → Bool
+ok (done _) = true
+ok _ = false
+
+abbrev take : World → Result (Unit {0} × World) → World
+take _ (done pair) = pair.1
+take w _ = w
+
+taken : (w : World) (r : Result (Unit {0} × World)) → ok r ≡ true → r ≡ done (tt, take w r)
+taken _ (done (tt, _)) _ = refl
+taken _ _ bad = absurd (false≢true bad)
+
+mod _ (p : Program) (tag : ℕ) (pointer : Pointer) where
+  abbrev pub perform_store : World → Result (Unit {0} × World)
+  perform_store w = perform p.declarations.target 0 (plain (write pointer 1 1 (bytes tag))) tt w
+
+  pub separate : (w after : World)
+      → perform_store w ≡ done (tt, after)
+      → Disjoint w.memory
+      → Disjoint after.memory
+  separate w after success prior =
+      subst (λ r. IfDone r λ pair. Disjoint pair.1.memory) success
+        (preserves p w (write pointer 1 1 (bytes tag)) tt prior)
+
+  pub quiet : (w after : World) → perform_store w ≡ done (tt, after) → after.trace ≡ w.trace
+  quiet w after success =
+      let keeps : IfDone (perform_store w) (λ pair. pair.1.trace ≡ w.trace) = grind in
+      subst (λ r. IfDone r λ pair. pair.1.trace ≡ w.trace) success keeps
+
+  abbrev pub next : World → World
+  next w = take w (perform_store w)
+
+  abbrev pub enabled : World → Memory → Bool
+  enabled w mem =
+      ok (perform_store w)
+      && fits mem pointer.address 1
+      && not (is_asleep (next w) 0)
+      && sync (running [] (next w)) (put mem pointer.address tag)
+
+  pub changed :
+      (w : World) (mem : Memory) → enabled w mem ≡ true → perform_store w ≡ done (tt, next w)
+  changed w mem good = taken w (perform_store w) (grind_qf only good)
+
+  abbrev down : Descent
+  down = record {
+    enabled = λ _ w mem. enabled w mem ≡ true;
+    world = λ _. next;
+    memory = λ _ input. put input pointer.address tag;
+  }
+
+  abbrev check : ℕ → World → Memory → Bool
+  check zero _ _ = true
+  check (suc k) w mem = enabled w mem && check k (next w) (put mem pointer.address tag)
+
+  abbrev visit : ℕ → World → World
+  visit zero w = w
+  visit (suc k) w = visit k (next w)
+
+  all_separate : (k : ℕ) (w : World) (mem : Memory)
+      → check k w mem ≡ true
+      → Disjoint w.memory
+      → Disjoint (visit k w).memory
+  all_separate zero _ _ _ apart = apart
+  all_separate (suc k) w mem good apart =
+      let first = changed w mem (grind_qf only good) in
+      all_separate k (next w) (put mem pointer.address tag) (grind_qf only good)
+        (separate w (next w) first apart)
+
+  abbrev stored : ℕ → Memory → Memory
+  stored zero mem = mem
+  stored (suc _) mem = put mem pointer.address tag
+
+  written : (k : ℕ) (mem : Memory) → stored k (put mem pointer.address tag) ≡ stored (suc k) mem
+  written zero _ = refl
+  written (suc _) mem = overwrite mem pointer.address tag tag
+
+  walked : (n k : ℕ) (w : World) (mem : Memory)
+      → check k w mem ≡ true
+      → Prefix down n k w mem (stored k mem)
+  walked _ zero _ _ _ = stop
+  walked n (suc k) w mem good =
+      let tail = walked n k (next w) (put mem pointer.address tag) (grind_qf only good) in
+      more (grind_qf only good) (rw (written k mem) at tail)
+
+mod _ (p : Program) (pointer : Pointer) where
+  abbrev pub descent : Writes → Descent
+  descent leaf = idle
+  descent (each v _) = down p v pointer
+
+  abbrev pub valid : Writes → ℕ → World → Memory → Bool
+  valid leaf = λ _ _ _. true
+  valid (each v _) = check p v pointer
+
+  abbrev pub prior : Writes → ℕ → World → World
+  prior leaf = λ _ w. w
+  prior (each v _) = visit p v pointer
+
+  abbrev pub partial : Writes → ℕ → Memory → Memory
+  partial leaf = λ _ mem. mem
+  partial (each v _) = stored p v pointer
+
+  pub prefix : (mode : Writes) (n k : ℕ) (w : World) (mem : Memory)
+      → valid mode k w mem ≡ true
+      → Prefix (descent mode) n k w mem (partial mode k mem)
+  prefix leaf = λ n k w mem _. unchanged n k w mem
+  prefix (each v _) = walked p v pointer
+
+  pub apart : (mode : Writes) (k : ℕ) (w : World) (mem : Memory)
+      → valid mode k w mem ≡ true
+      → Disjoint w.memory
+      → Disjoint (prior mode k w).memory
+  apart leaf = λ _ _ _ _ a. a
+  apart (each v _) = all_separate p v pointer
+
+  mod _ (tag : ℕ) (after : World) where
+    abbrev Ready : Writes → ℕ → World → Memory → Type 0
+    Ready mode n w mem =
+        (perform_store p tag pointer (prior mode n w) ≡ done (tt, after))
+        × (is_asleep after 0 ≡ false)
+        × (fits mem pointer.address 1 ≡ true)
+        × (valid mode n w mem ≡ true)
+
+    pub split : (mode : Writes) (n : ℕ) (w : World) (mem : Memory)
+        → Ready mode (suc n) w mem
+        → let d = descent mode in d.enabled n w mem × Ready mode n (d.world n w) (d.memory n mem)
+    split leaf _ _ _ ready = (tt, ready)
+    split (each v _) n w mem ready =
+        (grind_qf only ready.3, (ready.0, ready.1, ready.2, grind_qf only ready.3))
+
+    abbrev pub effect : Writes → Effect
+    effect mode = record {
+      down = descent mode;
+      split = split mode;
+      ready = Ready mode;
+      world = λ _ _. after;
+      memory = λ _ mem. put mem pointer.address tag;
+    }

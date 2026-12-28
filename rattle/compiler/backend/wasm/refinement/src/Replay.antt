@@ -191,13 +191,13 @@ forced _ _ = refl
 -- An ordinary cut cannot discard partially transferred bytes or an
 -- expected return buffer. At a failing stack guard the callee never
 -- returns (Trap.forced), so there is no result to compare.
-abbrev finished : Wasm → Transfer → Bool
+abbrev pub finished : Wasm → Transfer → Bool
 finished _ idle = true
 finished _ (tracking _ [] free) = true
 finished s (tracking _ (_ ∷ _) free) = refusing s
 finished _ _ = false
 
-abbrev exhausted : Bases → Bool
+abbrev pub exhausted : Bases → Bool
 exhausted infer = true
 exhausted (supplied []) = true
 exhausted _ = false

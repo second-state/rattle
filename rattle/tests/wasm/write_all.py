@@ -5,12 +5,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import tempfile
 
 from certificates import REPORTS, ROOT, build
-from finish import ENGINE
+from finish import ENGINE, build_host
 from hello import GREETING, run
 from imports import module_imports
 
@@ -21,18 +20,9 @@ RECHECK = "recheck-write-all"
 
 
 def replies(folder, module, ordinary):
-    # The CI image supplies both the headers and libwasmedge. Allow a
-    # runtime-only local installation to run the remaining checks.
-    sdk = os.environ.get("WASMEDGE_SDK")
-    root = Path(sdk) if sdk else Path(shutil.which(ENGINE)).resolve().parents[1]
-    if not sdk and (not (root / "include/wasmedge/wasmedge.h").exists() or not shutil.which("cc")):
-        print("Set WASMEDGE_SDK and install cc for the scripted host checks.")
-        return
-    host = folder / "write_all_host"
-    subprocess.run(["cc", "-std=c11", "-O2", "-Wall", "-Werror", "-I", root / "include",
-                    ROOT / "tests/wasm/write_all_host.c", "-L", root / "lib64", "-L", root / "lib",
-                    "-lwasmedge", "-o", host], check=True)
-    subprocess.run([host, module, ordinary], check=True, timeout=90)
+    host = build_host(folder, "write_all_host")
+    if host:
+        subprocess.run([host, module, ordinary], check=True, timeout=90)
 
 
 def check(folder):

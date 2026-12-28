@@ -1,0 +1,117 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Compute a plan on finite fragments, carrying the suspended caller
+-- across a proved call. Every accepted result implies the original
+-- replay equation on the compiler's interaction trees.
+from Prim.Native.Nat use zero, suc, ℕ
+from RattleDenotation.Program use Program
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Value use Value
+from RattleMachine.Machine use State, running
+from RattleMachine.Thread use at_node
+from RattleMachine.World use World
+from RattleTrees.Node use op
+from RattleWasm.Call use resumed
+from RattleWasm.Compute use Mark, chosen, initial_world, mark, project, require
+from RattleWasm.Fragment use exposed, request, value
+from RattleWasm.Machine use Image, State as Wasm, active, run, step
+from RattleWasm.Mir use entry_call
+from RattleWasm.Packed use Table
+from RattleWasm.Placement use Bases
+use RattleWasm.Replay as Replay
+from RattleWasm.Replay use action, exhausted, extra, finished, forced, guarded, scan, schedule, sync
+from RattleWasm.ReplayEvent use Action, idle, move, wait
+from RattleWasm.ReplayMir use lookups
+from RattleWasm.Serial use silent_only
+from RattleWasm.Snapshot use Checked, Snapshot, found, live, refuse, state, then_checked
+use RattleWasm.Summary as Summary
+from RattleWasm.Summary use Pair, Plan, check_with, final, through
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Logic use inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub deliver : State → Value → World → State
+deliver (running [ at_node (op (inr _) k) ks ] w) v after = running [ resumed v k ks ] after
+deliver m _ _ = m
+
+abbrev pub Responds : Value → State → Pair → Type 0
+Responds v m end = end.0 ≡ deliver m v (initial_world end.0)
+
+abbrev pub resume : (v : Value) (m : Snapshot) (o : Option Pair)
+    → ((end : Pair) → o ≡ some end → Responds v (state m) end)
+    → Checked Summary.project o
+resume v (live (request (inr fn) k) ks w) (some (m, s)) post =
+    let after = initial_world m in
+    let eq = post (m, s) refl in
+    let same =
+      eq ∙ λ i. running [ at_node (exposed (k v) i) (RattleWasm.Snapshot.stack ks) ] after in
+    found Summary.project (live (k v) ks after, s) (ap (λ t. some (t, s)) same)
+resume _ _ _ _ = refuse Summary.project
+
+abbrev finish : (b : Bool) (m : Snapshot) → Checked state (only_if b (state m))
+finish true m = found state m refl
+finish false _ = refuse state
+
+abbrev replace : {o v : Option State} → o ≡ v → Checked state v → Checked state o
+replace same = subst (Checked state) (sym same)
+
+mod _ (limit : ℕ) (p : Program) (tls : ℕ → ℕ) (entries : Table) (code : Image) where
+  abbrev policy : RattleWasm.ReplayMir.Policy p
+  policy = lookups silent_only p tls 32
+
+  abbrev turn : (delay : Bool) (bases : Bases) (m : Snapshot) (s : Wasm) (a : Action)
+      → Checked project (guarded sync (schedule policy code s).take delay bases (state m) s a)
+  turn true bases m _ (wait t) = found project (mark t bases m) refl
+  turn _ _ m (active st f back) (move base rest t) =
+      let s = active st f back in
+      require project (sync (state m) st.memory) (
+        then_checked {k = λ y. some (Replay.cursor t rest y)}
+          (chosen limit p silent_only tls (extra code s (state m)) base m)
+          λ x. found project (mark t rest x) refl)
+  turn _ _ _ _ _ = refuse project
+
+  abbrev walk : (n : ℕ) (delay : Bool) (s : Wasm) (cur : Mark)
+      → Checked state (scan sync policy entries code n delay s (project cur))
+  walk zero _ s (mark t bs m) = finish (finished s t && exhausted bs) m
+  walk (suc n) delay s (mark t bs m) =
+      let a = action p.declarations entries code n bs (state m) s t in
+      let k = scan sync policy entries code n true (step code s) in
+      replace (rw (forced s _, Replay.exposed (state m) _) refl)
+        (then_checked {k = k} (turn delay bs m s a) (walk n true (step code s)))
+
+  abbrev pub execute : (plan : Plan p code) (delay : Bool) (m : Snapshot) (s : Wasm)
+      → Checked Summary.project (check_with policy entries plan delay (state m) s)
+  execute (final n bases) delay m s =
+      then_checked {k = λ end. some (end, run code n s)} (walk n delay s (mark idle bases m))
+        λ x. found Summary.project (x, run code n s) refl
+  execute (through n bases rule rest) delay m s =
+      let mid = run code n s in
+      let tail = λ (pair : Pair). check_with policy entries rest true pair.0 pair.1 in
+      then_checked {k = λ here. bind (rule.apply here mid) tail}
+        (walk n delay s (mark idle bases m))
+        λ x. then_checked {k = tail} (rule.compute x mid) λ y. execute rest true y.0 y.1
+
+  abbrev start : ℕ → World → Snapshot
+  start main w = live (request (inr (entry_call main)) value) [] w
+
+  abbrev pub result : Option (Snapshot × Wasm) → Option Pair
+  result none = none
+  result (some x) = some (Summary.project x)
+
+  abbrev pub accepted : Option (Snapshot × Wasm) → Bool
+  accepted none = false
+  accepted (some _) = true
+
+  pub agrees : (main : ℕ) (w : World) (plan : Plan p code) (s : Wasm)
+      → let m = start main w in
+        let actual = (execute plan false m s).0 in
+        accepted actual ≡ true → check_with policy entries plan false (state m) s ≡ result actual
+  agrees main w plan s = prove (execute plan false (start main w) s)
+    where
+      prove : {o : Option Pair} (run : Checked Summary.project o)
+          → accepted run.0 ≡ true
+          → o ≡ result run.0
+      prove (none, _) bad = absurd (std.Bool.false≢true bad)
+      prove (some x, ok) _ = ok x refl

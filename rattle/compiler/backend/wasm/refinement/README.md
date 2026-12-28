@@ -770,7 +770,9 @@ These checks do not cover function or table pointer initializers, dynamic linkin
 
 [Recursion.antt](src/Recursion.antt) composes a base case with the code before and after each recursive call. The first child decreases the rank by one. The target, argument list, result, frame size and instruction counts can vary with rank. The rule checks both the MIR scheduling steps and Wasm execution. The induction hypothesis covers every rank below the parent. When the first child returns, `space_le` proves that its stack interval can accommodate any of these ranks.
 
-An `Effect` supplies the precondition for a successful call and describes how the MIR world and Wasm memory change at each rank. The first child receives the incoming world and memory. The parent resumes with the child's changes, including MIR access history. Induction restores the caller's stack and globals. Pure calls preserve the world and memory as well. A second induction joins any number of successful entries to a refused frame reservation. The trap retains the previously reserved frames.
+An `Effect` supplies the precondition for a successful call and describes how the MIR world and Wasm memory change at each rank. Its `Descent` describes the changes before the first child. The rule checks that the child receives matching memory, an awake thread and the same observable trace. The parent resumes with the child's changes, including MIR access history. Induction restores the caller's stack and globals. Pure calls preserve the world and memory as well.
+
+On a short stack, a `Prefix` records the state transitions of exactly the frames that fit. A second induction joins these entries to a refused reservation and proves the final stack pointer and memory at the trap. The proof requires no precondition for the body of the refused frame.
 
 [Descend.antt](src/Descend.antt) applies this rule to the zero test and self-call in [replay_tree.rt](../../../../tests/wasm/replay_tree.rt). For every `u32` input `n` and an initially valid stack pointer, the bounds start at the caller's `call` instruction.
 
@@ -784,6 +786,8 @@ The [two-child example](../../../../tests/wasm/replay_branches.rt) calls `visit(
 The [unequal-rank example](../../../../tests/wasm/replay_split.rt) calls `visit(n - 1)` for every positive `n`. If that argument is zero the parent returns the base byte. Otherwise it calls `visit(n - 2)`. AnTT checks both strict subtractions, the nested labels and the saved caller's locals. Here `T(0) = 26`, `T(1) = 63` and `T(n + 2) = 40 + T(n + 1) + T(n)`. The 40 instructions include ten between the children and nine after the second. The checker carries two successive costs so it can calculate the total without visiting every node.
 
 [RecursiveStore.antt](src/RecursiveStore.antt) checks a [helper with a mutable borrow](../../../../tests/wasm/replay_recursive_store.rt). It passes the same pointer to each child. The leaf writes a constant byte through the pointer and returns a second constant byte. For every `u32` input `n`, a successful call takes `33 × n + 30` steps and requires `16 × (n + 1)` bytes of stack. The proof uses the actual MIR store, including its access checks, and the Wasm `i32.store8` instruction. If only `k ≤ n` frames fit, the guard traps after `25 × k + 8` steps, before any write.
+
+The [second helper](../../../../tests/wasm/replay_descent_store.rt) also writes a byte before each recursive call. These four extra instructions per edge bring the return cost to `37 × n + 30` and the refusal cost to `29 × k + 8`. [StorePrefix.antt](src/StorePrefix.antt) performs every executed MIR write, checks the live memory at each child and preserves access history. The `overwrite` lemma proves that the last write determines the Wasm byte. The example initializes the byte to 0, writes 7 on the way down and writes 41 at the leaf. The stopped Wasm machine contains 0 if no helper frame fits, 7 if the descent begins but fails, and 41 after the leaf returns.
 
 The [integration test](../../../../tests/wasm/machine.py) checks the projected function body and the compiled Wasm definition, transports the bounds to the compiler's MIR semantics and verifies the entire encoded file. Changing the decrement or the second call argument on either side invalidates the bounds even when the command takes the other branch.
 
@@ -800,13 +804,17 @@ python3 -B tests/wasm/replay.py tests/wasm/replay_branches.rt --stack-size 80 --
 ./wasm.sh verify-mir tests/wasm/replay_split.rt build/split.wasm --stack-size 96 --expect 42 --summarize --fuel 440
 ./wasm.sh verify-mir tests/wasm/replay_recursive_store.rt build/store.wasm --stack-size 80 --expect 42 --summarize --fuel 181
 ./wasm.sh verify-mir tests/wasm/replay_recursive_store.rt build/short.wasm --stack-size 64 --overflow --summarize --fuel 101
+./wasm.sh verify-mir tests/wasm/replay_descent_store.rt build/descent.wasm --stack-size 80 --expect 42 --summarize --fuel 193
+./wasm.sh verify-mir tests/wasm/replay_descent_store.rt build/partial.wasm --stack-size 64 --overflow --summarize --fuel 113
 ```
 
 [Summary.antt](src/Summary.antt) combines any number of replayed instruction sequences with independently proved segments. Each segment supplies at least one actual MIR move and a positive number of Wasm steps. Each returning segment proves the memory relation at entry and return, including disjoint MIR blocks. Replay cannot stop halfway through a split transfer. The proof composes the time spent in the segment with the following silent instructions and derives the same `ExecutionOf` and sampled behavior as ordinary replay.
 
+[SummaryRun.antt](src/SummaryRun.antt) evaluates the plan on [finite MIR fragments](#computing-finite-mir-executions). Each summary proves that its result resumes the original continuation with the returned value and updated world. The evaluator preserves that continuation across the call and checks that the preceding transfer is complete. Its `agrees` theorem converts an accepted computation into the original `Summary.check_with` equation on the full interaction trees. The driver uses this theorem for both returning and overflowing commands, including commands with statics.
+
 The driver proposes helpers from self-calls with a constant base case. AnTT checks each selected definition against the full packed body and instruction sequence. [SummaryCall.antt](src/SummaryCall.antt) reads the argument and continuation from the running Wasm machine. At each proposed call it checks the actual MIR target, typed argument, Wasm index, stack capacity, caller depths and live bytes. A mismatch fails verification. The report lists the proposed helpers in `recursive_helpers` and records `"children": 2` for a two-child helper. It adds `"decrements": [1, 2]` when the second child skips a rank.
 
-[SummaryStore.antt](src/SummaryStore.antt) recovers the pointer and its provenance from the actual MIR call. It checks the address against the Wasm argument and validates the updated live memory before resuming the caller. The report includes `stored_byte` alongside `result`. Changing the destination to a different live byte fails this check even when both builds exit with the same sum. These summaries prove the selected execution. The all-schedules `--prove-total` check still requires a pure route.
+[SummaryStore.antt](src/SummaryStore.antt) recovers the pointer and its provenance from the actual MIR call. It checks the address against the Wasm argument and validates the updated live memory before resuming the caller. The report includes the leaf's `stored_byte` alongside `result`, plus `descent_byte` when the non-leaf branch writes. Changing the destination to a different live byte fails this check even when both builds exit with the same sum. These summaries prove the selected execution. The all-schedules `--prove-total` check still requires a pure route.
 
 With enough space, both callers resume with the proved result. Otherwise [SummaryGuard.antt](src/SummaryGuard.antt) composes the preceding calls with the final descent up to the failing guard. The proof checks that exactly `k` more frames fit and that the input requires at least `k + 1`. It locates the guard before its first instruction and connects it to the pending MIR reservation. The [same seven-instruction rule](#refusing-a-frame-reservation) proves the trap and excludes a successful exit at any fuel.
 
@@ -828,8 +836,15 @@ With enough space, both callers resume with the proved result. Otherwise [Summar
 | 2, 3, same mutable byte | 80 | 281 | 56 | Write twice and exit 42 |
 | 3 from a static, 128 | 2,080 | 3,929 | 62 | Write, return from a pure call and exit 42 |
 | 3 from a static, 128 | 2,064 | 2,855 | 30 | Write, then refuse the pure call's leaf |
+| 3, writes at every level | 80 | 193 | 52 | Overwrite 7 with 41 and exit 42 |
+| 3, writes at every level | 64 | 113 | 18 | Trap with the byte still 7 |
+| 3, writes at every level | 16 | 26 | 18 | Trap before any helper write |
+| 128, writes at every level | 2,080 | 4,818 | 52 | Check 129 writes and exit 42 |
+| Loop over 0 through 3 | 80 | 468 | 126 | Resume four times and exit 42 |
+| Loop over 0 through 3 | 64 | 375 | 79 | Three returns, then trap with the byte changed from 41 to 7 |
+| 4,294,967,295, writes at every level | 32 | 55 | 18 | Write 7 once and refuse the child |
 
-The interpreter, JIT and AOT agree on these outcomes. AnTT rejects a budget of 118,872 for the first case. It also rejects changing only the second MIR argument of the returning three-call command from 0 to 1, which preserves the final byte.
+The interpreter, JIT and AOT agree on these outcomes. With the WasmEdge SDK and a C compiler, [retained_host.c](../../../../tests/wasm/retained_host.c) also reads the caller's byte from the exported memory after `proc_exit` or `unreachable` in all three modes. AnTT rejects a budget of 118,872 for the first case. It also rejects changing only the second MIR argument of the returning three-call command from 0 to 1, which preserves the final byte.
 
 ### Copying an aggregate across live blocks
 
@@ -1127,7 +1142,8 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] Reuse the recursive hypothesis for [multiple children of the same rank](#proving-bounds-for-recursive-calls), including a compiled two-child helper and its stack refusal.
 - [x] Prove recursive calls with [children of different ranks](#proving-bounds-for-recursive-calls), including the exact cost and stack refusal on the deepest branch.
 - [x] [Carry memory changes through recursive calls](#proving-bounds-for-recursive-calls), including a compiled leaf store through a mutable reference and a refusal before the write.
-- [ ] Allow effects on the way down and prove how a refused child preserves earlier writes.
+- [x] [Allow effects on the way down](#proving-bounds-for-recursive-calls) and prove how a refused child preserves earlier writes.
+- [ ] Extend the compiled call summaries to changing pointer offsets, multiple destinations and writes during unwinding.
 - [x] [Check thread-local lookups](#looking-up-thread-local-storage) on one thread, including first use and reuse across calls.
 - [x] [Load static declarations and active data segments](#loading-statics-and-active-data-segments) for ordinary compiled commands and match the initialized memory before replay.
 - [x] [Resolve references between statics](#following-pointers-between-statics), including nested initializers, repeated pointers and cycles.

@@ -126,8 +126,9 @@ def main():
                                       "RattleWasm.Compute", "RattleWasm.Replay", "RattleWasm.Trap",
                                       "RattleWasm.Placement", "RattleWasm.Serial", "RattleWasm.Divergence",
                                       "RattleWasm.Recursion", "RattleWasm.Descend",
-                                      "RattleWasm.RecursiveStore", "RattleWasm.SummaryStore",
-                                      "RattleWasm.Summary", "RattleWasm.SummaryCall", "RattleWasm.SummaryGuard",
+                                      "RattleWasm.StorePrefix", "RattleWasm.RecursiveStore", "RattleWasm.SummaryStore",
+                                      "RattleWasm.Summary", "RattleWasm.SummaryRun",
+                                      "RattleWasm.SummaryCall", "RattleWasm.SummaryGuard",
                                       "RattleWasm.Cycle", "RattleWasm.Observation", "RattleWasm.Refusal",
                                       "RattleWasm.Timeline", "RattleWasm.ReplayRange", "RattleWasm.Protected",
                                       "RattleWasm.Dirty", "RattleWasm.Delta", "RattleWasm.Incremental",
@@ -226,14 +227,22 @@ def main():
     reject_change("machine", "Descend", "31 + 2 * tree n", "31 + tree n", "cost",
                   diagnostic="TacticRefused")
     reject_change("machine", "Descend", "40 + b + a", "40 + b + b", "cost", diagnostic="TacticRefused")
-    reject_change("machine", "RecursiveStore", "memory = λ _ mem. put mem pointer.address tag",
-                  "memory = λ _ mem. mem", "rule")
-    reject_change("machine", "SummaryStore", "33 * n + 29", "33 * n + 28",
+    reject_change("machine", "StorePrefix", "memory = λ _ mem. put mem pointer.address tag",
+                  "memory = λ _ mem. mem", "base")
+    reject_change("machine", "StorePrefix", "world = λ _. next", "world = λ _ w. w", "walked")
+    reject_change("machine", "StorePrefix", "stored (suc _) mem = put mem pointer.address tag",
+                  "stored (suc _) mem = mem", "written")
+    reject_change("machine", "SummaryStore", "&& Stores.valid p x mode frames c.world c.memory",
+                  "&& true", "blocked", diagnostic="NoProofFound")
+    reject_change("machine", "SummaryStore", "(Stores.before mode + 8) * n + 29", "(Stores.before mode + 8) * n + 28",
                   "applied", diagnostic="TacticRefused")
     reject_change("machine", "SummaryStore", "&& sync (returned x c after).0 (put c.memory x.address tag)",
                   "&& true", "applied", diagnostic="NoProofFound")
     reject_change("machine", "Summary", "n + (suc rule.delay + ticks rest)",
                   "n + (rule.delay + ticks rest)", "follow")
+    reject_change("machine", "SummaryRun", "live (k v) ks after, s", "live (k v) ks w, s", "resume")
+    reject_change("machine", "SummaryRun", "finish (finished s t && exhausted bs) m",
+                  "finish (exhausted bs) m", "walk")
     reject_change("machine", "SummaryCall", "leb (c.bottom + 16 * (n + 1)) c.top",
                   "leb (c.bottom + 16 * n) c.top", "sound", diagnostic="TacticRefused")
     reject_change("machine", "SummaryCall", "&& leb frames n", "&& true",

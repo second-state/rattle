@@ -742,7 +742,7 @@ certificate = (Statics.prove {args} locations program {entry} {pages} segments {
     return claim + static_sample(loaded, result)
 
 
-SUMMARY_MODULES = {"RattleWasm.Summary", "RattleWasm.SummaryCall", "RattleWasm.Descend",
+SUMMARY_MODULES = {"RattleWasm.Summary", "RattleWasm.SummaryRun", "RattleWasm.SummaryCall", "RattleWasm.Descend",
                    "RattleWasm.Recursion"}
 
 
@@ -756,12 +756,16 @@ def summary_claim(module, table, stack, expected, *, budget=512, binary=None, st
         policy = f"(Statics.policy {args} locations)"
         began = f"(Statics.starts {args} locations initialized) (Data.disjoint (Statics.blocks {args} locations) apart)"
         check = f"Summary.check_with {policy} entries plan false {first} launch"
+        world = f"(record Entry.world {{ memory = Statics.blocks {args} locations }})"
+        tls = f"(Statics.tls {args} locations)"
         result = "certificate"
         sample = static_sample(loaded, "overflow_from" if overflow else "returns_from")
     else:
         entry, main, bodies, header = command_input(module, table, stack, binary=binary)
         src = f"(source entries {main} {stack})"
         check = f"Summary.check entries plan false (Entry.initial {main}) launch"
+        world = "Entry.world"
+        tls = "(λ _. 0)"
         result = "certificate.refines"
         outcome = "overflows" if overflow else "returns"
         sample = f"""
@@ -778,8 +782,8 @@ sample = Reference.verify (Reference.{outcome} certificate)
         children = body.count(f"call {index}")
         if children not in (1, 2):
             continue
-        # A recursive mutable borrow can write a byte before the base
-        # return. Both constants and the complete function are rechecked.
+        # A mutable borrow may also be written before each descent.
+        # AnTT checks both branches against the complete definitions.
         stores = [(int(a.split()[1]), int(b.split()[1]))
                   for a, op, b in zip(body, body[1:], body[2:])
                   if op == "store8 0" and a.startswith("const ") and b.startswith("const ")]
@@ -787,10 +791,17 @@ sample = Reference.verify (Reference.{outcome} certificate)
             tag, value = stores[0]
             if not (0 <= tag < 256 and 0 <= value < 256):
                 continue
+            helper = {"index": index, "result": value, "stored_byte": tag}
+            mode = "StorePrefix.leaf"
+            prior = [int(a.split()[1]) for a, op, b in zip(body, body[1:], body[2:])
+                     if op == "store8 0" and a.startswith("const ") and b == "local_get 0"]
+            if len(prior) == 1 and 0 <= prior[0] < 256:
+                mode = f"(StorePrefix.each {prior[0]} omega)"
+                helper["descent_byte"] = prior[0]
             args = f"{ident} {index} {tag} {value}"
-            proof = f"RecursiveStore.prove {items} entries {main} {stack} program {args} refl refl omega omega"
-            picker = f"(Summary.prefer (SummaryStore.select {args} ({proof})) {picker})"
-            helpers.append({"index": index, "result": value, "stored_byte": tag})
+            proof = f"RecursiveStore.prove {mode} {items} entries {main} {stack} program {args} refl refl omega omega"
+            picker = f"(Summary.prefer (SummaryStore.select {mode} {args} ({proof})) {picker})"
+            helpers.append(helper)
             continue
         constants = [int(op.split()[1]) for prev, op in zip(body, body[1:])
                      if prev == "if_then" and op.startswith("const ")]
@@ -811,10 +822,12 @@ sample = Reference.verify (Reference.{outcome} certificate)
     if not helpers:
         raise ValueError("no candidate for a descending recursive call")
     if any("stored_byte" in helper for helper in helpers):
-        header = "use RattleWasm.RecursiveStore\nuse RattleWasm.SummaryStore\n" + header
+        header = "use RattleWasm.StorePrefix\nuse RattleWasm.RecursiveStore\nuse RattleWasm.SummaryStore\n" + header
     header = """use RattleWasm.Descend
 use RattleWasm.Summary
 use RattleWasm.SummaryCall
+use RattleWasm.SummaryRun
+from std.Path use ap
 from Prim.Native.Nat use ◌<◌
 """ + header
     if overflow:
@@ -846,6 +859,8 @@ certificate = certify aligned (record {{
     refines = ({prove}).0;
 }})"""
     duration = "SummaryGuard.at route + 7" if overflow else "Summary.ticks plan"
+    computed = (f"SummaryRun.agrees (Summary.replayed plan) {src}.program {tls} entries program "
+                f"{main} {world} plan launch refl")
     claim = header + f"""
 abbrev route : Summary.Route {{p = {src}.program}} {{code = program}}
 route = Summary.route {picker} {budget} launch
@@ -866,8 +881,7 @@ bounded = omega
         return claim + f"""
 checked : SummaryGuard.reached route.1 ({check})
     ≡ true
-unfolding RattleTrees.Tree.iterate
-checked = simp (pure-bind, root-bind, root-node, root-generate)
+checked = ap (SummaryGuard.reached route.1) ({computed})
 
 {certificate}
 
@@ -882,8 +896,7 @@ stable = SummaryGuard.stable program launch duration {budget} bounded {result}.t
 
 checked : Summary.observe ({check})
     ≡ some (last {expected}, some (expected {1024 + stack} {expected}))
-unfolding RattleTrees.Tree.iterate
-checked = simp (pure-bind, root-bind, root-node, root-generate)
+checked = ap Summary.observe ({computed})
 
 {certificate}
 
@@ -1261,7 +1274,7 @@ def certify(candidate, module, stack, options, crate, inputs):
                                        budget=args.fuel, binary=module)
         modules.update(SUMMARY_MODULES)
         if any("stored_byte" in helper for helper in helpers):
-            modules.update({"RattleWasm.RecursiveStore", "RattleWasm.SummaryStore"})
+            modules.update({"RattleWasm.StorePrefix", "RattleWasm.RecursiveStore", "RattleWasm.SummaryStore"})
         required.add("summarized")
         details["recursive_helpers"] = helpers
     elif declarations:

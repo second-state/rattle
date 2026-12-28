@@ -22,7 +22,9 @@ from RattleWasm.Module use Code, call
 from RattleWasm.Recursion use Site, finish, reply, request, start
 from RattleWasm.Replay use image_at, sync
 from RattleWasm.ReplayMir use Separated
+from RattleWasm.Snapshot use state
 from RattleWasm.Summary use Advances, Barrier, Pair, Picker, Summary, advance, refuse, resume
+use RattleWasm.SummaryRun as Run
 use RattleWasm.Trap
 from native.Bool use eqb, leb, ltb
 from native.List use length
@@ -178,8 +180,24 @@ mod _ (id index result n : ℕ) where
         subst (λ q. Advances p image delay q s end) (sym match.0)
           (subst (λ q. Advances p image delay (before c) q end) (sym match.1) result)
 
+    pub responds : (m : State) (s : Wasm) (end : Pair)
+        → bind (recover m s) success ≡ some end
+        → Run.Responds (int u8 (pos result)) m end
+    responds m s end ok =
+        let found = bind_found (recover m s) success ok in
+        let hit = recovered m s found.0 found.1 in
+        let has = only_if_found (room found.0) (returned found.0) found.2 in
+        rw (hit.0, sym has.1) refl
+
     abbrev pub summary : Summary p image
-    summary = record { delay = delay; apply = λ m s. bind (recover m s) success; sound = sound }
+    summary = record {
+      delay = delay;
+      apply = λ m s. bind (recover m s) success;
+      compute = λ m s.
+          Run.resume (int u8 (pos result)) m (bind (recover (state m) s) success)
+            (responds (state m) s);
+      sound = sound;
+    }
 
     pub blocked : (frames : ℕ) (m : State) (s : Wasm)
         → stopped frames (recover m s) ≡ true

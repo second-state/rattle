@@ -27,7 +27,7 @@ from std.Logic use inr
 from std.Option use Option, none, none-ne-some, some
 from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
-abbrev require : {A B : Type 0} (f : A → B) (b : Bool) {o : Option B}
+abbrev pub require : {A B : Type 0} (f : A → B) (b : Bool) {o : Option B}
     → Checked f o
     → Checked f (bind (only_if b tt) λ _. o)
 require f true x = x

@@ -28,6 +28,7 @@ pub mod Loop
 pub mod Countdown
 pub mod Recursion
 pub mod Descend
+pub mod StorePrefix
 pub mod RecursiveStore
 pub mod Count
 pub mod Unary
@@ -75,6 +76,7 @@ pub mod Delta
 pub mod Incremental
 pub mod Protected
 pub mod Summary
+pub mod SummaryRun
 pub mod SummaryCall
 pub mod SummaryStore
 pub mod SummaryGuard

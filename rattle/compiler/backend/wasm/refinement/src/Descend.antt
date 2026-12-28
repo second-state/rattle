@@ -494,13 +494,14 @@ mod _ (id index result : ℕ) where
           (compose (rw (done kind bound) at moves_in)
               (schedule awake (moves (returns (int u8 (pos result)) k ks))),
             leaves image bound top bottom room fits_top globals memory f back kind compiled);
-      edge = λ n valid w awake k ks top bottom room fits_top globals memory f back.
+      edge = λ n valid w awake k ks top bottom room fits_top globals memory f back _.
           let moves_in = begin kind entries main stack items found (suc n) w awake k ks in
-          (next kind n, saved kind n (top - 16), rw (down kind n valid) at moves_in,
+          (next kind n, saved kind n (top - 16), (rw (down kind n valid) at moves_in,
             enters_child image bound top bottom room fits_top globals memory f back n valid kind
               compiled,
+            awake, refl, λ mem. mem,
             resume image bound top bottom room fits_top globals memory f back
-              (Statics.src entries main stack items).program w awake k ks kind n valid);
+              (Statics.src entries main stack items).program w awake k ks kind n valid));
     }
 
   size : (kind : Children) (n : ℕ) → space (spec kind) n ≡ 16 * (n + 1)
@@ -569,7 +570,8 @@ prove_for kind items entries main stack image id index result found compiled bou
           let total = occupied id index result kind n k in
           let pair =
             refused prog image s proof n 8 leaf k valid w awake caller ks top bottom (omega total)
-              (omega total) fits_top globals memory f back in
+              (omega total) fits_top globals memory f back memory
+              (Recursion.unchanged n k w memory) in
           (pair.0, rw (prefix_cost id index result kind n 8 k, total) at pair.1,
             rw (prefix_cost id index result kind n 1 k) at pair.2);
     }

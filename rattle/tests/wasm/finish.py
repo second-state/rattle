@@ -3,6 +3,7 @@
 
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
@@ -11,6 +12,20 @@ from imports import module_imports
 
 ROOT = Path(__file__).resolve().parents[2]
 ENGINE = os.environ.get("WASMEDGE", "wasmedge")
+
+
+def build_host(folder, name):
+    """Build a WasmEdge test host in CI or with a local SDK."""
+    sdk = os.environ.get("WASMEDGE_SDK")
+    root = Path(sdk) if sdk else Path(shutil.which(ENGINE)).resolve().parents[1]
+    if not sdk and (not (root / "include/wasmedge/wasmedge.h").exists() or not shutil.which("cc")):
+        print(f"Set WASMEDGE_SDK and install cc for the {name} checks.")
+        return None
+    host = folder / name
+    subprocess.run(["cc", "-std=c11", "-O2", "-Wall", "-Werror", "-I", root / "include",
+                    ROOT / f"tests/wasm/{name}.c", "-L", root / "lib64", "-L", root / "lib",
+                    "-lwasmedge", "-o", host], check=True)
+    return host
 
 
 def mode_commands(module):
