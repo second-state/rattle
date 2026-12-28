@@ -93,21 +93,21 @@ def exercise_replay(folder):
     evidence = folder / "replay.wasm.proof.json"
     ordinary = folder / "ordinary.wasm"
     for source, stack, outcome, options, fields in [
-        (TOTAL, [], "exited", ["--expect", "3", "--fuel", "40"], {"exit_status": 3, "fuel": 40}),
+        (TOTAL, [], "exited", ["--check-unit", "--expect", "3", "--fuel", "40"], {"exit_status": 3, "fuel": 40}),
         ("tests/wasm/replay_tree.rt", ["--stack-size", "47"], "stack_overflow", ["--overflow"],
          {"requested_stack": 47, "stack": 48, "projected_functions": 3}),
-        ("tests/wasm/replay_loop.rt", ["--stack-size", "64"], "diverges", ["--cycle", "26", "2"],
+        ("tests/wasm/replay_loop.rt", ["--stack-size", "64"], "diverges", ["--check-unit", "--cycle", "26", "2"],
          {"prefix": 26, "period": 2}),
         ("tests/wasm/replay_tree.rt", ["--stack-size", "64"], "exited",
          ["--expect", "42", "--summarize", "--fuel", "147"],
          {"exit_status": 42, "recursive_helpers": [{"index": 3, "result": 41}]}),
         ("tests/wasm/replay_tree.rt", ["--stack-size", "48"], "stack_overflow",
-         ["--overflow", "--summarize", "--fuel", "78"],
+         ["--check-unit", "--overflow", "--summarize", "--fuel", "78"],
          {"stack": 48, "recursive_helpers": [{"index": 3, "result": 41}]}),
         ("tests/wasm/replay_branches.rt", ["--stack-size", "80"], "exited",
          ["--expect", "42", "--summarize", "--fuel", "464"],
          {"exit_status": 42, "recursive_helpers": [{"index": 3, "result": 42, "children": 2}]}),
-        ("tests/wasm/replay_static.rt", ["--stack-size", "64512"], "exited", ["--expect", "42"],
+        ("tests/wasm/replay_static.rt", ["--stack-size", "64512"], "exited", ["--check-unit", "--expect", "42"],
          {"exit_status": 42, "stack": 64512, "projected_statics": 3}),
         ("tests/wasm/replay_static_tree.rt", ["--stack-size", "32"], "stack_overflow", ["--overflow"],
          {"projected_statics": 1}),
@@ -139,7 +139,7 @@ def exercise_replay(folder):
          {"exit_status": 42, "stack": 512, "fuel": 1215, "refused_map_bytes": [4294901761, 4294967296],
           "memory_grow_bytes": 65536, "growth_budget": "mir"}),
         ("tests/wasm/replay_pages.rt", ["--stack-size", "512"], "exited",
-         ["--expect", "42", "--fuel", "964", "--growth-bytes", "65536", "--growth-budget", "wasm"],
+         ["--check-unit", "--expect", "42", "--fuel", "964", "--growth-bytes", "65536", "--growth-budget", "wasm"],
          {"exit_status": 42, "stack": 512, "fuel": 964, "refused_map_bytes": [],
           "memory_grow_bytes": 65536, "growth_budget": "wasm"}),
         ("tests/wasm/replay_bits64.rt", ["--stack-size", "512"], "exited",
@@ -266,6 +266,11 @@ def exercise_replay(folder):
             build("recheck-mir", source, module, *stack, "--expect", "42", "--refused-map", "4294901761",
                   error="TypeMismatch: in `measured`")
         extension = f"Metered {basis}" if "growth_budget" in fields else "Linkable"
+        unit = "--check-unit" in options
+        if (report.get("application_functions_checked", False) is not unit
+                or ("matches : Application.Checked " in report["certificate"]) != unit
+                or ("application_observation : " in report["certificate"]) != unit):
+            raise SystemExit(f"bad application function check for {source}")
         if (report["scope"] != "execution-replay-v1" or report["outcome"] != outcome
                 or not report["mir_execution_checked"] or report["source_contracts_checked"]
                 or report.get("function_extensions_checked") is not True

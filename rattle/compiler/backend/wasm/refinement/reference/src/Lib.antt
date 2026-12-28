@@ -3,6 +3,7 @@
 -- Interpret the very same payloads using the compiler's packed format
 -- and the MIR semantics used in its specification.
 pub mod Loaded
+pub mod Application
 from Prim.Native.Nat use ℕ
 from Rattle.encoding.specs.File use read_all
 from Rattle.mir.specs.Formats.PackedPackedFunction use format

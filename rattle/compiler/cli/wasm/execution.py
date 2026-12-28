@@ -370,6 +370,13 @@ STATIC_MODULES = {"RattleWasm.Data", "RattleWasm.Protected", "RattleWasm.ReplayR
                   "RattleWasm.Statics", "RattleWasmReference.Loaded",
                   "Rattle-mir-specs.Formats.PackedPackedDeclaration", "Rattle-mir-specs.Constants"}
 STATIC_CHECKS = {"packed", "declared", "initialized", "apart", "fits", "agrees"}
+DECLARATION_RULES = """
+    Shapes.thread_local Grammar.thread_local
+    Shape.bool Shape.single Shapes.declaration Shapes.static Shapes.constant
+    Grammar.declaration Grammar.static Grammar.constant Constants.constants_of
+    Shapes.impl Shapes.impl_constant Shapes.method Grammar.impl Grammar.impl_constant Grammar.method
+    Shape.i64 Shape.option Shapes.type_definition Shapes.repr
+    Parser.i64 Parser.option Parser.pair Grammar.type_definition Grammar.repr"""
 
 
 def wat_bytes(text):
@@ -469,13 +476,7 @@ packed : Statics.decoded rows ≡ some items
 packed = refl
 
 declared : Loaded.declarations rows ≡ some items
-{reference.UNFOLDING}
-    Shapes.thread_local Grammar.thread_local
-    Shape.bool Shape.single Shapes.declaration Shapes.static Shapes.constant
-    Grammar.declaration Grammar.static Grammar.constant Constants.constants_of
-    Shapes.impl Shapes.impl_constant Shapes.method Grammar.impl Grammar.impl_constant Grammar.method
-    Shape.i64 Shape.option Shapes.type_definition Shapes.repr
-    Parser.i64 Parser.option Parser.pair Grammar.type_definition Grammar.repr
+{reference.UNFOLDING}{DECLARATION_RULES}
 declared = refl
 
 initialized : Statics.initial {args} locations ≡ done (Statics.blocks {args} locations)
@@ -1006,22 +1007,25 @@ def parse_outcome(parser, argv=None):
     return args
 
 
-def extension_claim(claim, main, stack, declarations, outcome="exited", growth_budget=None):
+def extension_claim(claim, main, stack, declarations, outcome="exited", growth_budget=None, *, unit=None):
     """Preserve observations and inherit a linked main's contract if given its correctness."""
     theorem = {"exited": "linkable", "stack_overflow": "overflow", "diverges": "diverging"}[outcome]
     target = "Extension.Linkable"
     machine = "program launch"
     inherit = "linked"
     behavior = "Observation.behavior"
+    observation = "Observation.Refines"
     mode = ""
     if growth_budget is not None:
         theorem = "growth"
-        target = f"Extension.Metered {page_basis(growth_budget)}"
+        basis = page_basis(growth_budget)
+        target = f"Extension.Metered {basis}"
         machine = "program page_mapper launch"
         inherit = "metered"
         behavior = "Refusal.behavior"
-        mode = f"{page_basis(growth_budget)} "
-    elif "use RattleWasm.Observation\n" not in claim:
+        observation = f"Refusal.Refines {basis}"
+        mode = f"{basis} "
+    elif not declarations:
         claim = "use RattleWasm.Observation\n" + claim
     source = f"(compiler_source entries {main} {stack})"
     if declarations or growth_budget is not None:
@@ -1031,19 +1035,57 @@ def extension_claim(claim, main, stack, declarations, outcome="exited", growth_b
     (Extension.{theorem} certificate refl (λ _. refl))"""
     else:
         proof = f"Extension.{theorem} certificate.refines refl (λ _. refl)"
-    return "use RattleWasm.Extension\nuse RattleWasm.Contract\n" + claim + f"""
+    claim = "use RattleWasm.Extension\nuse RattleWasm.Contract\n" + claim + f"""
 linkable : {target} {source} {machine}
 linkable = {proof}
 
 inherits {{κ μ}} : Contract.Inherits {{κ, μ}} {source} {main} ({behavior} {machine})
 inherits = Contract.{inherit} {main} refl refl {mode}{machine} linkable
 """
+    if unit is None:
+        return claim
+    return application_claim(claim, main, source, observation, machine, declarations or growth_budget, *unit)
 
 
-def certify(candidate, module, stack, options):
+def application_claim(claim, main, source, observation, machine, has_items, payload, name, count):
+    """Prove the same observation with the application's full function table in scope."""
+    imports = "use RattleWasmReference.Application\nuse Rattle.encoding.specs.Checksum\n"
+    if not has_items:
+        imports += "use Rattle.mir.specs.Constants\n"
+    rules = f"""{reference.UNFOLDING}{DECLARATION_RULES}
+    Primitives.compact Primitives.short_byte_string Primitives.text Primitives.list_of Primitives.repeat
+    File.read_file File.payload_of File.checksum_of Checksum.hash_of Checksum.lane_after Checksum.mix"""
+    return imports + claim + f"""
+abbrev application : Bytes
+application = {reference.literal(payload)}
+
+read_application : Application.Read application
+{rules}
+read_application = refl
+
+matches : Application.Checked application {reference.literal(name)} {main} entries {source}
+{rules}
+matches = record {{
+    read = read_application;
+    distinct = refl;
+    named = refl;
+    entry = refl;
+    functions = refl;
+    present = tt;
+    covered = {"(refl, " * count + "tt" + ")" * count};
+}}
+
+application_observation : {observation} (Application.attached application {source}) {machine}
+application_observation = linkable _ (Application.contains matches)
+"""
+
+
+def certify(candidate, module, stack, options, crate, inputs):
     """Use only the fresh build to propose the image. Check the exact supplied bytes."""
     parser = argparse.ArgumentParser(prog="wasm.sh verify-mir/recheck-mir",
                                      allow_abbrev=False, add_help=False)
+    parser.add_argument("--check-unit", action="store_true",
+                        help="also check the application's MIR function table against the replay")
     args = parse_outcome(parser, options)
     work = candidate.parent
     table, declarations = projected_tables((work / "witness").read_text())
@@ -1110,7 +1152,15 @@ def certify(candidate, module, stack, options):
         summary = f"exit {args.expect}"
         if args.growth_bytes is not None:
             summary += f", {args.growth_bytes} growth bytes ({args.growth_budget} budget)"
-    claim = extension_claim(claim, next(iter(table)), stack, declarations, details["outcome"], args.growth_budget)
+    unit = None
+    if args.check_unit:
+        unit = (reference.application(crate, inputs), f"{crate}::main".encode(), len(table))
+        modules.update({"RattleWasmReference.Application", "Rattle-codegen-specs.Formats.Unit",
+                        "Rattle-encoding-specs.Checksum"})
+        required.update({"read_application", "matches", "application_observation"})
+        details["application_functions_checked"] = True
+    claim = extension_claim(claim, next(iter(table)), stack, declarations, details["outcome"],
+                            args.growth_budget, unit=unit)
     modules.update({"RattleWasm.Extension", "RattleWasm.Transport", "RattleWasm.Contract",
                     "RattleWasm.Silence", "RattleGuarantees.Guarantee", "RattleGuarantees.Verified"})
     required.update({"linkable", "inherits"})

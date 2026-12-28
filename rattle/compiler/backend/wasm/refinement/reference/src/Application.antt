@@ -1,0 +1,82 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Parse the application's codegen unit with the compiler's own format.
+-- Its definitions take precedence over the replay table. Imported
+-- functions come from the projection if the unit has no definition.
+from Prim.Native.Nat use ℕ
+from Rattle.codegen.specs.Crate use Crate
+from Rattle.codegen.specs.Formats.Unit use format
+from Rattle.codegen.types use unit-Named as Named
+from Rattle.encoding.specs.File use read_file
+from Rattle.encoding.specs.Format use Format, return, ◌>>=◌
+from Rattle.encoding.specs.Primitives use list_of, text
+from Rattle.mir.specs.Items use function_of
+from Rattle.mir.specs.Types.Items.ItemFunction use Function as Packed
+from RattleBehavior.Behavior use Source
+from RattleDenotation.Program use Program
+from RattleGuarantees.Crates use with_id
+from RattleGuarantees.Guarantee use main_call
+from RattleGuarantees.Index use no_entries
+from RattleGuarantees.Typed use are_distinct
+from RattleLanguage.Syntax use Function
+from RattleWasm.Extension use Contains, Covers, includes
+from RattleWasm.Module use Bytes
+from RattleWasm.Packed use Table, lookup_with
+from RattleWasmReference use reference
+from std.Bool use true
+from std.List use List, [], map
+from std.Option use IsSome, Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev row : Named Packed → ℕ × Function
+row it = (it.id, function_of it.item)
+
+abbrev lookup : Crate → Program → ℕ → Option Function
+lookup app p id = elim (with_id (map row app.functions) id) [
+  | some f ↦ some f
+  | none ↦ p.functions id
+]
+
+abbrev loaded : Crate → Program → Program
+loaded app p = record p { functions = lookup app p }
+
+-- The CLI encodes (Unit, Foreign). Foreign is a list of names.
+-- Check that suffix and the checksum even though Wasm uses only Unit.
+abbrev payload : Format Crate
+payload = do app ← format; _ ← list_of text; return app
+
+abbrev pub decode : Bytes → Crate
+decode bytes = elim (read_file payload bytes) [
+  | some c ↦ c
+  | none ↦ record { functions = []; declarations = [] }
+]
+
+abbrev names : Crate → ℕ → Option Bytes
+names app = with_id (map (λ (it : Named Packed). (it.id, it.name)) app.functions)
+
+abbrev pub Read : Bytes → Type 0
+Read raw = read_file payload raw ≡ some (decode raw)
+
+pub record Checked (raw name : Bytes) (main : ℕ) (entries : Table) (src : Source) : Type 0 where
+  pub read : Read raw
+  pub distinct :
+      are_distinct (map (λ (it : Named Packed). it.id) (decode raw).functions) no_entries ≡ true
+  pub named : names (decode raw) main ≡ some name
+  pub entry : src.main ≡ main_call main
+  pub functions : src.program.functions ≡ lookup_with reference entries
+  pub present : IsSome (src.program.functions main)
+  pub covered : Covers reference entries (loaded (decode raw) src.program)
+
+pub contains : {raw name : Bytes} {main : ℕ} {entries : Table} {src : Source}
+    → Checked raw name main entries src
+    → Contains src.program (loaded (decode raw) src.program)
+contains {raw} {entries = entries} {src} ok = record {
+  declarations = refl;
+  statics = refl;
+  functions = λ id f found.
+      includes reference entries (loaded (decode raw) src.program) ok.covered id f
+        (rw ok.functions at found);
+}
+
+abbrev pub attached : Bytes → Source → Source
+attached raw src = record src { program = loaded (decode raw) src.program }

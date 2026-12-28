@@ -2,6 +2,7 @@
 """Check the scalar decoder against the compiler's own AnTT specifications."""
 
 import json
+from pathlib import Path
 import shutil
 import subprocess
 
@@ -20,7 +21,8 @@ def prepare(folder):
     crates = rebased(folder / "Claim")["mounts"]
     config = rebased(THEORY)
     config["mounts"]["RattleWasm"] = str(THEORY)
-    for crate in ("Rattle.mir.specs", "Rattle.mir.types", "Rattle.encoding.specs"):
+    for crate in ("Rattle.mir.specs", "Rattle.mir.types", "Rattle.encoding.specs",
+                  "Rattle.codegen.specs", "Rattle.codegen.types"):
         config["mounts"][crate] = crates[crate]
     bridge = folder / "RattleWasmReference"
     shutil.copytree(THEORY / "reference/src", bridge / "src")
@@ -69,6 +71,24 @@ UNFOLDING = """unfolding File.read_all Format.◌>>=◌ Format.return Format.fai
 
 def literal(data):
     return "[ " + ", ".join(map(str, data)) + " ]" if data else "[]"
+
+
+def application(crate, inputs):
+    """Keep the original checksummed (Unit, Foreign) after the compiler header and limits."""
+    paths = [Path(name) for name in inputs if Path(name).name.split(".", 1)[0] == crate]
+    if len(paths) != 1:
+        raise ValueError("expected one application MIR unit")
+    data = paths[0].read_bytes()
+    line, newline, rest = data.partition(b"\n")
+    if (not newline or not line.startswith(b"rattle ") or not line.endswith(b" mir")
+            or len(rest) < 8):
+        raise ValueError("expected a Rattle MIR header")
+    offset = 8 + int.from_bytes(rest[:8], "little")
+    # disk::read_with_limits has already checked the versions and the
+    # checksum of the four-byte depth limit before the codegen payload.
+    if rest[offset:offset + 4] != (128).to_bytes(4, "little") or len(rest) < offset + 12 + 11:
+        raise ValueError("invalid application MIR limits or truncated payload")
+    return rest[offset + 12:]
 
 
 def alignment(table):

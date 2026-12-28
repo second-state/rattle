@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 
-from certificates import ROOT
+from certificates import ROOT, build as verify_module
 from finish import mode_commands, run_modes
 
 sys.path.insert(0, str(ROOT / "compiler/cli/wasm"))
@@ -1737,6 +1737,42 @@ no_total contract correct = Contract.not_total program launch contract
     print("AnTT accepted an extra definition and rejected one that shadows main.")
 
 
+def check_application(theory):
+    with tempfile.TemporaryDirectory() as work:
+        folder = Path(work)
+        source = folder / "application.rt"
+        module = folder / "app.wasm"
+        options = ("--stack-size", "512", "--expect", "42", "--check-unit")
+        certificates = []
+        # Both applications have the same entry ID, name and exit byte.
+        # The second has a different body and a valid checksum of its own.
+        for body in ("42", "let x = 42u8; if x == 42 { 42 } else { 0 }"):
+            source.write_text(f"fn main() -> u8 {{ {body} }}\n")
+            verify_module("verify-mir", source, module, *options)
+            check_modes(module, 42, trap=False)
+            report = json.loads(module.with_suffix(".wasm.proof.json").read_bytes())
+            if report.get("application_functions_checked") is not True:
+                raise SystemExit("missing application function check")
+            certificates.append(report["certificate"])
+        verify_module("recheck-mir", source, module, *options)
+        verify_module("recheck-mir", source, module, *options[:-1], error="proof report differs")
+        rows = [next(line for line in text.splitlines() if line.startswith("application = "))
+                for text in certificates]
+        proof = theory / "Lib.antt"
+        raw = bytearray(json.loads(rows[0].split(" = ")[1]))
+        raw[-1] ^= 1
+        name = "Application.Checked application " + reference.literal(b"application::main")
+        proof.write_text(certificates[0].replace(rows[0], "application = " + reference.literal(raw)))
+        reference.expect_failure(theory, "read_application", "matches", "application_observation")
+        for before, after in [(rows[0], rows[1]),
+                              (name, "Application.Checked application " + reference.literal(b"other::main"))]:
+            if certificates[0].count(before) != 1 or before == after:
+                raise SystemExit("missing application MIR mutation")
+            proof.write_text(certificates[0].replace(before, after))
+            reference.expect_failure(theory, "matches", "application_observation")
+        print("AnTT rejected a changed application body, checksum and entry name.")
+
+
 def check_indirect(theory):
     with tempfile.TemporaryDirectory() as work:
         module = Path(work) / "indirect.wasm"
@@ -2681,6 +2717,7 @@ def check_frame_chains(theory):
 def main(theory):
     check_aggregates(theory)
     check_widths(theory)
+    check_application(theory)
     check_replays(theory)
     check_overflows(theory)
     check_cycles(theory)

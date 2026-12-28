@@ -209,7 +209,7 @@ if [[ $1 = verify-mir || $1 = recheck-mir || $1 = verify-write-all || $1 = reche
   usage="./wasm.sh $verification SOURCE.rt|FOLDER:NAME OUTPUT.wasm [--stack-size BYTES]"
   if [[ $verification = *-mir ]]; then
     usage+=" [--expect BYTE [--summarize | [--growth-bytes BYTES [--growth-budget mir|wasm]] [--refused-map BYTES ...]]"
-    usage+=" | --overflow [--summarize] | --cycle PREFIX PERIOD] [--fuel STEPS]"
+    usage+=" | --overflow [--summarize] | --cycle PREFIX PERIOD] [--fuel STEPS] [--check-unit]"
   fi
   (( $# >= 2 )) || fail "usage: $usage"
   paths=("$1" "$2")

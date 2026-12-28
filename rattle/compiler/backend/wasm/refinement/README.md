@@ -251,6 +251,21 @@ The general theorems `returning`, `refused`, `infinite` and `metered` also accep
 
 The report sets `function_extensions_checked` for all replay certificates, including recursive summaries and commands with statics.
 
+### Checking the application unit
+
+Add `--check-unit` to any replay outcome to include the application’s original codegen payload in the certificate. Parsing the whole unit can cost more than checking the reachable functions alone.
+
+```sh
+./wasm.sh verify-mir tests/wasm/replay_static.rt build/static.wasm --stack-size 512 --expect 42 --check-unit
+./wasm.sh recheck-mir tests/wasm/replay_static.rt build/static.wasm --stack-size 512 --expect 42 --check-unit
+```
+
+[Application.antt](reference/src/Application.antt) parses the unit and the list of foreign names using the compiler's formats. `read_file` checks the payload checksum and rejects trailing data. The driver selects the application file and skips the header, versions and depth limit checked by the compiler. AnTT checks distinct function IDs and requires the projected entry ID to have the expected `crate::main` name in the unit.
+
+The unit’s functions take precedence over the projection. The proof checks every projected lookup against this combined table. `application_observation` then transfers the full observation, including the selected memory budget, and the report sets `application_functions_checked`. A different function body can invalidate the proof even if both commands return the same byte.
+
+Imported functions still use their projected definitions. The unit parser reads all declarations, but the observation uses the projection’s type, impl, thread-local and static declarations. This check alone does not establish a link of every dependency or verify source contracts.
+
 ### Inheriting a verified MIR contract
 
 Each execution replay certificate also includes `inherits` and sets `conditional_contract_transfer_checked`. [Contract.antt](src/Contract.antt) fixes the entry ID, the absence of loader inputs and the observed Wasm behavior. Given a larger MIR program satisfying `Contains` and a proof of [`IsCorrect`](../../../../logic/guarantees/src/Guarantee.antt) for its `main`, every nondecreasing, unbounded sampling keeps these properties.
@@ -978,6 +993,7 @@ All checks assume a single thread with no foreign code or input. Replay supports
 - [x] Preserve existing external definitions with [`Compatible`](src/Transport.antt) while adding functions and platform rows.
 - [x] [Transfer a linked MIR contract](#inheriting-a-verified-mir-contract) to every sampling of a silent replay, given native correctness for the same entry.
 - [x] [Prove the projected constant entry's contract](#check-a-constant-return) with the native MIR type checker and all-schedules semantics.
+- [x] [Check the application unit](#checking-the-application-unit) and transfer replay to its complete function table with projected imports.
 - [ ] **Link source contracts and whole-program proofs.** Match a specific verified source build to the entry projection, account for additional declarations and statics, and consume its native verdict.
 
 ## Trust boundary

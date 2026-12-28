@@ -149,7 +149,7 @@ def verify(mode, crate, candidate, output, *inputs, replay=()):
 
         if not 0 <= stack <= 2**30 - 1024:
             raise ValueError("outside the compiler's stack range")
-        verdict, text, details, summary = execution.certify(candidate, module, stack, replay)
+        verdict, text, details, summary = execution.certify(candidate, module, stack, replay, crate, inputs)
         details["scope"] = "execution-replay-v1"
         if "memory_grow_bytes" in details:
             ceiling = "MIR" if details["growth_budget"] == "mir" else "MIR rounded to whole Wasm pages"
