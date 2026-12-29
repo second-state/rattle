@@ -795,9 +795,11 @@ The [integration test](../../../../tests/wasm/machine.py) checks the projected f
 
 ### Indexed writes through a mutable borrow
 
-[StoreCall.antt](src/StoreCall.antt) factors out the calling convention for helpers taking a `u32` and a mutable pointer and returning a byte. A proof for a new body supplies a base case, a recursive edge, and checks for the full execution and its prefix. The shared proof derives exact instruction and stack bounds. The short-stack case uses only the MIR frame reservation and the Wasm allocation guard. It does not evaluate the refused frame's body.
+[StoreCall.antt](src/StoreCall.antt) factors out the calling convention for helpers taking a `u32` and one or more mutable pointers and returning a byte. [Borrows.antt](src/Borrows.antt) recovers a tuple of pointers from MIR, including provenance. It checks every address against the Wasm operand stack in reverse argument order. The `pop_push` lemma proves that reading the arguments recovers the original order and preserves the caller's stack suffix for any positive number of pointers.
 
-[StorePath.antt](src/StorePath.antt) allows the byte and its offset to depend on the rank independently on descent and return. It checks each MIR access and the corresponding Wasm store against the memory left by the preceding operation. A returning parent resumes with its child's memory and MIR access history. A refused call keeps only stores from the descent.
+A proof for a new body supplies a base case, a recursive edge, and checks for the full execution and its prefix. The shared proof derives exact instruction and stack bounds. The short-stack case uses only the MIR frame reservation and the Wasm allocation guard. It does not evaluate the refused frame's body.
+
+[StorePath.antt](src/StorePath.antt) lets each write select a borrowed argument, offset and byte independently on descent and return. The selector is in range by construction. The proof checks each MIR access and the corresponding Wasm store against the memory left by the preceding operation. A returning parent resumes with its child's memory and MIR access history. A refused call keeps only stores from the descent.
 
 [IndexedStore.antt](src/IndexedStore.antt) applies this rule to [an array helper](../../../../tests/wasm/replay_indexed_store.rt). Its packed MIR provides the array length. [ArrayIndex.antt](src/ArrayIndex.antt) derives the offset `base + i × element_size` from the MIR layout for any in-bounds index. For this byte array the proof also checks the conversion from `u32` to `usize`, the 64-bit addition, the wrap to a memory32 address and the access through the original pointer. An index equal to the array length fails the check even if the address fits in Wasm memory.
 
@@ -809,6 +811,19 @@ The helper takes `55 × n + 31` steps and `16 × (n + 1)` bytes of stack on succ
 | 64 | 149 | Overflow before the leaf | `[0, 7, 7, 7]` |
 | 48 | 114 | Overflow after two writes | `[0, 0, 7, 7]` |
 | 16 | 44 | Overflow before the first write | `[0, 0, 0, 0]` |
+
+### Writing to two borrowed arrays
+
+The [two-array helper](../../../../tests/wasm/replay_paired_store.rt) writes `left[n]` before the child call, `left[0]` at the leaf and `right[n]` on return. [IndexedCode.antt](src/IndexedCode.antt) checks the packed body and exact Wasm instructions for both array layouts. The two arrays have the same MIR length. Each access uses the provenance and address of its own argument. Passing the second pointer costs three extra instructions per descent. The helper takes `58 × n + 31` steps on return and `38 × k + 8` steps when the next frame is refused after `k` successful allocations.
+
+| Stack bytes | Command steps | Outcome | Left at stop | Right at stop |
+|---:|---:|---|---|---|
+| 80 | 300 | Exit 42 | `[41, 7, 7, 7]` | `[0, 9, 9, 9]` |
+| 64 | 183 | Overflow before the leaf | `[0, 7, 7, 7]` | `[0, 0, 0, 0]` |
+| 48 | 145 | Overflow after two writes | `[0, 0, 7, 7]` | `[0, 0, 0, 0]` |
+| 16 | 69 | Overflow before the first write | `[0, 0, 0, 0]` | `[0, 0, 0, 0]` |
+
+The test compares full replay with the summary and reads all eight bytes from the stopped WasmEdge instance in each engine mode. It also swaps the two arguments in a caller that reads both arrays. Both builds exit with 42. Combining either build's MIR with the other build's Wasm fails at the call.
 
 ### Composing replay with call proofs
 
@@ -827,6 +842,8 @@ python3 -B tests/wasm/replay.py tests/wasm/replay_branches.rt --stack-size 80 --
 ./wasm.sh verify-mir tests/wasm/replay_descent_store.rt build/partial.wasm --stack-size 64 --overflow --summarize --fuel 113
 ./wasm.sh verify-mir tests/wasm/replay_indexed_store.rt build/array.wasm --stack-size 80 --expect 42 --summarize --fuel 266
 ./wasm.sh verify-mir tests/wasm/replay_indexed_store.rt build/prefix.wasm --stack-size 48 --overflow --summarize --fuel 114
+./wasm.sh verify-mir tests/wasm/replay_paired_store.rt build/paired.wasm --stack-size 80 --expect 42 --summarize --fuel 300
+./wasm.sh verify-mir tests/wasm/replay_paired_store.rt build/short-pair.wasm --stack-size 48 --overflow --summarize --fuel 145
 ```
 
 [Summary.antt](src/Summary.antt) combines any number of replayed instruction sequences with independently proved segments. Each segment supplies at least one actual MIR move and a positive number of Wasm steps. Each returning segment proves the memory relation at entry and return, including disjoint MIR blocks. Replay cannot stop halfway through a split transfer. The proof composes the time spent in the segment with the following silent instructions and derives the same `ExecutionOf` and sampled behavior as ordinary replay.
@@ -835,7 +852,7 @@ python3 -B tests/wasm/replay.py tests/wasm/replay_branches.rt --stack-size 80 --
 
 The driver proposes helpers from self-calls with a constant base case. AnTT checks each selected definition against the full packed body and instruction sequence. [SummaryCall.antt](src/SummaryCall.antt) reads the argument and continuation from the running Wasm machine. At each proposed call it checks the actual MIR target, typed argument, Wasm index, stack capacity, caller depths and live bytes. A mismatch fails verification. The report lists the proposed helpers in `recursive_helpers` and records `"children": 2` for a two-child helper. It adds `"decrements": [1, 2]` when the second child skips a rank.
 
-[SummaryStore.antt](src/SummaryStore.antt) recovers the pointer and its provenance from the actual MIR call. It checks the address against the Wasm argument and validates the updated live memory before resuming the caller. The report includes the leaf's `stored_byte` alongside `result`, plus `descent_byte` and `return_byte` for stores before and after the child call. Changing the destination or a byte written on return fails verification even when both builds exit with the same sum. These summaries prove the selected execution. The all-schedules `--prove-total` check still requires a pure route.
+[SummaryStore.antt](src/SummaryStore.antt) matches the entire borrowed argument list and validates the updated live memory before resuming the caller. The report includes the leaf's `stored_byte` alongside `result`, plus `descent_byte` and `return_byte` for stores before and after the child call. Changing the destination or a byte written on return fails verification even when both builds exit with the same sum. These summaries prove the selected execution. The all-schedules `--prove-total` check still requires a pure route.
 
 With enough space, both callers resume with the proved result. Otherwise [SummaryGuard.antt](src/SummaryGuard.antt) composes the preceding calls with the final descent up to the failing guard. The proof checks that exactly `k` more frames fit and that the input requires at least `k + 1`. It locates the guard before its first instruction and connects it to the pending MIR reservation. The [same seven-instruction rule](#refusing-a-frame-reservation) proves the trap and excludes a successful exit at any fuel.
 
@@ -1165,7 +1182,8 @@ Assume successful instantiation, sufficient engine resources, agreement of the b
 - [x] [Carry memory changes through recursive calls](#proving-bounds-for-recursive-calls), including a compiled leaf store through a mutable reference and a refusal before the write.
 - [x] [Allow effects on the way down](#proving-bounds-for-recursive-calls) and prove how a refused child preserves earlier writes.
 - [x] Prove [indexed stores](#indexed-writes-through-a-mutable-borrow) to multiple offsets of a borrowed byte array during descent and unwinding.
-- [ ] Generalize the compiled summaries to multiple independent borrows and arbitrary computed places.
+- [x] Prove argument recovery for any positive number of borrows and check [compiled stores to two independent arrays](#writing-to-two-borrowed-arrays).
+- [ ] Derive summaries for arbitrary computed places beyond the supported scalar and indexed byte stores.
 - [x] [Check thread-local lookups](#looking-up-thread-local-storage) on one thread, including first use and reuse across calls.
 - [x] [Load static declarations and active data segments](#loading-statics-and-active-data-segments) for ordinary compiled commands and match the initialized memory before replay.
 - [x] [Resolve references between statics](#following-pointers-between-statics), including nested initializers, repeated pointers and cycles.

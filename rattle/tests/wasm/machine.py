@@ -1049,7 +1049,7 @@ fn main()""").replace("visit(3,", "visit(DEPTH,").replace("tag + v", "tag + v + 
 
 
 def check_retained(theory, host, module, table, stack, expected, total, replayed, data):
-    # The caller owns a single 16-byte frame at the top of the stack.
+    # The caller keeps its live slots together in the top 16-byte frame.
     address = 1024 + stack - 16
     verify_summaries(theory, module, table, stack, expected, total, exact=(total, replayed),
                      final_bytes=(address, data))
@@ -1175,7 +1175,42 @@ def check_indexed_store(theory):
         check_retained(theory, host, module, table, 16, "overflow", 44, 36, [0, 0, 0, 0])
 
 
+def check_paired_store(theory):
+    with tempfile.TemporaryDirectory() as work:
+        folder = Path(work)
+        host = build_host(folder, "retained_host")
+        text = Path(__file__).with_name("replay_paired_store.rt").read_text()
+        # Descent writes only to the first allocation. The second allocation
+        # must retain its initial bytes if any recursive frame is refused.
+        for stack, expected, total, replayed, data in [
+                (80, 42, 300, 95, [41, 7, 7, 7, 0, 9, 9, 9]),
+                (64, "overflow", 183, 61, [0, 7, 7, 7, 0, 0, 0, 0]),
+                (48, "overflow", 145, 61, [0, 0, 7, 7, 0, 0, 0, 0]),
+                (16, "overflow", 69, 61, [0] * 8)]:
+            module, table = build(folder, text, stack, name=f"paired_{stack}", functions=2)
+            verify_replay(theory, module, table, stack, expected, budget=total, exact=total)
+            check_retained(theory, host, module, table, stack, expected, total, replayed, data)
+            if expected == 42:
+                edited = text.replace("right[n as usize] = 9;", "left[n as usize] = 9;")
+                reject_store_change(theory, folder, module, table, edited, stack, total)
+
+        # The same helper and both arrays remain live. Even reading both
+        # destinations after return cannot distinguish this argument swap by exit.
+        read = text.replace("= 41;", "= 25;").replace("x[0] + v", "x[0] + y[0] + x[3] + y[3] + v")
+        swapped = read.replace("&mut x, &mut y", "&mut y, &mut x")
+        module, table = build(folder, read, 80, name="forward", functions=2)
+        other, changed = build(folder, swapped, 80, name="reverse", functions=2)
+        for binary, projection in [(module, table), (other, changed)]:
+            verify_summaries(theory, binary, projection, 80, 42, 512)
+        for binary, projection in [(module, changed), (other, table)]:
+            (theory / "Lib.antt").write_text(summary_claim(binary, projection, 80, 42)[0])
+            reference.expect_failure(theory, "checked", "certificate", "sample",
+                                     branches={"observed": "checked", "stable": "certificate"})
+        print("AnTT rejected swapped borrow arguments despite identical exit status.")
+
+
 def check_recursion(theory):
+    check_paired_store(theory)
     check_mixed_stores(theory)
     check_indexed_store(theory)
     check_descent_store(theory)
@@ -2029,6 +2064,7 @@ def check_linked_units():
         ("tree", 48, 0, ["--overflow", "--summarize", "--fuel", "78"]),
         ("recursive_store", 80, 0, ["--expect", "42", "--summarize", "--fuel", "181"]),
         ("indexed_store", 48, 0, ["--overflow", "--summarize", "--fuel", "114"]),
+        ("paired_store", 80, 0, ["--expect", "42", "--summarize", "--fuel", "300"]),
         ("pages", 512, 0, ["--expect", "42", "--growth-bytes", "65536", "--growth-budget", "wasm",
                            "--fuel", "964"]),
     ]

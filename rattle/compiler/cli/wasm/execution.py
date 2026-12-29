@@ -749,9 +749,10 @@ SUMMARY_MODULES = {"RattleWasm.Summary", "RattleWasm.SummaryRun", "RattleWasm.Su
 def store_modules(helpers):
     if not any("stored_byte" in helper for helper in helpers):
         return set()
-    required = {"RattleWasm.StorePrefix", "RattleWasm.StoreCall", "RattleWasm.SummaryStore"}
+    required = {"RattleWasm.Borrows", "RattleWasm.StorePrefix", "RattleWasm.StoreCall", "RattleWasm.SummaryStore"}
     if any("return_byte" in helper for helper in helpers):
-        required.update({"RattleWasm.ArrayIndex", "RattleWasm.IndexedStore", "RattleWasm.StorePath"})
+        required.update({"RattleWasm.ArrayIndex", "RattleWasm.IndexedCode",
+                         "RattleWasm.IndexedStore", "RattleWasm.StorePath"})
     if any("stored_byte" in helper and "return_byte" not in helper for helper in helpers):
         required.add("RattleWasm.RecursiveStore")
     return required
@@ -814,7 +815,8 @@ sample = Reference.verify (Reference.{outcome} certificate)
                 if len(later) == 1:
                     helper["return_byte"] = later[0]
                     theory = "IndexedStore"
-                    mode = (f"(IndexedStore.pattern (IndexedStore.extent entries {ident}) "
+                    mode = (f"(IndexedStore.layout entries {ident}) "
+                            f"(IndexedStore.pattern (IndexedStore.extent entries {ident}) "
                             f"{prior[0]} {later[0]} omega omega omega)")
             args = f"{ident} {index} {tag} {value}"
             proof = f"{theory}.prove {mode} {items} entries {main} {stack} program {args} refl refl omega omega"

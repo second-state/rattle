@@ -1,293 +1,59 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- Index into the same mutable array on both sides of a recursive call.
-from Prim.Native.Nat use compare, zero, suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌*◌, ◌<◌
-from RattleDenotation.Denotation use run_function
-from RattleDenotation.Operations use for_frame, for_tables, on_memory, plain, reserve
-from RattleDenotation.Program use Program, enter
+-- One simulation for both compiled layouts. A descent must justify
+-- only its input write. The output is accessed only after a return.
+from Prim.Native.Nat use suc, ℕ, ◌-◌, ◌<◌
+from RattleDenotation.Operations use for_frame, for_tables, plain, reserve
+from RattleDenotation.Program use Program
 from RattleIntegers.Integer use pos
 from RattleLanguage.MemoryOp use store as write
-from RattleLanguage.Syntax use
-    Function, Statement, Ty, address_of, array_term, assign, binary, cast, const_term, constant,
-    copy, deref, element_of, eq, function, generic, non_null, operand, raw_pointer, return, skip,
-    store, strict, sub, type_term, u32, u64, u8, usize, ◌⨾◌
-from RattleLanguage.Types use a_const, array_of, scalar
-from RattleLanguage.Value use Pointer, fits as has_type, int, ptr
+from RattleLanguage.Syntax use const_term, u8
+from RattleLanguage.Value use int
 from RattleMachine.Machine use is_asleep, moves, performs, running
 from RattleMachine.Thread use Caller, Computation, ThreadStep, at_node, calls, reserves, returns
 from RattleMachine.World use World
-from RattleTrees.Node use fault, op, ret
-from RattleTrees.Proofs.Tree use pure-bind, root-bind, root-node
+from RattleTrees.Node use op
+from RattleTrees.Proofs.Tree use root-node
 from RattleTrees.Tree use node, root
-use RattleWasm.ArrayIndex
+from RattleWasm.Borrows use Allowed, Refs, bases
 from RattleWasm.Call use calling
-from RattleWasm.CallSite use context
-from RattleWasm.Command use source
-from RattleWasm.Descend use predecessor
-from RattleWasm.Machine use Frame, Image, sub32
+use RattleWasm.IndexedCode as Code
+from RattleWasm.IndexedCode use extra, input, left, output, right
+pub from RattleWasm.IndexedCode use Layout, Pattern, body, compiled, model, pair, path, single
+from RattleWasm.Machine use Image
 from RattleWasm.Memory use fits, put
-use RattleWasm.Module
-from RattleWasm.Module use
-    Code, add, add64, allocate, call, const, defined_typed, end_block, eq as equal, extend_i32_u,
-    global_set, i32_local, i64_local, if_then, local_get, local_set, local_tee, otherwise,
-    return as leave, store8, sub as minus, unreachable, wrap_i64
 from RattleWasm.Packed use Item, Table, lookup
 from RattleWasm.PointerOffset use pointer_offset
 from RattleWasm.Recursion use Returns, Rule, Short, Site, request, start
 from RattleWasm.Replay use image_at
-from RattleWasm.Scalar use value
 from RattleWasm.Simulation use Move, compose, schedule
-from RattleWasm.SlotMir use Top, Valid, after_store, bytes, exact, small, typed
+from RattleWasm.SlotMir use Top, Valid, bytes
 use RattleWasm.Statics
 use RattleWasm.StoreCall as ABI
-from RattleWasm.StoreCall use Bounds, Model, invoke, site
+from RattleWasm.StoreCall use Bounds, invoke, site
 use RattleWasm.StorePath as Path
 use RattleWasm.StorePrefix as Stores
-from native.Bool use eqb, is_le, leb, ltb
-from native.List use get_elem?, length
+from native.List use get_elem?
 from std.Bool use false, true
-from std.List use List, [], ◌++◌, ◌∷◌
-from std.Logic use inl, inr
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
 from std.Option use none, some
 from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
 
-abbrev word : Ty
-word = Ty.int u32
-
-abbrev byte : Ty
-byte = Ty.int u8
-
-pub record Pattern : Type 0 where
-  pub count : ℕ
-  pub before : ℕ
-  pub after : ℕ
-  pub small_count : count < 4294967296
-  pub first : before < 256
-  pub last : after < 256
-
-abbrev pub body : Pattern → ℕ → ℕ → ℕ → Function
-body shape id tag result =
-    let array = deref (copy 1) (generic 2) in
-    let dest = deref (copy 16) byte in
-    record {
-      generics = record {
-        parameter_count = 0;
-        terms = [ type_term byte, const_term shape.count, array_term 0 1 ];
-      };
-      parameters = [ word, non_null ];
-      result = byte;
-      variables = [ byte, Ty.bool, usize, byte, usize, word, non_null, usize, non_null, non_null,
-          usize, word, Ty.unit, raw_pointer, non_null, non_null ];
-      body =
-          assign 3 (binary eq word (copy 0) (constant word 0))
-          ⨾ Statement.cond (copy 3)
-              (assign 4 (operand (constant usize 0))
-                ⨾ assign 16 (address_of (element_of array (copy 4)))
-                ⨾ store dest (constant byte tag)
-                ⨾ assign 2 (operand (constant byte result))
-                ⨾ skip)
-              (assign 6 (cast word usize (copy 0))
-                ⨾ assign 16 (address_of (element_of array (copy 6)))
-                ⨾ store dest (constant byte shape.before)
-                ⨾ assign 7 (binary (sub strict) word (copy 0) (constant word 1))
-                ⨾ assign 8 (address_of array)
-                ⨾ Statement.call 5 (function id []) [ copy 7, copy 8 ]
-                ⨾ assign 9 (cast word usize (copy 0))
-                ⨾ assign 16 (address_of (element_of array (copy 9)))
-                ⨾ store dest (constant byte shape.after)
-                ⨾ assign 2 (operand (copy 5))
-                ⨾ skip)
-          ⨾ return (copy 2)
-          ⨾ skip;
-    }
-
-abbrev pub path : Pattern → ℕ → Path.Path
-path shape tag = record {
-  allowed = λ n. ltb n shape.count;
-  enter = λ n. record { offset = n; byte = shape.before };
-  leave = λ n. record { offset = n; byte = elim n [ zero ↦ tag | suc _ ↦ shape.after ] };
-}
-
-abbrev pub model : Pattern → ℕ → Model
-model shape tag =
-    let trace = path shape tag in
-    record {
-      before = 35;
-      after = 20;
-      leaf_delay = 30;
-      valid = Path.valid trace;
-      world = Path.world trace;
-      memory = Path.memory trace;
-      safe = Path.safe trace;
-      partial = λ _ x. Path.partial trace x.address;
-    }
-
-abbrev suffix : Code
-suffix = [ local_get 4, local_get 10, const 16, add, global_set 0, leave, unreachable ]
-
-abbrev continuation : Pattern → Code
-continuation shape =
-    [ local_set 8, local_get 0, extend_i32_u, local_set 9, local_get 1, local_get 9, add64,
-      local_tee 3, wrap_i64, const shape.after, store8 0, local_get 8, local_set 4, end_block ]
-    ++ suffix
-
-abbrev pub compiled : Pattern → ℕ → ℕ → ℕ → Module.Function
-compiled shape index tag result =
-    defined_typed [ i32_local, i64_local ]
-      [
-        (1, i32_local),
-        (1, i64_local),
-        (1, i32_local),
-        (1, i64_local),
-        (1, i32_local),
-        (1, i64_local),
-        (1, i32_local),
-        (1, i64_local),
-        (1, i32_local),
-      ]
-      (some i32_local)
-      (allocate 10 (
-        [ local_get 0, const 0, equal, local_tee 2, if_then, local_get 1, local_tee 3, wrap_i64,
-          const tag, store8 0, const result, local_set 4, otherwise, local_get 0, extend_i32_u,
-          local_set 5, local_get 1, local_get 5, add64, local_tee 3, wrap_i64, const shape.before,
-          store8 0, local_get 0, const 1, minus, local_set 6, local_get 1, local_set 7, local_get 6,
-          local_get 7, call index ]
-        ++ continuation shape))
-
-abbrev post : Top → Caller
-post (op (inr _) k) = k
-post _ = λ _. node fault
-
-mod _ (shape : Pattern) (id index tag result : ℕ) (pointer : Pointer)
-    (valid : Valid pointer.address) (byte_tag : tag < 256) (bound : result < 256) where
-  abbrev computation : ℕ → Computation
-  computation n =
-      run_function
-        (context (source [] 0 0).program [ some (scalar byte), some (a_const shape.count),
-          some (array_of (scalar byte) shape.count) ])
-        (body shape id tag result) [ value n, ptr pointer ]
-
-  abbrev written : ℕ → Unit {0} → Computation
-  written n = after_store (root (computation n))
-
-  abbrev next : ℕ → Caller
-  next n = post (root (written (suc n) tt))
-
-  abbrev on_return : ℕ → Unit {0} → Computation
-  on_return n = after_store (root (next n (int u8 (pos result))))
-
-  size : is_le (compare (shape.count * 1) 9223372036854775807) ≡ true
-  size =
-      let proof : leb (shape.count * 1) 9223372036854775807 ≡ true =
-        grind_qf only shape.small_count in
-      proof
-
-  writes :
-      0 < shape.count
-      → root (computation 0)
-        ≡ op (inl (on_memory (write (pointer_offset pointer 0) 1 1 (bytes tag)))) (written 0)
-  writes lt =
-      let cell = ArrayIndex.byte shape.count 0 lt in
-      let place : Valid (pointer.address + 0) = (grind_qf only valid, grind_qf only valid) in
-      simp (pure-bind, root-bind, valid.0, valid.1, cell.0, cell.1, small tag byte_tag,
-          typed tag byte_tag, exact tag byte_tag)
-        (rw size (simp (pure-bind, root-bind, root-node, place.0, place.1)))
-
-  before : (n : ℕ)
-      → suc n < shape.count
-      → Valid (pointer.address + suc n)
-      → root (computation (suc n))
-        ≡ op
-            (inl (on_memory (write (pointer_offset pointer (suc n)) 1 1 (bytes shape.before))))
-            (written (suc n))
-  before n lt place =
-      let cell = ArrayIndex.byte shape.count (suc n) lt in
-      let facts = predecessor n (omega shape.small_count) in
-      let fits64 : has_type u64 (pos (suc n)) ≡ true = grind_qf only (lt, shape.small_count) in
-      simp (pure-bind, root-bind, valid.0, valid.1, cell.0, cell.1, facts.0, facts.2, fits64,
-          small shape.before shape.first, typed shape.before shape.first,
-          exact shape.before shape.first)
-        (rw size (simp (pure-bind, root-bind, root-node, place.0, place.1)))
-
-  ends : 0 < shape.count → root (written 0 tt) ≡ ret (int u8 (pos result))
-  ends lt =
-      let cell = ArrayIndex.byte shape.count 0 lt in
-      let place : Valid (pointer.address + 0) = (grind_qf only valid, grind_qf only valid) in
-      simp (pure-bind, root-bind, valid.0, valid.1, cell.0, cell.1, small tag byte_tag,
-          typed tag byte_tag, exact tag byte_tag)
-        (rw size (
-          simp (pure-bind, root-bind, root-node, place.0, place.1, small result bound,
-            typed result bound, exact result bound)))
-
-  down : (n : ℕ)
-      → suc n < shape.count
-      → Valid (pointer.address + suc n)
-      → root (written (suc n) tt) ≡ op (inr (invoke id pointer n)) (next n)
-  down n lt place =
-      let cell = ArrayIndex.byte shape.count (suc n) lt in
-      let facts = predecessor n (omega shape.small_count) in
-      let fits64 : has_type u64 (pos (suc n)) ≡ true = grind_qf only (lt, shape.small_count) in
-      simp (pure-bind, root-bind, valid.0, valid.1, cell.0, cell.1, facts.0, facts.2, fits64,
-          small shape.before shape.first, typed shape.before shape.first,
-          exact shape.before shape.first)
-        (rw size (
-          simp (pure-bind, root-bind, root-node, place.0, place.1, facts.0, facts.1, facts.3,
-            valid.0, valid.1)))
-
-  after : (n : ℕ)
-      → suc n < shape.count
-      → Valid (pointer.address + suc n)
-      → (root (next n (int u8 (pos result)))
-          ≡ op
-              (inl (on_memory (write (pointer_offset pointer (suc n)) 1 1 (bytes shape.after))))
-              (on_return n))
-        × (root (on_return n tt) ≡ ret (int u8 (pos result)))
-  after n lt place =
-      let cell = ArrayIndex.byte shape.count (suc n) lt in
-      let facts = predecessor n (omega shape.small_count) in
-      let fits64 : has_type u64 (pos (suc n)) ≡ true = grind_qf only (lt, shape.small_count) in
-      simp (pure-bind, root-bind, valid.0, valid.1, cell.0, cell.1, facts.0, facts.2, fits64,
-          small shape.before shape.first, typed shape.before shape.first,
-          exact shape.before shape.first)
-        (rw size (
-          simp (pure-bind, root-bind, root-node, place.0, place.1, facts.0, facts.1, facts.3,
-              valid.0, valid.1, typed result bound, cell.0, cell.1, fits64,
-              small shape.after shape.last, typed shape.after shape.last,
-              exact shape.after shape.last)
-            (refl, refl)))
-
-  mod _ (entries : Table) (main stack : ℕ) (items : List Item) where
-    enters :
-        lookup entries id ≡ some (body shape id tag result)
-        → (n : ℕ)
-        → enter (Statics.src entries main stack items).program (invoke id pointer n)
-          ≡ node (
-              op
-                (inl (reserve for_frame))
-                λ _. node (op (inl (reserve for_tables)) λ _. computation n))
-    enters found n =
-        let valid : ltb shape.count 4294967296 ≡ true = grind_qf only shape.small_count in
-        rw found (simp (pure-bind, valid))
-
+mod _ (mode : Layout) (shape : Pattern) (id index tag result : ℕ) (x : Refs (extra mode))
+    (valid : Allowed (extra mode) x) (byte_tag : tag < 256) (bound : result < 256) where
   abbrev spec : Site
-  spec = site (model shape tag) id index result pointer
+  spec = site (model mode shape tag) id index result x
 
-  abbrev trace : Path.Path
-  trace = path shape tag
+  abbrev trace : Path.Path (extra mode)
+  trace = path mode shape tag
 
-  abbrev saved : ℕ → ℕ → Frame
-  saved n base = record {
-    code = continuation shape;
-    stack = [];
-    locals = [ suc n, pointer.address, 0, pointer.address + suc n, 0, suc n, n, pointer.address, 0,
-        0, base ];
-    results = 1;
-    labels = [ record { target = suffix; saved = [] } ];
-  }
+  abbrev computation : ℕ → Computation
+  computation = Code.computation shape id tag result mode x
 
   mod _ (entries : Table) (main stack : ℕ) (items : List Item)
-      (found : lookup entries id ≡ some (body shape id tag result)) (image : Image)
-      (has : get_elem? image index ≡ some (compiled shape index tag result)) where
+      (found : lookup entries id ≡ some (body mode shape id tag result)) (image : Image)
+      (has : get_elem? image index ≡ some (compiled mode shape index tag result)) where
     abbrev p : Program
     p = (Statics.src entries main stack items).program
 
@@ -296,12 +62,16 @@ mod _ (shape : Pattern) (id index tag result : ℕ) (pointer : Pointer)
         op (inl (reserve for_frame)) λ _. node (op (inl (reserve for_tables)) λ _. computation n)
 
     first : (n : ℕ) (k : Caller) (ks : List Caller)
-        → ThreadStep p (calling (invoke id pointer n) k ks) (at_node (reservation n) (k ∷ ks))
+        → ThreadStep p
+            (calling (invoke (extra mode) id x n) k ks)
+            (at_node (reservation n) (k ∷ ks))
     first n k ks =
         subst
-          (λ actual. ThreadStep p (calling (invoke id pointer n) k ks) (at_node actual (k ∷ ks)))
-          (ap root (enters entries main stack items found n) ∙ root-node (reservation n))
-          (calls (invoke id pointer n) k ks)
+          (λ actual.
+            ThreadStep p (calling (invoke (extra mode) id x n) k ks) (at_node actual (k ∷ ks)))
+          (ap root (Code.enters shape id tag result entries main stack items mode x found n)
+            ∙ root-node (reservation n))
+          (calls (invoke (extra mode) id x n) k ks)
 
     begin : (n : ℕ) (w : World)
         → is_asleep w 0 ≡ false
@@ -318,119 +88,118 @@ mod _ (shape : Pattern) (id index tag result : ℕ) (pointer : Pointer)
 
     short : (n : ℕ) → Short p image spec n 0 8
     short n =
-        ABI.short (model shape tag) id index result pointer has n
+        ABI.short (model mode shape tag) id index result x has n
           (λ _. node (op (inl (reserve for_tables)) λ _. computation n)) (first n)
 
-    base : Returns (Path.effect trace p pointer) p image spec 0
+    base : Returns (Path.effect trace p x) p image spec 0
     base w awake k ks top bottom room fits_top globals memory f back ready =
         let entered = begin 0 w awake k ks in
-        let ptr = pointer_offset pointer 0 in
+        let ptr = pointer_offset (input mode x) 0 in
         let lt : 0 < shape.count = grind_qf only ready in
+        let leaf = Code.leaf shape id tag result byte_tag bound lt mode x valid in
         let changed = Stores.changed p tag ptr w memory (grind_qf only ready) in
         let action =
-          performs (plain (write ptr 1 1 (bytes tag))) (written 0) (k ∷ ks) tt tt
-            (Path.world trace p pointer 0 w) changed in
+          performs (plain (write ptr 1 1 (bytes tag))) (Code.written shape id tag result mode x 0)
+            (k ∷ ks) tt tt (Path.world trace p x 0 w) changed in
         let finish =
-          schedule (Path.awake trace p pointer 0 w memory ready)
+          schedule (Path.awake trace p x 0 w memory ready)
             (moves (returns (int u8 (pos result)) k ks)) in
-        let bits : ltb result 4294967296 ≡ true = grind_qf in
-        let val : ltb tag 4294967296 ≡ true = grind_qf in
-        let enough : leb 2 (suc (suc (length f.stack))) ≡ true = grind_qf in
-        let guard : ltb (sub32 top bottom) 16 ≡ false = grind_qf in
-        let restore : (sub32 top 16 + 16) % 4294967296 ≡ top = omega in
-        let fits_byte : fits memory ptr.address 1 ≡ true = grind_qf only ready in
-        let addr : pointer.address % 4294967296 + 0 ≡ ptr.address =
-          omega (RattleWasm.Memory.within memory ptr.address 1 fits_byte) in
-        (compose (rw (writes lt) at entered)
-            (compose (schedule awake action) (rw (ends lt) finish)),
-          rw (has, enough, guard, val, addr, fits_byte, bits, restore) refl)
+        (compose (rw leaf.0 at entered) (compose (schedule awake action) (rw leaf.1 finish)),
+          Code.base_step shape id index tag result image top bottom room fits_top globals memory f
+            back byte_tag bound mode x has (grind_qf only ready))
 
-    rule : Rule (Path.effect trace p pointer) p image spec
+    rule : Rule (Path.effect trace p x) p image spec
     rule = record {
       positive = λ _. omega;
       base = λ _. base;
       edge = λ n ok w awake k ks top bottom room fits_top globals memory f back allowed.
-          let slot = pointer_offset pointer (suc n) in
+          let slot = pointer_offset (input mode x) (suc n) in
           let small : suc n < shape.count = grind_qf only allowed in
           let fits_byte : fits memory slot.address 1 ≡ true = grind_qf only allowed in
           let limit = RattleWasm.Memory.within memory slot.address 1 fits_byte in
-          let place : Valid slot.address = (grind_qf only valid, grind_qf only limit) in
+          let src = Path.allowed (extra mode) (left mode) x valid in
+          let place : Valid slot.address = (grind_qf only src, grind_qf only limit) in
+          let branch = Code.branch shape id tag result byte_tag bound n small mode x valid place in
+          let steps =
+            Code.steps shape id index tag result image top bottom room fits_top globals memory f
+              back n ok mode x has fits_byte in
           let entered = begin (suc n) w awake k ks in
-          let less : sub32 (suc n) 1 ≡ n = omega in
-          let nz : eqb (suc n) 0 ≡ false = grind_qf in
-          let enough : leb 2 (suc (suc (length f.stack))) ≡ true = grind_qf in
-          let guard : ltb (sub32 top bottom) 16 ≡ false = grind_qf in
-          let low : sub32 top 16 ≡ top - 16 = omega in
-          let restore : (top - 16 + 16) % 4294967296 ≡ top = omega in
           let changed = Stores.changed p shape.before slot w memory (grind_qf only allowed) in
           let new = Stores.next p shape.before slot w in
           let action =
-            performs (plain (write slot 1 1 (bytes shape.before))) (written (suc n)) (k ∷ ks) tt tt
-              new changed in
-          let moved = compose (rw (before n small place) at entered) (schedule awake action) in
-          let val : ltb shape.before 4294967296 ≡ true = grind_qf only shape.first in
-          let ext : suc n % 4294967296 ≡ suc n = omega in
-          let wide : (pointer.address + suc n) % 18446744073709551616 ≡ slot.address = omega in
-          let addr : slot.address % 4294967296 + 0 ≡ slot.address = omega in
-          let inner = next n in
+            performs (plain (write slot 1 1 (bytes shape.before)))
+              (Code.written shape id tag result mode x (suc n)) (k ∷ ks) tt tt new changed in
+          let moved = compose (rw branch.0 at entered) (schedule awake action) in
+          let inner = Code.next shape id tag result mode x n in
+          let saved = Code.saved shape mode x n (top - 16) in
           let target = request spec n new inner (k ∷ ks) in
-          let bytes_in = put memory slot.address shape.before in
-          let entry =
-            start spec n (top - 16) bottom globals bytes_in (saved n (top - 16)) (f ∷ back) in
-          (inner, saved n (top - 16), (rw (down n small place) at moved,
-            rw (has, enough, guard, nz, ext, wide, val, addr, fits_byte, less, low) refl,
-            grind_qf only allowed, Stores.quiet p shape.before slot w new changed,
+          let addresses = bases (extra mode) x in
+          let bytes_in = Path.update addresses (trace.enter (suc n)) memory in
+          let entry = start spec n (top - 16) bottom globals bytes_in saved (f ∷ back) in
+          let same : bytes_in ≡ put memory slot.address shape.before =
+            rw (Path.address (extra mode) (left mode) x) refl in
+          (inner, saved, (rw branch.1 at moved, steps.0, grind_qf only allowed,
+            Stores.quiet p shape.before slot w new changed,
             λ mem.
               image_at target entry (Stores.separate p shape.before slot w new changed mem.disjoint)
-                (grind_qf only allowed),
+                (rw same (grind_qf only allowed)),
             λ _ _ ready.
-              let returned = Path.world trace p pointer n new in
-              let out = Path.memory trace pointer.address n bytes_in in
-              let first = Path.awake trace p pointer n new bytes_in (grind_qf only ready) in
+              let returned = Path.world trace p x n new in
+              let out = Path.memory trace addresses n bytes_in in
+              let first = Path.awake trace p x n new bytes_in (grind_qf only ready) in
+              let dest = pointer_offset (output mode x) (suc n) in
               let changed_again =
-                Stores.changed p shape.after slot returned out (grind_qf only ready) in
+                Stores.changed p shape.after dest returned out (grind_qf only ready) in
               let write_back =
-                performs (plain (write slot 1 1 (bytes shape.after))) (on_return n) (k ∷ ks) tt tt
-                  (Path.world trace p pointer (suc n) w) changed_again in
+                performs (plain (write dest 1 1 (bytes shape.after)))
+                  (Code.on_return shape id tag result mode x n) (k ∷ ks) tt tt
+                  (Path.world trace p x (suc n) w) changed_again in
               let to_caller =
-                schedule (Path.awake trace p pointer (suc n) w memory ready)
+                schedule (Path.awake trace p x (suc n) w memory ready)
                   (moves (returns (int u8 (pos result)) k ks)) in
-              let fits_again : fits out slot.address 1 ≡ true = grind_qf only ready in
-              let last : ltb shape.after 4294967296 ≡ true = grind_qf only shape.last in
-              let done = after n small place in
+              let fits_again : fits out dest.address 1 ≡ true = grind_qf only ready in
+              let end = RattleWasm.Memory.within out dest.address 1 fits_again in
+              let dst = Path.allowed (extra mode) (right mode) x valid in
+              let done = branch.2 (grind_qf only dst, grind_qf only end) in
               (rw done.0 (compose (schedule first write_back) (rw done.1 to_caller)),
-                rw (ext, wide, last, addr, fits_again, restore) refl)));
+                steps.1 out fits_again)));
     }
 
 pub prove :
-    (shape : Pattern) (items : List Item) (entries : Table) (main stack : ℕ) (image : Image)
-    (id index tag result : ℕ)
-    → lookup entries id ≡ some (body shape id tag result)
-    → get_elem? image index ≡ some (compiled shape index tag result)
+    (mode : Layout) (shape : Pattern) (items : List Item) (entries : Table) (main stack : ℕ)
+    (image : Image) (id index tag result : ℕ)
+    → lookup entries id ≡ some (body mode shape id tag result)
+    → get_elem? image index ≡ some (compiled mode shape index tag result)
     → tag < 256
     → result < 256
-    → (pointer : Pointer) → Valid pointer.address
+    → (pointer : Refs (extra mode)) → Allowed (extra mode) pointer
     → Bounds
-        (model shape tag)
+        (model mode shape tag)
         (Statics.src entries main stack items).program
         image id index result pointer
-prove shape items entries main stack image id index tag result found has byte_tag bound pointer
+prove mode shape items entries main stack image id index tag result found has byte_tag bound pointer
       valid =
-    let m = model shape tag in
+    let m = model mode shape tag in
     let prog = (Statics.src entries main stack items).program in
-    let trace = path shape tag in
+    let trace = path mode shape tag in
     let proof =
-      rule shape id index tag result pointer valid byte_tag bound entries main stack items found
-        image has in
+      rule mode shape id index tag result pointer valid byte_tag bound entries main stack items
+        found image has in
     ABI.prove m prog image id index result pointer (λ _. Path.effect trace prog pointer)
       (λ _. proof)
-      (short shape id index tag result pointer valid byte_tag bound entries main stack items found
-        image has)
+      (short mode shape id index tag result pointer valid byte_tag bound entries main stack items
+        found image has)
       (λ n w memory good. (good, refl, refl, Path.apart trace prog pointer n w memory good))
       (Path.prefix trace prog pointer)
 
--- Read the length from the same packed MIR table as the body equality.
--- Other term lists cannot pass that equality.
+-- Derive the candidate layout and extent from the same packed MIR as
+-- the body equality. Unsupported signatures cannot pass that equality.
+abbrev pub layout : Table → ℕ → Layout
+layout entries id = elim (lookup entries id) [
+  | some f ↦ elim f.parameters [ [ _, _, _ ] ↦ pair | _ ↦ single ]
+  | none ↦ single
+]
+
 abbrev pub extent : Table → ℕ → ℕ
 extent entries id = elim (lookup entries id) [
   | some f ↦ elim f.generics.terms [ _ ∷ const_term n ∷ _ ↦ n | _ ↦ 0 ]

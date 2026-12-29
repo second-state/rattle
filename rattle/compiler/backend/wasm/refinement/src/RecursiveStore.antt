@@ -98,6 +98,7 @@ compiled mode index tag result =
 
 abbrev pub model : Writes → ℕ → Model
 model mode tag = record {
+  extra = 0;
   before = before mode;
   after = 8;
   leaf_delay = 29;
@@ -140,7 +141,7 @@ mod _ (id index tag result : ℕ) (pointer : Pointer) (valid : Valid pointer.add
 
   down : (n : ℕ)
       → suc n < 4294967296
-      → root (computation leaf (suc n)) ≡ op (inr (invoke id pointer n)) (next leaf n)
+      → root (computation leaf (suc n)) ≡ op (inr (invoke 0 id pointer n)) (next leaf n)
   down n ok =
       let facts = predecessor n ok in
       simp (pure-bind, root-bind, root-node, valid.0, valid.1, facts.0, facts.1, facts.2, facts.3)
@@ -158,7 +159,7 @@ mod _ (id index tag result : ℕ) (pointer : Pointer) (valid : Valid pointer.add
   down_after : (v : ℕ) (b : v < 256) (n : ℕ)
       → suc n < 4294967296
       → let mode = each v b in
-        root (written mode (suc n) tt) ≡ op (inr (invoke id pointer n)) (next mode n)
+        root (written mode (suc n) tt) ≡ op (inr (invoke 0 id pointer n)) (next mode n)
   down_after v b n ok =
       let facts = predecessor n ok in
       simp (pure-bind, root-bind, root-node, valid.0, valid.1, facts.0, facts.1, facts.2, facts.3,
@@ -192,7 +193,7 @@ mod _ (id index tag result : ℕ) (pointer : Pointer) (valid : Valid pointer.add
     enters : (mode : Writes)
         → lookup entries id ≡ some (body mode id tag result)
         → (n : ℕ)
-        → enter (Statics.src entries main stack items).program (invoke id pointer n)
+        → enter (Statics.src entries main stack items).program (invoke 0 id pointer n)
           ≡ node (op (inl (reserve for_frame)) λ _. computation mode n)
     enters leaf found n = rw found (simp pure-bind)
     enters (each _ _) found n = rw found (simp pure-bind)
@@ -211,12 +212,13 @@ mod _ (id index tag result : ℕ) (pointer : Pointer) (valid : Valid pointer.add
       reservation n = op (inl (reserve for_frame)) λ _. computation mode n
 
       first : (n : ℕ) (k : Caller) (ks : List Caller)
-          → ThreadStep p (calling (invoke id pointer n) k ks) (at_node (reservation n) (k ∷ ks))
+          → ThreadStep p (calling (invoke 0 id pointer n) k ks) (at_node (reservation n) (k ∷ ks))
       first n k ks =
           subst
-            (λ actual. ThreadStep p (calling (invoke id pointer n) k ks) (at_node actual (k ∷ ks)))
+            (λ actual.
+              ThreadStep p (calling (invoke 0 id pointer n) k ks) (at_node actual (k ∷ ks)))
             (ap root (enters entries main stack items mode found n) ∙ root-node (reservation n))
-            (calls (invoke id pointer n) k ks)
+            (calls (invoke 0 id pointer n) k ks)
 
       begin : (n : ℕ) (w : World)
           → is_asleep w 0 ≡ false

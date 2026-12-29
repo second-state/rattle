@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- Recover the pointer (including provenance) from MIR and compare its
--- address with the actual i64 argument. The host cannot supply a new
+-- Recover pointers with provenance from MIR and compare every address
+-- with the corresponding i64 argument. The host cannot supply a new
 -- world. Only a successful machine store may produce that world.
 from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
 from RattleDenotation.Operations use call as invoke
@@ -10,20 +10,20 @@ from RattleIntegers.Integer use pos
 from RattleLanguage.Options use bind, only_if
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
 from RattleLanguage.Syntax use Ty, u32, u8
-from RattleLanguage.Target use address_space, x86_64
 from RattleLanguage.Types use scalar
-from RattleLanguage.Value use Pointer, int, ptr
+from RattleLanguage.Value use int
 from RattleMachine.Machine use State, is_asleep, running
 from RattleMachine.Thread use Caller, at_node
 from RattleMachine.World use World
 from RattleTrees.Node use op
+use RattleWasm.Borrows as Args
+from RattleWasm.Borrows use Allowed, Refs, bases
 from RattleWasm.Machine use Frame, Image, Stack, State as Wasm, active, run
 from RattleWasm.Memory use Memory
 from RattleWasm.Module use Code, call
 from RattleWasm.Recursion use Site, finish, reply, request, start
 from RattleWasm.Replay use image_at, sync
 from RattleWasm.ReplayMir use Separated
-from RattleWasm.SlotMir use Valid
 from RattleWasm.Snapshot use state
 use RattleWasm.StoreCall as ABI
 from RattleWasm.StoreCall use Bounds, Model, site
@@ -43,24 +43,28 @@ guard true f = some (f refl)
 guard false _ = none
 
 mod _ (model : Model) (id index result n : ℕ) where
-  abbrev spec : Pointer → Site
+  abbrev spec : Refs model.extra → Site
   spec = site model id index result
 
-  abbrev before : Pointer → Context → State
+  abbrev before : Refs model.extra → Context → State
   before x c = request (spec x) n c.world c.caller c.callers
 
-  abbrev first : Pointer → Context → Wasm
+  abbrev first : Refs model.extra → Context → Wasm
   first x c = start (spec x) n c.top c.bottom c.globals c.memory c.frame c.back
 
-  abbrev returned : Pointer → Context → World → Pair
+  abbrev returned : Refs model.extra → Context → World → Pair
   returned x c w = (reply (spec x) n w c.caller c.callers,
-      finish (spec x) n c.top c.bottom c.globals (model.memory x.address n c.memory) c.frame c.back)
+      finish (spec x) n c.top c.bottom c.globals (model.memory (bases model.extra x) n c.memory)
+        c.frame c.back)
 
   abbrev Matched : State → Wasm → Type 0
-  Matched m s = (x : Pointer) × (c : Context) × Valid x.address × (m ≡ before x c) × (s ≡ first x c)
+  Matched m s =
+      (x : Refs model.extra) × (c : Context) × Allowed model.extra x
+      × (m ≡ before x c)
+      × (s ≡ first x c)
 
-  mod _ (x : Pointer) (w : World) (k : Caller) (ks : List Caller) (memory : Memory) (f : Frame)
-      (back : List Frame) where
+  mod _ (x : Refs model.extra) (allowed : Allowed model.extra x) (w : World) (k : Caller)
+      (ks : List Caller) (memory : Memory) (f : Frame) (back : List Frame) where
     abbrev pick : (globals : Stack) (code : Code) (stack : Stack)
         → Option (
             Matched (request (spec x) n w k ks) (
@@ -68,27 +72,17 @@ mod _ (model : Model) (id index result n : ℕ) where
                 (record { globals = globals; memory = memory })
                 (record f { code = code; stack = stack })
                 back))
-    pick (top ∷ bottom ∷ globals) (call i ∷ body) (addr ∷ v ∷ rest) =
-        guard
-          (eqb i index
-            && eqb v n
-            && eqb addr x.address
-            && leb 1 x.address
-            && ltb x.address (address_space x86_64))
-          λ yes.
-            let name : i ≡ index = grind_qf only yes in
-            let arg : v ≡ n = grind_qf only yes in
-            let dest : addr ≡ x.address = grind_qf only yes in
-            (x, context w k ks memory f back top bottom globals body rest,
-              (grind_qf only yes, grind_qf only yes), refl, rw (name, arg, dest) refl)
+    pick (top ∷ bottom ∷ globals) (call i ∷ body) stack =
+        bind (Args.strip ((spec x).arguments n) stack) λ hit. guard (eqb i index) λ yes.
+          let name : i ≡ index = grind_qf only yes in
+          (x, context w k ks memory f back top bottom globals body hit.0, allowed, refl,
+            rw (name, hit.1) refl)
     pick _ _ _ = none
 
   abbrev recover : (m : State) (s : Wasm) → Option (Matched m s)
   recover
         (running
-          [ at_node
-              (op (inr (invoke target [ int u32 (pos a), ptr x ] (scalar (Ty.int u8)))) k)
-              ks ]
+          [ at_node (op (inr (invoke target (int u32 (pos a) ∷ xs) (scalar (Ty.int u8)))) k) ks ]
           w)
         (active st f back) =
       let matches =
@@ -98,23 +92,24 @@ mod _ (model : Model) (id index result n : ℕ) where
         let args : target.generic_args ≡ [] = grind_qf only yes in
         let arg : a ≡ n = grind_qf only yes in
         let same : target ≡ record { id = id; generic_args = [] } = grind_qf only (name, args) in
-        bind (pick x w k ks st.memory f back st.globals f.code f.stack)
-          λ hit. some (hit.0, hit.1, hit.2, rw (same, arg) hit.3, hit.4)
+        bind (Args.decode model.extra xs) λ args_found.
+          bind (pick args_found.0 args_found.1 w k ks st.memory f back st.globals f.code f.stack)
+            λ hit. some (hit.0, hit.1, hit.2, rw (same, arg, args_found.2) hit.3, hit.4)
   recover _ _ = none
 
-  abbrev check : Program → Pointer → Context → World → Bool
+  abbrev check : Program → Refs model.extra → Context → World → Bool
   check p x c after =
       ready c
       && leb (c.bottom + 16 * (n + 1)) c.top
       && model.valid p x n c.world c.memory
       && not (is_asleep after 0)
-      && sync (returned x c after).0 (model.memory x.address n c.memory)
+      && sync (returned x c after).0 (model.memory (bases model.extra x) n c.memory)
 
-  abbrev success : Program → Pointer → Context → Option Pair
+  abbrev success : Program → Refs model.extra → Context → Option Pair
   success p x c =
       let after = model.world p x n c.world in only_if (check p x c after) (returned x c after)
 
-  abbrev short : Program → Pointer → ℕ → Context → Bool
+  abbrev short : Program → Refs model.extra → ℕ → Context → Bool
   short p x frames c =
       let used = c.bottom + 16 * frames in
       ready c
@@ -126,7 +121,9 @@ mod _ (model : Model) (id index result n : ℕ) where
       && elim c.world.trace [ [] ↦ true | _ ↦ false ]
 
   mod _ {p : Program} {image : Image}
-      (proof : (x : Pointer) → Valid x.address → Bounds model p image id index result x)
+      (proof : (x : Refs model.extra)
+        → Allowed model.extra x
+        → Bounds model p image id index result x)
       (valid : n < 4294967296) where
     abbrev delay : ℕ
     delay = ABI.delay model n
@@ -134,8 +131,8 @@ mod _ (model : Model) (id index result n : ℕ) where
     abbrev apply : State → Wasm → Option Pair
     apply m s = bind (recover m s) λ hit. success p hit.0 hit.1
 
-    applied : (x : Pointer) (c : Context)
-        → Valid x.address
+    applied : (x : Refs model.extra) (c : Context)
+        → Allowed model.extra x
         → Separated (before x c)
         → (end : Pair) → success p x c ≡ some end
         → Advances p image delay (before x c) (first x c) end
@@ -215,16 +212,16 @@ mod _ (model : Model) (id index result n : ℕ) where
     }
 
 abbrev pub select : {p : Program} {image : Image} (model : Model) (id index result : ℕ)
-    → ((x : Pointer) → Valid x.address → Bounds model p image id index result x)
+    → ((x : Refs model.extra) → Allowed model.extra x → Bounds model p image id index result x)
     → Picker {p = p} {code = image}
 select model id index result proof (active st f back) = elim f.code [
-  | call i ∷ body ↦ elim f.stack [
-    | addr ∷ v ∷ rest ↦ elim st.globals [
+  | call i ∷ body ↦ bind (Args.pop model.extra f.stack) λ popped. elim popped.1 [
+    | v ∷ rest ↦ elim st.globals [
       | top ∷ bottom ∷ _ ↦
           let n = v % 4294967296 in
           let frames = (top - bottom) / 16 in
           let saved = record f { code = body; stack = result ∷ rest } in
-          let next = record st { memory = model.memory addr n st.memory } in
+          let next = record st { memory = model.memory popped.0 n st.memory } in
           only_if (eqb i index) (
             cond (leb frames n) (refuse (barrier model id index result n proof omega frames))
               (resume (summary model id index result n proof omega) (active next saved back)))

@@ -8,26 +8,55 @@ from RattleLanguage.Value use Pointer
 from RattleMachine.Machine use is_asleep
 from RattleMachine.World use World
 from RattleMemory.Proofs.Memory use Disjoint
+from RattleWasm.Borrows use Allowed, Bases, Bundle, Refs, bases
 from RattleWasm.Memory use Memory, put
 from RattleWasm.PointerOffset use pointer_offset
 from RattleWasm.Recursion use Descent, Effect, Prefix, more, stop
+from RattleWasm.SlotMir use Valid
 from RattleWasm.StorePrefix use changed, enabled, next, separate
 from std.Bool use Bool, false, true, ◌&&◌
-from std.Path use ◌≡◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
 
-pub record Write : Type 0 where
+-- A statically in-range argument number. Both executions use the same
+-- selector, even when each rank addresses a different allocation.
+abbrev pub Position : ℕ → Type 0
+Position zero = Unit
+Position (suc k) = Option (Position k)
+
+abbrev at : {A : Type 0} (k : ℕ) → Position k → Bundle A k → A
+at zero _ x = x
+at (suc _) none x = x.0
+at (suc k) (some i) x = at k i x.1
+
+abbrev pub base : (k : ℕ) → Position k → Refs k → Pointer
+base k = at {A = Pointer} k
+
+pub allowed : (k : ℕ) (i : Position k) (x : Refs k) → Allowed k x → Valid (base k i x).address
+allowed zero _ _ ok = ok
+allowed (suc _) none _ ok = ok.0
+allowed (suc k) (some i) x ok = allowed k i x.1 ok.1
+
+pub address :
+    (k : ℕ) (i : Position k) (x : Refs k) → at {A = ℕ} k i (bases k x) ≡ (base k i x).address
+address zero _ _ = refl
+address (suc _) none _ = refl
+address (suc k) (some i) x = address k i x.1
+
+pub record Write (extra : ℕ) : Type 0 where
+  pub target : Position extra
   pub offset : ℕ
   pub byte : ℕ
 
-abbrev pub update : ℕ → Write → Memory → Memory
-update base op mem = put mem (base + op.offset) op.byte
+abbrev pub update : {extra : ℕ} → Bases extra → Write extra → Memory → Memory
+update {extra} base op mem = put mem (at {A = ℕ} extra op.target base + op.offset) op.byte
 
-pub record Path : Type 0 where
+pub record Path (extra : ℕ) : Type 0 where
   pub allowed : ℕ → Bool
-  pub enter : ℕ → Write
-  pub leave : ℕ → Write
+  pub enter : ℕ → Write extra
+  pub leave : ℕ → Write extra
 
-mod _ (path : Path) (base : ℕ) where
+mod _ {extra : ℕ} (path : Path extra) (base : Bases extra) where
   abbrev pub memory : ℕ → Memory → Memory
   memory zero mem = update base (path.leave 0) mem
   memory (suc n) mem =
@@ -39,12 +68,15 @@ mod _ (path : Path) (base : ℕ) where
   partial n zero mem = mem
   partial n (suc k) mem = partial n k (update base (path.enter (suc (n + k))) mem)
 
-mod _ (path : Path) (p : Program) (pointer : Pointer) where
-  abbrev pub act : Write → World → World
-  act op = next p op.byte (pointer_offset pointer op.offset)
+mod _ {extra : ℕ} (path : Path extra) (p : Program) (pointer : Refs extra) where
+  abbrev dest : Write extra → Pointer
+  dest op = pointer_offset (base extra op.target pointer) op.offset
 
-  abbrev pub check : Write → World → Memory → Bool
-  check op = enabled p op.byte (pointer_offset pointer op.offset)
+  abbrev pub act : Write extra → World → World
+  act op = next p op.byte (dest op)
+
+  abbrev pub check : Write extra → World → Memory → Bool
+  check op = enabled p op.byte (dest op)
 
   abbrev pub world : ℕ → World → World
   world zero w = act (path.leave 0) w
@@ -55,17 +87,17 @@ mod _ (path : Path) (p : Program) (pointer : Pointer) where
   valid (suc n) w mem =
       let first = path.enter (suc n) in
       let child = act first w in
-      let start = update pointer.address first mem in
+      let start = update (bases extra pointer) first mem in
       path.allowed (suc n)
       && check first w mem
       && valid n child start
-      && check (path.leave (suc n)) (world n child) (memory path pointer.address n start)
+      && check (path.leave (suc n)) (world n child) (memory path (bases extra pointer) n start)
 
   abbrev pub down : Descent
   down = record {
     enabled = λ n w mem. (path.allowed (suc n) && check (path.enter (suc n)) w mem) ≡ true;
     world = λ n. act (path.enter (suc n));
-    memory = λ n. update pointer.address (path.enter (suc n));
+    memory = λ n. update (bases extra pointer) (path.enter (suc n));
   }
 
   pub split : (n : ℕ) (w : World) (mem : Memory)
@@ -79,7 +111,7 @@ mod _ (path : Path) (p : Program) (pointer : Pointer) where
     ready = λ n w mem. valid n w mem ≡ true;
     split = split;
     world = world;
-    memory = memory path pointer.address;
+    memory = memory path (bases extra pointer);
   }
 
   abbrev pub safe : ℕ → ℕ → World → Memory → Bool
@@ -88,21 +120,20 @@ mod _ (path : Path) (p : Program) (pointer : Pointer) where
       let first = path.enter (suc (n + k)) in
       path.allowed (suc (n + k))
       && check first w mem
-      && safe n k (act first w) (update pointer.address first mem)
+      && safe n k (act first w) (update (bases extra pointer) first mem)
 
   pub prefix : (n k : ℕ) (w : World) (mem : Memory)
       → safe n k w mem ≡ true
-      → Prefix down n k w mem (partial path pointer.address n k mem)
+      → Prefix down n k w mem (partial path (bases extra pointer) n k mem)
   prefix _ zero _ _ _ = stop
   prefix n (suc k) w mem ok = more (grind_qf only ok) (prefix n k _ _ (grind_qf only ok))
 
-  keep : (op : Write) (w : World) (mem : Memory)
+  keep : (op : Write extra) (w : World) (mem : Memory)
       → check op w mem ≡ true
       → Disjoint w.memory
       → Disjoint (act op w).memory
   keep op w mem ok =
-      separate p op.byte (pointer_offset pointer op.offset) w (act op w)
-        (changed p op.byte (pointer_offset pointer op.offset) w mem ok)
+      separate p op.byte (dest op) w (act op w) (changed p op.byte (dest op) w mem ok)
 
   pub apart : (n : ℕ) (w : World) (mem : Memory)
       → valid n w mem ≡ true
@@ -112,10 +143,10 @@ mod _ (path : Path) (p : Program) (pointer : Pointer) where
   apart (suc n) w mem ok prior =
       let first = path.enter (suc n) in
       let child = act first w in
-      let start = update pointer.address first mem in
+      let start = update (bases extra pointer) first mem in
       let pre = keep first w mem (grind_qf only ok) prior in
       let post = apart n child start (grind_qf only ok) pre in
-      keep (path.leave (suc n)) (world n child) (memory path pointer.address n start)
+      keep (path.leave (suc n)) (world n child) (memory path (bases extra pointer) n start)
         (grind_qf only ok) post
 
   pub awake :

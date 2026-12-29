@@ -1,0 +1,99 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A rank followed by one or more borrowed pointers. Count the additional
+-- pointers so that the one-borrow case reduces to Pointer itself.
+from Prim.Native.Nat use zero, suc, ℕ, ◌+◌
+from RattleLanguage.Options use bind
+from RattleLanguage.Target use address_space, x86_64
+from RattleLanguage.Value use Pointer, Value, ptr
+from RattleWasm.Machine use Stack
+from RattleWasm.Module use LocalType, i32_local, i64_local
+from RattleWasm.SlotMir use Valid
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev pub Bundle : Type 0 → ℕ → Type 0
+Bundle A zero = A
+Bundle A (suc k) = A × Bundle A k
+
+abbrev pub Refs : ℕ → Type 0
+Refs = Bundle Pointer
+
+abbrev pub Bases : ℕ → Type 0
+Bases = Bundle ℕ
+
+abbrev pub values : (k : ℕ) → Refs k → List Value
+values zero x = [ ptr x ]
+values (suc k) x = ptr x.0 ∷ values k x.1
+
+abbrev pub bases : (k : ℕ) → Refs k → Bases k
+bases zero x = x.address
+bases (suc k) x = (x.0.address, bases k x.1)
+
+abbrev pub Allowed : (k : ℕ) → Refs k → Type 0
+Allowed zero x = Valid x.address
+Allowed (suc k) x = Valid x.0.address × Allowed k x.1
+
+abbrev guard : {A : Type 0} (b : Bool) → (b ≡ true → A) → Option A
+guard true f = some (f refl)
+guard false _ = none
+
+-- Only MIR supplies pointers, including their provenance. Check the
+-- entire tuple before comparing it with the machine's operand stack.
+abbrev valid : (x : Pointer) → Option (Valid x.address)
+valid x =
+    guard (leb 1 x.address && ltb x.address (address_space x86_64))
+      λ ok. (grind_qf only ok, grind_qf only ok)
+
+abbrev pub decode :
+    (k : ℕ) (vs : List Value) → Option ((x : Refs k) × Allowed k x × (vs ≡ values k x))
+decode zero [ ptr x ] = bind (valid x) λ ok. some (x, ok, refl)
+decode (suc k) (ptr x ∷ xs) =
+    bind (valid x) λ ok. bind (decode k xs) λ rest. some ((x, rest.0), (ok, rest.1), rw rest.2 refl)
+decode _ _ = none
+
+abbrev types : ℕ → List LocalType
+types zero = [ i64_local ]
+types (suc k) = i64_local ∷ types k
+
+abbrev pub params : ℕ → List LocalType
+params k = i32_local ∷ types k
+
+abbrev pub push : (k : ℕ) → Bases k → Stack → Stack
+push zero a tail = a ∷ tail
+push (suc k) a tail = push k a.1 (a.0 ∷ tail)
+
+count : (k : ℕ) (a : Bases k) (tail rest : Stack)
+    → length (push k a tail ++ rest) ≡ length (types k) + length (tail ++ rest)
+count zero _ _ _ = omega
+count (suc k) a tail rest = omega (count k a.1 (a.0 ∷ tail) rest)
+
+pub enough : (k : ℕ) (a : Bases k) (n : ℕ) (rest : Stack)
+    → leb (length (params k)) (length (push k a [ n ] ++ rest)) ≡ true
+enough k a n rest = grind_qf only (count k a [ n ] rest)
+
+-- The picker predicts an exit from machine addresses alone. The summary
+-- rechecks the full prefix and preserves the caller's remaining stack.
+abbrev pub pop : (k : ℕ) → Stack → Option (Bases k × Stack)
+pop zero (a ∷ tail) = some (a, tail)
+pop zero [] = none
+pop (suc k) stack =
+    bind (pop k stack) λ rest. elim rest.1 [ a ∷ tail ↦ some ((a, rest.0), tail) | [] ↦ none ]
+
+abbrev pub strip : (args stack : Stack) → Option ((rest : Stack) × (stack ≡ args ++ rest))
+strip [] stack = some (stack, refl)
+strip (a ∷ args) (v ∷ stack) = bind (guard (eqb v a) λ ok. ok) λ ok.
+    let same : v ≡ a = grind_qf only ok in
+    bind (strip args stack) λ rest. some (rest.0, rw (same, rest.1) refl)
+strip (_ ∷ _) [] = none
+
+-- Decoding the machine arguments recovers the original order, including
+-- for calls nested in an expression with an arbitrary nonempty suffix.
+pub pop_push : (k : ℕ) (a : Bases k) (tail rest : Stack)
+    → pop k (push k a tail ++ rest) ≡ some (a, tail ++ rest)
+pop_push zero _ _ _ = refl
+pop_push (suc k) a tail rest = rw (pop_push k a.1 (a.0 ∷ tail) rest) refl

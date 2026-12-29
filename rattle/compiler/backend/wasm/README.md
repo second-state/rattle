@@ -148,6 +148,8 @@ The [mutable-borrow example](../../../tests/wasm/replay_recursive_store.rt) pass
 
 The [indexed example](../../../tests/wasm/replay_indexed_store.rt) writes a different array element at each depth. It writes 7 before calling the child and 9 after the child returns. [The proof](refinement/README.md#indexed-writes-through-a-mutable-borrow) checks the computed addresses against the array length in MIR. With an 80-byte stack the command exits with 42 and leaves `[41, 9, 9, 9]`. With 48 bytes the stack guard traps and leaves `[0, 0, 7, 7]`.
 
+The [two-array example](../../../tests/wasm/replay_paired_store.rt) borrows two independent arrays. The [same simulation](refinement/README.md#writing-to-two-borrowed-arrays) checks which pointer receives each write. A successful call updates both arrays. If any frame is refused, only the first array can have changed.
+
 The [nested call test](refinement/README.md#keeping-a-caller-pointer-across-a-nested-call) keeps a mutable reference in `main` while `inner` allocates, overwrites and releases its own byte. The [general chain proof](refinement/README.md#preserving-live-blocks-across-a-chain-of-calls) handles any finite number of these direct calls. Each caller recovers its byte after the child returns. The command needs 16 bytes per frame and a representable stack top. A separate proof covers short-stack traps. These stack proofs run in the integration test.
 
 ## What is missing

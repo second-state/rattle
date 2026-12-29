@@ -131,7 +131,7 @@ def main():
                                       "RattleWasm.Placement", "RattleWasm.Serial", "RattleWasm.Divergence",
                                       "RattleWasm.Recursion", "RattleWasm.Descend",
                                       "RattleWasm.StoreCall", "RattleWasm.StorePath", "RattleWasm.ArrayIndex",
-                                      "RattleWasm.IndexedStore",
+                                      "RattleWasm.Borrows", "RattleWasm.IndexedCode", "RattleWasm.IndexedStore",
                                       "RattleWasm.StorePrefix", "RattleWasm.RecursiveStore", "RattleWasm.SummaryStore",
                                       "RattleWasm.Summary", "RattleWasm.SummaryRun",
                                       "RattleWasm.SummaryCall", "RattleWasm.SummaryGuard",
@@ -238,20 +238,24 @@ def main():
     reject_change("machine", "StorePrefix", "world = λ _. next", "world = λ _ w. w", "walked")
     reject_change("machine", "StorePrefix", "stored (suc _) mem = put mem pointer.address tag",
                   "stored (suc _) mem = mem", "written")
+    reject_change("machine", "Borrows", "some ((a, rest.0), tail)", "some ((0, rest.0), tail)", "pop_push")
+    reject_change("machine", "Borrows", "guard (eqb v a)", "guard true", "strip", diagnostic="NoProofFound")
     reject_change("machine", "StoreCall", "model.before * k + 8", "model.before * k + 7", "prove")
     reject_change("machine", "SummaryStore", "&& model.safe p x (n - frames) frames c.world c.memory",
                   "&& true", "blocked", diagnostic="NoProofFound")
     reject_change("machine", "SummaryStore", "delay = ABI.delay model n", "delay = ABI.delay model n + 1",
                   "applied")
-    reject_change("machine", "SummaryStore", "&& sync (returned x c after).0 (model.memory x.address n c.memory)",
+    reject_change("machine", "SummaryStore",
+                  "&& sync (returned x c after).0 (model.memory (bases model.extra x) n c.memory)",
                   "&& true", "applied", diagnostic="NoProofFound")
     reject_change("machine", "StorePath", "partial n k (update base (path.enter (suc (n + k))) mem)",
                   "partial n k mem", "prefix")
     reject_change("machine", "StorePath", "update base (path.leave (suc n)) (memory n",
                   "update base (path.enter (suc n)) (memory n", "rule")
-    reject_change("machine", "IndexedStore", "before = 35", "before = 34", "rule")
-    reject_change("machine", "IndexedStore", "after = 20", "after = 19", "rule")
-    reject_change("machine", "IndexedStore", "allowed = λ n. ltb n shape.count",
+    reject_change("machine", "IndexedCode", "before = 35", "before = 34", "steps")
+    reject_change("machine", "IndexedCode", "after = 20", "after = 19", "steps")
+    reject_change("machine", "IndexedCode", "suc _ ↦ right m", "suc _ ↦ left m", "steps")
+    reject_change("machine", "IndexedCode", "allowed = λ n. ltb n shape.count",
                   "allowed = λ n. leb n shape.count", "base", diagnostic="TacticRefused")
     reject_change("machine", "Summary", "n + (suc rule.delay + ticks rest)",
                   "n + (rule.delay + ticks rest)", "follow")

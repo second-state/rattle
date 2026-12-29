@@ -130,6 +130,14 @@ def exercise_replay(folder):
          ["--overflow", "--summarize", "--fuel", "114"],
          {"stack": 48, "recursive_helpers": [
              {"index": 3, "result": 1, "stored_byte": 41, "descent_byte": 7, "return_byte": 9}]}),
+        ("tests/wasm/replay_paired_store.rt", ["--stack-size", "80"], "exited",
+         ["--expect", "42", "--summarize", "--fuel", "300"],
+         {"stack": 80, "recursive_helpers": [
+             {"index": 3, "result": 1, "stored_byte": 41, "descent_byte": 7, "return_byte": 9}]}),
+        ("tests/wasm/replay_paired_store.rt", ["--stack-size", "48"], "stack_overflow",
+         ["--overflow", "--summarize", "--fuel", "145"],
+         {"stack": 48, "recursive_helpers": [
+             {"index": 3, "result": 1, "stored_byte": 41, "descent_byte": 7, "return_byte": 9}]}),
         ("tests/wasm/replay_split.rt", ["--stack-size", "96"], "exited",
          ["--expect", "42", "--summarize", "--fuel", "440"],
          {"exit_status": 42, "recursive_helpers": [

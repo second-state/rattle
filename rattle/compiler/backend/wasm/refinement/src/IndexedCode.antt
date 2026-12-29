@@ -1,0 +1,426 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Compiled array stores with one or two borrowed destinations.
+from Prim.Native.Nat use compare, zero, suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
+from RattleDenotation.Denotation use run_function
+from RattleDenotation.Operations use for_frame, for_tables, on_memory, reserve
+from RattleDenotation.Program use enter
+from RattleIntegers.Integer use pos
+from RattleLanguage.MemoryOp use store as write
+from RattleLanguage.Syntax use
+    Body, Function, Statement, Ty, address_of, array_term, assign, binary, cast, const_term,
+    constant, copy, deref, element_of, eq, function, generic, non_null, operand, raw_pointer,
+    return, skip, store, strict, sub, type_term, u32, u64, u8, usize, ◌⨾◌
+from RattleLanguage.Types use a_const, array_of, scalar
+from RattleLanguage.Value use Pointer, fits as has_type, int
+from RattleMachine.Thread use Caller, Computation
+from RattleTrees.Node use fault, op, ret
+from RattleTrees.Proofs.Tree use pure-bind, root-bind, root-node
+from RattleTrees.Tree use node, root
+use RattleWasm.ArrayIndex
+use RattleWasm.Borrows as Args
+from RattleWasm.Borrows use Allowed, Refs, bases
+from RattleWasm.CallSite use context
+from RattleWasm.Command use source
+from RattleWasm.Descend use predecessor
+from RattleWasm.Machine use Frame, Image, Stack, run, sub32
+from RattleWasm.Memory use Memory, fits
+use RattleWasm.Module
+from RattleWasm.Module use
+    Code, LocalType, add, add64, allocate, call, const, defined_typed, end_block, eq as equal,
+    extend_i32_u, global_set, i32_local, i64_local, if_then, local_get, local_set, local_tee,
+    otherwise, return as leave, store8, sub as minus, unreachable, wrap_i64
+from RattleWasm.Packed use Item, Table, lookup
+from RattleWasm.PointerOffset use pointer_offset
+from RattleWasm.Recursion use Site, finish, start
+from RattleWasm.Scalar use value
+from RattleWasm.SlotMir use Top, Valid, after_store, bytes, exact, small, typed
+use RattleWasm.Statics
+from RattleWasm.StoreCall use Model, invoke, site
+use RattleWasm.StorePath as Path
+from native.Bool use eqb, is_le, leb, ltb
+from native.List use get_elem?
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+
+abbrev word : Ty
+word = Ty.int u32
+
+abbrev byte : Ty
+byte = Ty.int u8
+
+pub record Pattern : Type 0 where
+  pub count : ℕ
+  pub before : ℕ
+  pub after : ℕ
+  pub small_count : count < 4294967296
+  pub first : before < 256
+  pub last : after < 256
+
+pub data Layout : Type 0 where
+  single : Layout
+  pair : Layout
+
+abbrev pub extra : Layout → ℕ
+extra single = 0
+extra pair = 1
+
+abbrev pub left : (mode : Layout) → Path.Position (extra mode)
+left single = tt
+left pair = none
+
+abbrev pub right : (mode : Layout) → Path.Position (extra mode)
+right single = tt
+right pair = some tt
+
+abbrev pub input : (m : Layout) → Refs (extra m) → Pointer
+input m = Path.base (extra m) (left m)
+
+abbrev pub output : (m : Layout) → Refs (extra m) → Pointer
+output m = Path.base (extra m) (right m)
+
+-- Reborrow in MIR order. With two arrays the second temporary is
+-- assigned first, but the child receives the original argument order.
+abbrev recurse : Layout → ℕ → Body → Body
+recurse single id rest =
+    assign 8 (address_of (deref (copy 1) (generic 2)))
+    ⨾ Statement.call 5 (function id []) [ copy 7, copy 8 ]
+    ⨾ rest
+recurse pair id rest =
+    assign 11 (address_of (deref (copy 2) (generic 2)))
+    ⨾ assign 10 (address_of (deref (copy 1) (generic 2)))
+    ⨾ Statement.call 6 (function id []) [ copy 8, copy 10, copy 11 ]
+    ⨾ rest
+
+abbrev pub body : Layout → Pattern → ℕ → ℕ → ℕ → Function
+body m shape id tag result =
+    let d = extra m in
+    let array = deref (copy 1) (generic 2) in
+    let second = deref (copy (1 + d)) (generic 2) in
+    let place = 16 + 3 * d in
+    let out = 9 + 3 * d in
+    let dest = deref (copy place) byte in
+    let more : List Ty = elim m [ single ↦ [] | pair ↦ [ non_null ] ] in
+    record {
+      generics = record {
+        parameter_count = 0;
+        terms = [ type_term byte, const_term shape.count, array_term 0 1 ];
+      };
+      parameters = [ word, non_null ] ++ more;
+      result = byte;
+      variables =
+          [ byte, Ty.bool, usize, byte, usize, word, non_null ]
+          ++ more
+          ++ more
+          ++ [ usize, non_null, non_null, usize, word, Ty.unit, raw_pointer, non_null, non_null ];
+      body =
+          assign (3 + d) (binary eq word (copy 0) (constant word 0))
+          ⨾ Statement.cond (copy (3 + d))
+              (assign (4 + d) (operand (constant usize 0))
+                ⨾ assign place (address_of (element_of array (copy (4 + d))))
+                ⨾ store dest (constant byte tag)
+                ⨾ assign (2 + d) (operand (constant byte result))
+                ⨾ skip)
+              (assign (6 + d) (cast word usize (copy 0))
+                ⨾ assign place (address_of (element_of array (copy (6 + d))))
+                ⨾ store dest (constant byte shape.before)
+                ⨾ assign (7 + d) (binary (sub strict) word (copy 0) (constant word 1))
+                ⨾ recurse m id (
+                    assign out (cast word usize (copy 0))
+                    ⨾ assign place (address_of (element_of second (copy out)))
+                    ⨾ store dest (constant byte shape.after)
+                    ⨾ assign (2 + d) (operand (copy (5 + d)))
+                    ⨾ skip))
+          ⨾ return (copy (2 + d))
+          ⨾ skip;
+    }
+
+abbrev pub path : (m : Layout) → Pattern → ℕ → Path.Path (extra m)
+path m shape tag = record {
+  allowed = λ n. ltb n shape.count;
+  enter = λ n. record { target = left m; offset = n; byte = shape.before };
+  leave = λ n. record {
+    target = elim n [ zero ↦ left m | suc _ ↦ right m ];
+    offset = n;
+    byte = elim n [ zero ↦ tag | suc _ ↦ shape.after ];
+  };
+}
+
+abbrev pub model : Layout → Pattern → ℕ → Model
+model m shape tag =
+    let trace = path m shape tag in
+    record {
+      extra = extra m;
+      before = 35 + 3 * extra m;
+      after = 20;
+      leaf_delay = 30;
+      valid = Path.valid trace;
+      world = Path.world trace;
+      memory = Path.memory trace;
+      safe = Path.safe trace;
+      partial = λ _ x. Path.partial trace (bases (extra m) x);
+    }
+
+abbrev suffix : Layout → Code
+suffix m = [ local_get (4 + extra m), local_get (10 + 2 * extra m), const 16, add, global_set 0,
+    leave, unreachable ]
+
+abbrev continuation : Layout → Pattern → Code
+continuation m shape =
+    let d = extra m in
+    let tmp = 8 + 2 * d in
+    [ local_set tmp, local_get 0, extend_i32_u, local_set (tmp + 1), local_get (1 + d),
+      local_get (tmp + 1), add64, local_tee (3 + d), wrap_i64, const shape.after, store8 0,
+      local_get tmp, local_set (4 + d), end_block ]
+    ++ suffix m
+
+abbrev forward : Layout → Code
+forward single = [ local_get 1, local_set 7, local_get 6, local_get 7 ]
+forward pair =
+    [ local_get 2, local_set 8, local_get 1, local_set 9, local_get 7, local_get 9, local_get 8 ]
+
+abbrev groups : Layout → List (ℕ × LocalType)
+groups m = [
+  (1, i32_local),
+  (1, i64_local),
+  (1, i32_local),
+  (1, i64_local),
+  (1, i32_local),
+  (1 + extra m, i64_local),
+  (1, i32_local),
+  (1, i64_local),
+  (1, i32_local),
+]
+
+abbrev pub compiled : Layout → Pattern → ℕ → ℕ → ℕ → Module.Function
+compiled m shape index tag result =
+    let d = extra m in
+    defined_typed (Args.params d) (groups m) (some i32_local) (
+      allocate (10 + 2 * d) (
+        [ local_get 0, const 0, equal, local_tee (2 + d), if_then, local_get 1, local_tee (3 + d),
+          wrap_i64, const tag, store8 0, const result, local_set (4 + d), otherwise, local_get 0,
+          extend_i32_u, local_set (5 + d), local_get 1, local_get (5 + d), add64, local_tee (3 + d),
+          wrap_i64, const shape.before, store8 0, local_get 0, const 1, minus, local_set (6 + d) ]
+        ++ forward m
+        ++ [ call index ]
+        ++ continuation m shape))
+
+abbrev post : Top → Caller
+post (op (inr _) k) = k
+post _ = λ _. node fault
+
+mod _ (shape : Pattern) (id tag result : ℕ) where
+  abbrev pub computation : (m : Layout) → Refs (extra m) → ℕ → Computation
+  computation m x n =
+      run_function
+        (context (source [] 0 0).program [ some (scalar byte), some (a_const shape.count),
+          some (array_of (scalar byte) shape.count) ])
+        (body m shape id tag result) (value n ∷ Args.values (extra m) x)
+
+  abbrev pub written : (m : Layout) → Refs (extra m) → ℕ → Unit {0} → Computation
+  written m x n = after_store (root (computation m x n))
+
+  abbrev pub next : (m : Layout) → Refs (extra m) → ℕ → Caller
+  next m x n = post (root (written m x (suc n) tt))
+
+  abbrev pub on_return : (m : Layout) → Refs (extra m) → ℕ → Unit {0} → Computation
+  on_return m x n = after_store (root (next m x n (int u8 (pos result))))
+
+  size : is_le (compare (shape.count * 1) 9223372036854775807) ≡ true
+  size =
+      let proof : leb (shape.count * 1) 9223372036854775807 ≡ true =
+        grind_qf only shape.small_count in
+      proof
+
+  pub enters :
+      (entries : Table) (main stack : ℕ) (items : List Item) (m : Layout) (x : Refs (extra m))
+      → lookup entries id ≡ some (body m shape id tag result)
+      → (n : ℕ)
+      → enter (Statics.src entries main stack items).program (invoke (extra m) id x n)
+        ≡ node (
+            op
+              (inl (reserve for_frame))
+              λ _. node (op (inl (reserve for_tables)) λ _. computation m x n))
+  enters entries main stack items =
+      let valid : ltb shape.count 4294967296 ≡ true = grind_qf only shape.small_count in
+      elim [
+        | single ↦ λ x found n. rw found (simp (pure-bind, valid))
+        | pair ↦ λ x found n. rw found (simp (pure-bind, valid))
+      ]
+
+  mod _ (byte_tag : tag < 256) (bound : result < 256) where
+    pub leaf :
+        0 < shape.count
+        → (m : Layout) (x : Refs (extra m)) → Allowed (extra m) x
+        → (root (computation m x 0)
+            ≡ op
+                (inl (on_memory (write (pointer_offset (input m x) 0) 1 1 (bytes tag))))
+                (written m x 0))
+          × (root (written m x 0 tt) ≡ ret (int u8 (pos result)))
+    leaf lt =
+        let cell = ArrayIndex.byte shape.count 0 lt in
+        elim [
+          | single ↦ λ x valid.
+              let place : Valid (x.address + 0) = (grind_qf only valid, grind_qf only valid) in
+              simp (pure-bind, root-bind, valid.0, valid.1, cell.0, cell.1, small tag byte_tag,
+                  typed tag byte_tag, exact tag byte_tag)
+                (rw size (
+                  simp (pure-bind, root-bind, root-node, place.0, place.1, small result bound,
+                      typed result bound, exact result bound)
+                    (refl, refl)))
+          | pair ↦ λ x valid.
+              let place : Valid (x.0.address + 0) = (grind_qf only valid, grind_qf only valid) in
+              simp (pure-bind, root-bind, valid.0.0, valid.0.1, valid.1.0, valid.1.1, cell.0,
+                  cell.1, small tag byte_tag, typed tag byte_tag, exact tag byte_tag)
+                (rw size (
+                  simp (pure-bind, root-bind, root-node, place.0, place.1, small result bound,
+                      typed result bound, exact result bound)
+                    (refl, refl)))
+        ]
+
+    pub branch : (n : ℕ)
+        → suc n < shape.count
+        → (m : Layout) (x : Refs (extra m)) → Allowed (extra m) x
+        → Valid ((input m x).address + suc n)
+        → (root (computation m x (suc n))
+            ≡ op
+                (inl (on_memory
+                    (write (pointer_offset (input m x) (suc n)) 1 1 (bytes shape.before))))
+                (written m x (suc n)))
+          × (root (written m x (suc n) tt) ≡ op (inr (invoke (extra m) id x n)) (next m x n))
+          × (Valid ((output m x).address + suc n)
+              → (root (next m x n (int u8 (pos result)))
+                  ≡ op
+                      (inl (on_memory
+                          (write (pointer_offset (output m x) (suc n)) 1 1 (bytes shape.after))))
+                      (on_return m x n))
+                × (root (on_return m x n tt) ≡ ret (int u8 (pos result))))
+    branch n lt =
+        let cell = ArrayIndex.byte shape.count (suc n) lt in
+        let facts = predecessor n (omega shape.small_count) in
+        let fits64 : has_type u64 (pos (suc n)) ≡ true = grind_qf only (lt, shape.small_count) in
+        elim [
+          | single ↦ λ x valid place.
+              simp (pure-bind, root-bind, valid.0, valid.1, cell.0, cell.1, facts.0, facts.2,
+                  fits64, small shape.before shape.first, typed shape.before shape.first,
+                  exact shape.before shape.first)
+                (rw size (
+                  simp (pure-bind, root-bind, root-node, place.0, place.1, facts.0, facts.1,
+                      facts.3, valid.0, valid.1, typed result bound, cell.0, cell.1, fits64,
+                      small shape.after shape.last, typed shape.after shape.last,
+                      exact shape.after shape.last)
+                    (refl, refl, λ _. (refl, refl))))
+          | pair ↦ λ x valid place.
+              simp (pure-bind, root-bind, valid.0.0, valid.0.1, valid.1.0, valid.1.1, cell.0,
+                  cell.1, facts.0, facts.2, fits64, small shape.before shape.first,
+                  typed shape.before shape.first, exact shape.before shape.first)
+                (rw size (
+                  simp (pure-bind, root-bind, root-node, place.0, place.1, facts.0, facts.1,
+                      facts.3, valid.0.0, valid.0.1, valid.1.0, valid.1.1, typed result bound,
+                      cell.0, cell.1, fits64, small shape.after shape.last,
+                      typed shape.after shape.last, exact shape.after shape.last)
+                    (refl, refl,
+                      λ dest.
+                        simp (pure-bind, root-bind, root-node, dest.0, dest.1, typed result bound)
+                          (refl, refl))))
+        ]
+
+abbrev locals : (m : Layout) → Refs (extra m) → ℕ → ℕ → Stack
+locals single x n base =
+    [ suc n, x.address, 0, x.address + suc n, 0, suc n, n, x.address, 0, 0, base ]
+locals pair x n base = [ suc n, x.0.address, x.1.address, 0, x.0.address + suc n, 0, suc n, n,
+    x.1.address, x.0.address, 0, 0, base ]
+
+abbrev pub saved : Pattern → (m : Layout) → Refs (extra m) → ℕ → ℕ → Frame
+saved shape m x n base = record {
+  code = continuation m shape;
+  stack = [];
+  locals = locals m x n base;
+  results = 1;
+  labels = [ record { target = suffix m; saved = [] } ];
+}
+
+mod _ (shape : Pattern) (id index tag result : ℕ) (image : Image) (top bottom : ℕ)
+    (room : bottom + 16 ≤ top) (fits_top : top < 4294967296) (globals : Stack) (memory : Memory)
+    (f : Frame) (back : List Frame) where
+  abbrev spec : (m : Layout) → Refs (extra m) → Site
+  spec m = site (model m shape tag) id index result
+
+  pub base_step :
+      tag < 256
+      → result < 256
+      → (m : Layout) (x : Refs (extra m))
+      → get_elem? image index ≡ some (compiled m shape index tag result)
+      → let a = (input m x).address in
+        fits memory (a + 0) 1 ≡ true
+        → let out = Path.memory (path m shape tag) (bases (extra m) x) 0 memory in
+          run image (spec m x).leaf (start (spec m x) 0 top bottom globals memory f back)
+          ≡ finish (spec m x) 0 top bottom globals out f back
+  base_step byte_tag bound =
+      let bits : ltb result 4294967296 ≡ true = grind_qf in
+      let val : ltb tag 4294967296 ≡ true = grind_qf in
+      let guard : ltb (sub32 top bottom) 16 ≡ false = grind_qf in
+      let restore : (sub32 top 16 + 16) % 4294967296 ≡ top = omega in
+      let address : (a : ℕ) → fits memory (a + 0) 1 ≡ true → a % 4294967296 + 0 ≡ a + 0 =
+        λ a ok. omega (RattleWasm.Memory.within memory (a + 0) 1 ok) in
+      elim [
+        | single ↦ λ x has ok.
+            rw (has, Args.enough 0 x.address 0 f.stack, guard, val, address x.address ok, ok, bits,
+                restore)
+              refl
+        | pair ↦ λ x has ok.
+            rw (has, Args.enough 1 (bases 1 x) 0 f.stack, guard, val, address x.0.address ok, ok,
+                bits, restore)
+              refl
+      ]
+
+  pub steps : (n : ℕ)
+      → suc n < 4294967296
+      → (m : Layout) (x : Refs (extra m))
+      → get_elem? image index ≡ some (compiled m shape index tag result)
+      → fits memory ((input m x).address + suc n) 1 ≡ true
+      → let s = spec m x in
+        let child = saved shape m x n (top - 16) in
+        let trace = path m shape tag in
+        let update = Path.update (bases (extra m) x) in
+        let first = update (trace.enter (suc n)) memory in
+        (run image (s.before n) (start s (suc n) top bottom globals memory f back)
+          ≡ start s n (top - 16) bottom globals first child (f ∷ back))
+        × ((out : Memory)
+            → fits out ((output m x).address + suc n) 1 ≡ true
+            → run image (s.after n) (finish s n (top - 16) bottom globals out child (f ∷ back))
+              ≡ finish s (suc n) top bottom globals (update (trace.leave (suc n)) out) f back)
+  steps n ok =
+      let less : sub32 (suc n) 1 ≡ n = omega in
+      let nz : eqb (suc n) 0 ≡ false = grind_qf in
+      let guard : ltb (sub32 top bottom) 16 ≡ false = grind_qf in
+      let low : sub32 top 16 ≡ top - 16 = omega in
+      let restore : (top - 16 + 16) % 4294967296 ≡ top = omega in
+      let val : ltb shape.before 4294967296 ≡ true = grind_qf only shape.first in
+      let last : ltb shape.after 4294967296 ≡ true = grind_qf only shape.last in
+      let ext : suc n % 4294967296 ≡ suc n = omega in
+      let address : (mem : Memory) (a : ℕ)
+          → fits mem a 1 ≡ true
+          → (a % 18446744073709551616 ≡ a) × (a % 4294967296 + 0 ≡ a) =
+        λ mem a has. let limit = RattleWasm.Memory.within mem a 1 has in (omega, omega) in
+      elim [
+        | single ↦ λ x has valid.
+            let enter = address memory _ valid in
+            (rw (has, Args.enough 0 (bases 0 x) (suc n) f.stack, guard, nz, ext, enter.0, val,
+                  enter.1, valid, less, low)
+                refl,
+              λ out fits_again.
+                let finish = address out _ fits_again in
+                rw (ext, finish.0, last, finish.1, fits_again, restore) refl)
+        | pair ↦ λ x has valid.
+            let enter = address memory _ valid in
+            (rw (has, Args.enough 1 (bases 1 x) (suc n) f.stack, guard, nz, ext, enter.0, val,
+                  enter.1, valid, less, low)
+                refl,
+              λ out fits_again.
+                let finish = address out _ fits_again in
+                rw (ext, finish.0, last, finish.1, fits_again, restore) refl)
+      ]

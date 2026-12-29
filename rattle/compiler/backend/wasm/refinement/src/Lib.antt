@@ -29,9 +29,11 @@ pub mod Countdown
 pub mod Recursion
 pub mod Descend
 pub mod StorePrefix
+pub mod Borrows
 pub mod StoreCall
 pub mod StorePath
 pub mod ArrayIndex
+pub mod IndexedCode
 pub mod IndexedStore
 pub mod RecursiveStore
 pub mod Count
