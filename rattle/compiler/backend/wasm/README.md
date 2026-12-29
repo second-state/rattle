@@ -183,7 +183,18 @@ After `./wasm.sh setup`, run `tests/wasm/check.sh` for the same checks plus the 
 
 With AnTT installed, the suite also checks the output examples. The scripted `write_all` host test needs `cc` and WasmEdge 0.19.0 headers and libraries. Set `WASMEDGE_SDK` to the installation root to require it, as CI does. Otherwise it runs when both are found alongside the CLI and on `PATH`.
 
-The [GitHub Actions workflow](../../../../.github/workflows/wasmedge.yml) requires a fresh AnTT proof job before integration, checks real module certificates and verifies the downloads on pull requests and pushes to `main` affecting Rattle or AnTT. Pushes to `main`, SDK tags, manual runs and the weekly schedule also run the full inventory. Specify a runner label on manual dispatch for an additional build from AnTT stage one. That Linux x86-64 runner needs Docker and at least 32 GiB of RAM.
+The [GitHub Actions workflow](../../../../.github/workflows/wasmedge.yml) builds AnTT and checks the proofs without cached verdicts in the `proof` job. After `quick` passes, `compiler` rebuilds the Wasm compiler and libraries once. Independent runners use those same build outputs and the checked AnTT binary. Each runner starts with a fresh checkout. To reproduce a single job after setup, run the corresponding command from `rattle/`.
+
+| Job | Local command |
+|---|---|
+| `certificates` | `python3 -B -u tests/wasm/certificates.py` |
+| `machine-abi` | `python3 -B -u tests/wasm/machine.py --group abi` |
+| `machine-memory` | `python3 -B -u tests/wasm/machine.py --group memory` |
+| `machine-calls` | `python3 -B -u tests/wasm/machine.py --group calls` |
+| `runtime` | `tests/wasm/check.sh --runtime && python3 -B tests/wasm/package.py` |
+| `inventory` | `SECONDS_EACH=1200 WAIT_SECONDS=60 tests/wasm/regression.sh` |
+
+Running `machine.py` without a group runs all three groups. The runtime job checks the Hello World and write_all contracts and packages the same five demo modules that passed in all three modes. Pull requests omit only the inventory. Pushes to `main`, SDK tags, manual runs and the weekly schedule include it. The `integration` job collects the reports as `wasmedge-reports` and requires every scheduled suite to pass before an SDK tag can publish. Specify a runner label on manual dispatch for an additional build from AnTT stage one. That Linux x86-64 runner needs Docker and at least 32 GiB of RAM.
 
 To run individual checks before building the compiler, use these commands.
 

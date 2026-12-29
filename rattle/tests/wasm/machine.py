@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compare the machine model with ordinary codegen and three WasmEdge execution modes."""
 
+import argparse
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -2404,17 +2405,6 @@ def check_records(theory):
 
 
 def check_replays(theory):
-    check_instances(theory)
-    check_raw_places(theory)
-    check_refusals(theory)
-    check_full_page(theory)
-    check_remap_growth(theory)
-    check_mappings(theory)
-    check_partial_release(theory)
-    check_remapping(theory)
-    check_statics(theory)
-    check_recursion(theory)
-    check_records(theory)
     with tempfile.TemporaryDirectory() as work:
         folder = Path(work)
         module, table = build(folder, DYNAMIC_POINTER_SOURCE, 64, name="dynamic", functions=1)
@@ -3101,16 +3091,33 @@ def check_frame_chains(theory):
         print("AnTT rejected both mismatches of an intermediate frame despite the same exit.")
 
 
-def main(theory):
+def check_abi(theory):
     check_aggregates(theory)
     check_widths(theory)
     check_application(theory)
     check_linked_units()
     check_native_contract(theory)
+    check_instances(theory)
+    check_raw_places(theory)
+
+
+def check_memory(theory):
+    check_refusals(theory)
+    check_full_page(theory)
+    check_remap_growth(theory)
+    check_mappings(theory)
+    check_partial_release(theory)
+    check_remapping(theory)
+    check_statics(theory)
+    check_records(theory)
+    check_accesses(theory)
+
+
+def check_calls(theory):
+    check_recursion(theory)
     check_replays(theory)
     check_overflows(theory)
     check_cycles(theory)
-    check_accesses(theory)
     check_slot(theory)
     check_pair(theory)
     check_nested(theory)
@@ -3133,6 +3140,15 @@ def main(theory):
         reject_changed_meaning(theory, *baseline)
 
 
+GROUPS = {"abi": check_abi, "memory": check_memory, "calls": check_calls}
+
+
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--group", choices=GROUPS, help="run one group (default: all)")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory() as project:
-        main(reference.prepare(Path(project)))
+        theory = reference.prepare(Path(project))
+        for group in [args.group] if args.group else GROUPS:
+            print(f"Checking machine group {group}")
+            GROUPS[group](theory)

@@ -6,11 +6,12 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 case "$*" in
-  --quick) quick=true ;;
-  "") quick=false ;;
-  *) echo "usage: tests/wasm/check.sh [--quick]" >&2; exit 2 ;;
+  --quick) suite=quick ;;
+  --runtime) suite=runtime ;;
+  "") suite=all ;;
+  *) echo "usage: tests/wasm/check.sh [--quick | --runtime]" >&2; exit 2 ;;
 esac
-if ! "$quick"; then
+if [ "$suite" != quick ]; then
   if [ ! -x build/wasm/compiler/wasm_compiler ] || [ ! -f build/wasm/libraries/wasi.mir ]; then
     echo "Run ./wasm.sh setup COMPILER first, or use tests/wasm/check.sh --quick." >&2
     exit 1
@@ -21,19 +22,24 @@ if ! "$quick"; then
 fi
 
 "${WASMEDGE:-wasmedge}" --version
-python3 -B tests/wasm/scripts.py
-for mode in interpreter jit; do
-  echo "Checking imports and runner in $mode mode"
-  WASMEDGE_MODE=$mode python3 tests/wasm/imports.py
-  WASMEDGE_MODE=$mode tests/wasm/runner.sh
-done
-if "$quick"; then exit 0; fi
+if [ "$suite" != runtime ]; then
+  python3 -B tests/wasm/scripts.py
+  for mode in interpreter jit; do
+    echo "Checking imports and runner in $mode mode"
+    WASMEDGE_MODE=$mode python3 tests/wasm/imports.py
+    WASMEDGE_MODE=$mode tests/wasm/runner.sh
+  done
+  if [ "$suite" = quick ]; then exit 0; fi
+fi
 
-# An explicit checker path is mandatory in CI. A local SDK may lack AnTT.
-if [ -n "${ANTT:-}" ] || [ -x build/cargo/release/antt ]; then
-  python3 -B tests/wasm/proofs.py
-  python3 -B tests/wasm/certificates.py
-  python3 -B tests/wasm/machine.py
+# CI runs the first three suites in separate jobs. Require the checker
+# for the two output contracts even when running only the runtime job.
+if [ "$suite" = runtime ] || [ -n "${ANTT:-}" ] || [ -x build/cargo/release/antt ]; then
+  if [ "$suite" = all ]; then
+    python3 -B tests/wasm/proofs.py
+    python3 -B tests/wasm/certificates.py
+    python3 -B tests/wasm/machine.py
+  fi
   python3 -B tests/wasm/hello.py
   python3 -B tests/wasm/write_all.py
 else

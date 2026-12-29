@@ -85,19 +85,14 @@ jobs:
             rattle/build/wasm/proofs/whole.json
           if-no-files-found: warn
 
-  integration:
-    needs: [quick, proof]
+  compiler:
+    needs: quick
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
-        with:
-          name: antt-linux
-          path: rattle/build/cargo/release
-      - run: chmod +x rattle/build/cargo/release/antt
       - name: Verify the seed compiler and generated inputs
         working-directory: ${{ runner.temp }}
         run: |
@@ -115,12 +110,62 @@ jobs:
               cp -R /seed/build/compiler build/
               ./wasm.sh setup /seed/build/wasm/compiler/wasm_compiler
             '
-      - name: Check Hello World, write_all and the five demos in interpreter, JIT and AOT modes
+      - name: Share the rebuilt compiler, generated sources and library interfaces
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: wasm-compiler-linux
+          path: |
+            rattle/build/compiler
+            rattle/build/wasm/compiler/wasm_compiler
+            rattle/build/wasm/libraries
+          if-no-files-found: error
+          retention-days: 1
+
+  checks:
+    name: ${{ matrix.suite }}
+    needs: [compiler, proof]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [certificates, machine-abi, machine-memory, machine-calls, runtime, inventory]
+        event: ['${{ github.event_name }}']
+        exclude:
+          - event: pull_request
+            suite: inventory
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: wasm-compiler-linux
+          path: rattle/build
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: antt-linux
+          path: rattle/build/cargo/release
+      - name: Prepare the integration runner
         run: |
+          chmod +x rattle/build/wasm/compiler/wasm_compiler rattle/build/cargo/release/antt
+          docker build --target integration --tag rattle-checks rattle/tests/wasm/container
+      - name: Run ${{ matrix.suite }}
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          case "$SUITE" in
+            certificates) command=(python3 -B -u tests/wasm/certificates.py) ;;
+            machine-*) command=(python3 -B -u tests/wasm/machine.py --group "${SUITE#machine-}") ;;
+            runtime) command=(tests/wasm/check.sh --runtime) ;;
+            inventory) command=(env SECONDS_EACH=1200 WAIT_SECONDS=60 tests/wasm/regression.sh) ;;
+            *) exit 2 ;;
+          esac
           docker run --rm --network none --user "$(id -u):$(id -g)" \
             --volume "$GITHUB_WORKSPACE:/work" --workdir /work/rattle \
-            --env ANTT=/work/rattle/build/cargo/release/antt rattle-checks tests/wasm/check.sh
+            --env ANTT=/work/rattle/build/cargo/release/antt rattle-checks "${command[@]}"
       - name: Save the checked Hello World module and its MIR certificate
+        if: matrix.suite == 'runtime'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: verified-hello
@@ -129,6 +174,7 @@ jobs:
             rattle/build/wasm/proofs/verified_hello.wasm.proof.json
           if-no-files-found: error
       - name: Save the checked write_all module and its contract certificate
+        if: matrix.suite == 'runtime'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: verified-write-all
@@ -137,35 +183,58 @@ jobs:
             rattle/build/wasm/proofs/verified_write_all.wasm.proof.json
           if-no-files-found: error
       - name: Verify the unpacked SDK and reproduce the five demo modules
+        if: matrix.suite == 'runtime'
         env:
           SDK_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: |
           docker run --rm --network none --user "$(id -u):$(id -g)" --env SDK_TAG \
             --volume "$GITHUB_WORKSPACE:/work" --workdir /work/rattle \
             rattle-checks python3 -B tests/wasm/package.py
-      - name: Run the full program test inventory
-        if: github.event_name != 'pull_request'
-        run: |
-          docker run --rm --network none --user "$(id -u):$(id -g)" \
-            --volume "$GITHUB_WORKSPACE:/work" --workdir /work/rattle \
-            --env SECONDS_EACH=1200 --env WAIT_SECONDS=60 rattle-checks tests/wasm/regression.sh
-      - name: Save test reports
-        if: always()
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        with:
-          name: wasmedge-reports
-          path: |
-            rattle/build/wasm/tests/report*
-            rattle/build/wasm/proofs/exit-*.proof.json
-            rattle/build/wasm/tests/inventory.*
-            rattle/build/wasm/examples/**/wasi_http.log
-          if-no-files-found: warn
       - name: Save tested release files
+        if: matrix.suite == 'runtime'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: wasmedge-dist
           path: rattle/build/wasm/dist/
           if-no-files-found: error
+      - name: Save reports from this suite
+        if: always() && !startsWith(matrix.suite, 'machine-')
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: wasmedge-reports-${{ matrix.suite }}
+          # Both runtime and inventory write tests/report. Keep the last
+          # invocation from the original serial order, with no merge race.
+          path: |
+            rattle/build/wasm/tests/report.*
+            ${{ (matrix.suite == 'inventory' || github.event_name == 'pull_request') && 'rattle/build/wasm/tests/report' || '' }}
+            rattle/build/wasm/proofs/exit-*.proof.json
+            rattle/build/wasm/tests/inventory.*
+            rattle/build/wasm/examples/**/wasi_http.log
+          if-no-files-found: warn
+          retention-days: 1
+
+  # Keep a single required status for branch protection and SDK publication.
+  integration:
+    needs: checks
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Collect reports even when one suite failed
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: wasmedge-reports-*
+          merge-multiple: true
+          path: reports
+      - name: Save test reports
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: wasmedge-reports
+          path: reports
+          if-no-files-found: error
+      - name: Require every scheduled suite to pass
+        if: always() && needs.checks.result != 'success'
+        run: exit 1
 
   bootstrap:
     if: github.event_name == 'workflow_dispatch' && inputs.runner != ''
